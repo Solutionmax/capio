@@ -87,6 +87,24 @@ public enum SelectionMath {
         return CGPoint(x: x, y: above >= bounds.minY + 4 ? above : s.minY + gap)
     }
 
+    /// The round buttons and the tool strip together, so one never covers the other. The bar keeps its own place
+    /// (under, above, inside); the strip takes the first free spot of: above the selection, on top of the bar when
+    /// the bar went above, inside the selection, under the bar, on top of the bar.
+    public static func tools(selection s: CGRect, barSize: CGSize, stripSize: CGSize, bounds: CGRect, gap: CGFloat = 10) -> (bar: CGPoint, strip: CGPoint) {
+        let bar = CGRect(origin: barOrigin(selection: s, barSize: barSize, bounds: bounds, gap: 8), size: barSize)
+        let x = stripOrigin(selection: s, stripSize: stripSize, bounds: bounds, gap: gap).x
+        let onTop = bar.minY - gap - stripSize.height
+        var ys = [s.minY - gap - stripSize.height]
+        if bar.maxY <= s.minY { ys.append(onTop) }
+        ys += [s.minY + gap, bar.maxY + gap, onTop]
+        let free = ys.first { y in
+            let r = CGRect(origin: CGPoint(x: x, y: y), size: stripSize)
+            return r.minY >= bounds.minY + 4 && r.maxY <= bounds.maxY - 4 && !r.intersects(bar)
+        }
+        // ponytail: a screen too small for both keeps the old spot inside the selection
+        return (bar.origin, CGPoint(x: x, y: free ?? s.minY + gap))
+    }
+
     public static func barOrigin(selection s: CGRect, barSize: CGSize, bounds: CGRect, gap: CGFloat = 16) -> CGPoint {
         let x = min(max(s.midX - barSize.width / 2, bounds.minX + 8), bounds.maxX - barSize.width - 8)
         if s.maxY + gap + barSize.height <= bounds.maxY - 8 { return CGPoint(x: x, y: s.maxY + gap) }

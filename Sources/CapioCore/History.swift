@@ -12,6 +12,15 @@ public enum CaptureKind: String, Codable, CaseIterable, Sendable {
     }
 
     public var badge: String { fileExtension.uppercased() }
+
+    /// "Screenshot", "Screencast", "GIF": in notices and window titles.
+    public var title: String {
+        switch self {
+        case .screenshot: return "Screenshot"
+        case .screencast: return "Screencast"
+        case .gif: return "GIF"
+        }
+    }
 }
 
 /// One capture on disk, plus where it went in Amfora.
@@ -85,11 +94,49 @@ public struct CaptureRecord: Codable, Equatable, Identifiable, Sendable {
                       pixelWidth: pixelWidth, pixelHeight: pixelHeight, duration: duration, ocrText: ocrText)
     }
 
+    /// The same capture after Trim Video: new size and length, the link (to the old video) left as it was.
+    public func trimmed(bytes newBytes: Int64, duration newDuration: Double) -> CaptureRecord {
+        CaptureRecord(id: id, fileName: fileName, kind: kind, createdAt: createdAt, bytes: newBytes,
+                      pixelWidth: pixelWidth, pixelHeight: pixelHeight, duration: newDuration, link: link,
+                      amforaFileId: amforaFileId, amforaShareId: amforaShareId, ocrText: ocrText, uploadedAt: uploadedAt)
+    }
+
     public func with(ocrText text: String) -> CaptureRecord {
         CaptureRecord(id: id, fileName: fileName, kind: kind, createdAt: createdAt, bytes: bytes,
                       pixelWidth: pixelWidth, pixelHeight: pixelHeight, duration: duration, link: link,
                       amforaFileId: amforaFileId, amforaShareId: amforaShareId, ocrText: text, uploadedAt: uploadedAt)
     }
+}
+
+/// What runs on captures right now. Some work must not overlap on one capture: a link made while the file is being
+/// trimmed would upload the old video and then sit on the trimmed one; a trim during an upload swaps the file under it.
+public struct CaptureWork: Equatable, Sendable {
+    public private(set) var uploading: Set<UUID> = []
+    public private(set) var trimming: Set<UUID> = []
+
+    public init() {}
+
+    public func isUploading(_ id: UUID) -> Bool { uploading.contains(id) }
+    public func isTrimming(_ id: UUID) -> Bool { trimming.contains(id) }
+    /// Uploading and trimming both need the file to themselves; deleting waits for either.
+    public func isBusy(_ id: UUID) -> Bool { isUploading(id) || isTrimming(id) }
+
+    /// Starts an upload; false (nothing changes) while that capture is uploading or being trimmed.
+    public mutating func beginUpload(_ id: UUID) -> Bool {
+        guard !isBusy(id) else { return false }
+        uploading.insert(id)
+        return true
+    }
+
+    /// Starts a trim; false (nothing changes) while that capture is uploading or being trimmed.
+    public mutating func beginTrim(_ id: UUID) -> Bool {
+        guard !isBusy(id) else { return false }
+        trimming.insert(id)
+        return true
+    }
+
+    public mutating func endUpload(_ id: UUID) { uploading.remove(id) }
+    public mutating func endTrim(_ id: UUID) { trimming.remove(id) }
 }
 
 struct HistoryFile: Codable {
@@ -157,6 +204,11 @@ public final class HistoryStore {
         }
     }
 
+    /// What the given captures take on disk together, for the footer of the overview.
+    public static func totalBytes(_ records: [CaptureRecord]) -> Int64 {
+        records.reduce(0) { $0 + max($1.bytes, 0) }
+    }
+
     static let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.dateEncodingStrategy = .iso8601
@@ -208,6 +260,29 @@ public enum CaptureNaming {
         }
         f.dateFormat = calendar.component(.year, from: date) == calendar.component(.year, from: now) ? "EEE d MMM" : "d MMM yyyy"
         return f.string(from: date)
+    }
+
+    /// "Screencast 30 Nov 10:42": a capture in a window title.
+    public static func title(_ r: CaptureRecord, calendar: Calendar = .current) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_GB")
+        f.calendar = calendar
+        f.timeZone = calendar.timeZone
+        f.dateFormat = "d MMM HH:mm"
+        return "\(r.kind.title) \(f.string(from: r.createdAt))"
+    }
+
+    /// The second line of the saved notice: "On this Mac · 1.2 MB · copied to the clipboard" for a screenshot,
+    /// "On this Mac · 196 MB · 12:27" for a screencast or GIF.
+    public static func savedDetail(_ r: CaptureRecord) -> String {
+        let parts = ["On this Mac", size(r.bytes)]
+        guard r.kind != .screenshot else { return (parts + ["copied to the clipboard"]).joined(separator: " · ") }
+        return (parts + (r.duration.map { [duration($0)] } ?? [])).joined(separator: " · ")
+    }
+
+    /// "64% of 196 MB" while a link is being made.
+    public static func uploadProgress(_ p: Double, bytes: Int64) -> String {
+        "\(Int((min(max(p, 0), 1) * 100).rounded()))% of \(size(bytes))"
     }
 
     /// "0:48", "2:10", "1:02:03".

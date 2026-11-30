@@ -36,20 +36,36 @@ check(narrow[0] + BarLayout.label < narrow[1] && narrow[4] + BarLayout.ghost <= 
 check(Palette.indigo.luminance < 0.5 && Palette.red.luminance < 0.5 && Palette.yellow.luminance > 0.5 && Palette.green.luminance > 0.5, "text halo: light under indigo and red, dark under yellow and green")
 
 // MARK: toast under the menu bar
-let mac = CGRect(x: 0, y: 0, width: 1512, height: 982)
+let macBook = CGRect(x: 0, y: 0, width: 1512, height: 982)
 let toastSize = CGSize(width: 408, height: 150)
-let barStays = ToastPlacement.frame(size: toastSize, screen: mac, visible: CGRect(x: 0, y: 0, width: 1512, height: 958), safeTop: 0, menuBar: 24)
+let barStays = ToastPlacement.frame(size: toastSize, screen: macBook, visible: CGRect(x: 0, y: 0, width: 1512, height: 958), safeTop: 0, menuBar: 24)
 check(barStays.maxY - ToastPlacement.cardInset == 982 - 24 - 12, "toast card starts 12 points under a menu bar that stays")
 check(barStays.maxX == 1512 - 2, "toast keeps to the right edge")
-let barHides = ToastPlacement.frame(size: toastSize, screen: mac, visible: mac, safeTop: 0, menuBar: 0)
+let barHides = ToastPlacement.frame(size: toastSize, screen: macBook, visible: macBook, safeTop: 0, menuBar: 0)
 check(barHides.maxY - ToastPlacement.cardInset == 982 - 24 - 12, "a menu bar that hides itself still counts")
-let notch = ToastPlacement.frame(size: toastSize, screen: mac, visible: mac, safeTop: 38, menuBar: 24)
+let notch = ToastPlacement.frame(size: toastSize, screen: macBook, visible: macBook, safeTop: 38, menuBar: 24)
 check(notch.maxY - ToastPlacement.cardInset == 982 - 38 - 12, "the notch counts as menu bar")
 let other = CGRect(x: 1512, y: 200, width: 1920, height: 1080)
 let onOther = ToastPlacement.frame(size: toastSize, screen: other, visible: CGRect(x: 1512, y: 200, width: 1920, height: 1055), safeTop: 0, menuBar: 24)
 check(onOther.maxY - ToastPlacement.cardInset == 1280 - 25 - 12 && onOther.maxX == 3430, "a second screen uses its own top and right edge")
 
 let stripSize = CGSize(width: 430, height: 40)
+// The buttons and the drawing tools never cover each other, wherever the selection is (MacBook screen from above, real sizes).
+let barHeight = BarLayout.prime + 2 * BarLayout.pad
+let realStrip = CGSize(width: 430, height: 40)
+var clashes: [CGRect] = []
+for y in stride(from: 0, through: 960, by: 20) { for h in [20, 60, 120, 300, 600, 982] where CGFloat(y + h) <= macBook.maxY {
+    for x in [0, 300, 900] { for w in [40, 400, 1512] where CGFloat(x + w) <= macBook.maxX {
+        let s = CGRect(x: x, y: y, width: w, height: h)
+        let barW = BarLayout.width(for: s, in: macBook) + 2 * BarLayout.pad
+        let t = SelectionMath.tools(selection: s, barSize: CGSize(width: barW, height: barHeight), stripSize: realStrip, bounds: macBook)
+        let bar = CGRect(origin: t.bar, size: CGSize(width: barW, height: barHeight))
+        let strip = CGRect(origin: t.strip, size: realStrip)
+        if bar.intersects(strip) || !macBook.contains(bar) || !macBook.contains(strip) { clashes.append(s) }
+    } }
+} }
+if let c = clashes.first { print("clash example: \(c), \(clashes.count) in total") }
+check(clashes.isEmpty, "buttons and drawing tools never overlap and stay on screen")
 check(SelectionMath.stripOrigin(selection: CGRect(x: 244, y: 166, width: 524, height: 274), stripSize: stripSize, bounds: screen) == CGPoint(x: 244, y: 116), "tool strip sits above the left edge")
 check(SelectionMath.stripOrigin(selection: CGRect(x: 330, y: 230, width: 300, height: 140), stripSize: stripSize, bounds: screen) == CGPoint(x: 265, y: 180), "tool strip is centred on a narrow selection")
 check(SelectionMath.stripOrigin(selection: CGRect(x: 0, y: 20, width: 1000, height: 500), stripSize: stripSize, bounds: screen) == CGPoint(x: 8, y: 30), "tool strip moves inside without room above")
@@ -346,6 +362,52 @@ do {
     check(mark() == "new" && fm.fileExists(atPath: staged.path), "update: a second install waits its turn")
 } catch { check(false, "update: install test could not set up: \(error)") }
 
+// MARK: 0.8.0 window shadow
+do {
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    let clear = CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+    let flat = Flatten.onWhite(clear)!
+    var px = [UInt8](repeating: 0, count: 16)
+    let read = CGContext(data: &px, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8, space: space,
+                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    read.draw(flat, in: CGRect(x: 0, y: 0, width: 2, height: 2))
+    check(flat.alphaInfo == .noneSkipLast && px[0] == 255 && px[1] == 255 && px[2] == 255, "a see through shadow becomes white for JPEG")
+
+    // A 100 x 60 white window at 2x gets the macOS margins, keeps its pixels, and casts its shadow downwards.
+    let win = CGContext(data: nil, width: 200, height: 120, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    win.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    win.fill(CGRect(x: 0, y: 0, width: 200, height: 120))
+    let shadowed = WindowShadow.add(to: win.makeImage()!, scale: 2)!
+    check(shadowed.width == 200 + 224 && shadowed.height == 120 + 216, "window shadow adds the measured margins")
+    var all = [UInt8](repeating: 0, count: shadowed.width * shadowed.height * 4)
+    let back = CGContext(data: &all, width: shadowed.width, height: shadowed.height, bitsPerComponent: 8, bytesPerRow: shadowed.width * 4,
+                         space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    back.draw(shadowed, in: CGRect(x: 0, y: 0, width: shadowed.width, height: shadowed.height))
+    // Rows in `all` run top down: row 0 is the top edge.
+    func alpha(_ x: Int, _ y: Int) -> UInt8 { all[(y * shadowed.width + x) * 4 + 3] }
+    let cx = shadowed.width / 2
+    check(alpha(0, 0) == 0 && alpha(cx, 72 + 60) == 255, "corner stays see through, the window itself stays solid")
+    check(alpha(cx, 72 + 120 + 20) > alpha(cx, 72 - 20), "the shadow falls below the window, not above")
+
+    // A clicked window keeps its drawings but takes the window's own see through corners.
+    let shape = CGContext(data: nil, width: 20, height: 20, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    shape.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+    shape.fill(CGRect(x: 2, y: 2, width: 16, height: 16))
+    let red = CGContext(data: nil, width: 20, height: 20, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    red.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+    red.fill(CGRect(x: 0, y: 0, width: 20, height: 20))
+    let cut = WindowShadow.cutCorners(red.makeImage()!, like: shape.makeImage()!)!
+    var cp = [UInt8](repeating: 0, count: 20 * 20 * 4)
+    CGContext(data: &cp, width: 20, height: 20, bitsPerComponent: 8, bytesPerRow: 80, space: space,
+              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.draw(cut, in: CGRect(x: 0, y: 0, width: 20, height: 20))
+    check(cp[3] == 0 && cp[(10 * 20 + 10) * 4] == 255 && cp[(10 * 20 + 10) * 4 + 3] == 255, "corners cut like the window, the picture stays inside")
+    check(WindowShadow.cutCorners(red.makeImage()!, like: clear) == nil, "a shape of another size never cuts the picture")
+}
+
 print("capio-selftest: \(checks) checks passed")
 
 // MARK: live upload (optional): `capio-selftest --amfora <address>` with the key on stdin.
@@ -396,3 +458,176 @@ if let i = CommandLine.arguments.firstIndex(of: "--amfora"), i + 1 < CommandLine
 }
 
 final class ProgressBox: @unchecked Sendable { var value = 0.0 }
+
+// MARK: 0.8.0 editing
+do {
+    // Trim range: inside the video, at least a second, the handles stop at each other.
+    let video = 768.0 // 12:48
+    check(TrimMath.clamp(TrimRange(start: -3, end: 900), duration: video) == TrimRange(start: 0, end: video), "trim: ends are kept inside the video")
+    check(TrimMath.clamp(TrimRange(start: 500, end: 500.25), duration: video) == TrimRange(start: 499.25, end: 500.25), "trim: a too short range keeps one second, the start gives way")
+    check(TrimMath.clamp(TrimRange(start: 0, end: 0.3), duration: video) == TrimRange(start: 0, end: 1), "trim: a range at the very start grows to one second")
+    check(TrimMath.clamp(TrimRange(start: 0.2, end: 0.4), duration: 0.6) == TrimRange(start: 0, end: 0.6), "trim: a video under a second stays whole")
+    let mid = TrimRange(start: 4, end: 751)
+    check(TrimMath.moveStart(mid, to: 800, duration: video) == TrimRange(start: 750, end: 751), "trim: the start handle stops a second before the end")
+    check(TrimMath.moveStart(mid, to: -10, duration: video) == TrimRange(start: 0, end: 751), "trim: the start handle stops at the beginning")
+    check(TrimMath.moveEnd(mid, to: 2, duration: video) == TrimRange(start: 4, end: 5), "trim: the end handle stops a second after the start")
+    check(TrimMath.moveEnd(mid, to: 9_999, duration: video) == TrimRange(start: 4, end: video), "trim: the end handle stops at the end")
+    check(TrimMath.minimum(duration: video) == TrimMath.minLength && TrimMath.minLength == 1, "trim: the minimum length is one second")
+    check(TrimMath.isWhole(TrimRange(start: 0.02, end: video - 0.01), duration: video), "trim: a hair from the edges is the whole video")
+    check(!TrimMath.isWhole(mid, duration: video), "trim: four seconds off is a trim")
+    // Size in proportion: the mockup's 201 MB video, 12:27 of 12:48 kept.
+    let was: Int64 = 201_000_000
+    let estimate = TrimMath.estimatedBytes(was, range: mid, duration: video)
+    check(estimate == Int64((201_000_000.0 * 747 / 768).rounded()), "trim: new size in proportion to what stays (got \(estimate))")
+    check(TrimMath.estimatedBytes(was, range: .whole(video), duration: video) == was, "trim: the whole video keeps its size")
+    check(TrimMath.estimatedBytes(was, range: mid, duration: 0) == was, "trim: no length known, no guess")
+    let parts = TrimMath.lengthParts(mid, bytes: was, duration: video)
+    check(parts.length == "12:27" && parts.size == CaptureNaming.size(estimate) && parts.was == CaptureNaming.size(was),
+          "trim: Length 12:27 · new size (was old size), got \(parts)")
+    // The filmstrip: a point is a time and back; outside the strip is an end.
+    check(TrimMath.time(atX: 410, width: 820, duration: video) == 384, "trim: the middle of the strip is the middle of the video")
+    check(TrimMath.time(atX: -40, width: 820, duration: video) == 0 && TrimMath.time(atX: 900, width: 820, duration: video) == video, "trim: past the strip is an end")
+    check(TrimMath.x(of: 192, width: 820, duration: video) == 205, "trim: a time sits where it should in the strip")
+    check(TrimMath.time(atX: 10, width: 0, duration: video) == 0 && TrimMath.x(of: 5, width: 820, duration: 0) == 0, "trim: an empty strip or video gives zero, not a crash")
+    check(TrimMath.playFrom(100, range: mid) == 100 && TrimMath.playFrom(2, range: mid) == 4 && TrimMath.playFrom(751, range: mid) == 4,
+          "trim: play starts at the playhead, or at the start handle when outside or at the end")
+    // Durations as the window and the tiles show them.
+    check(CaptureNaming.duration(4) == "0:04" && CaptureNaming.duration(768) == "12:48" && CaptureNaming.duration(751) == "12:31", "duration: 0:04, 12:48, 12:31")
+    check(CaptureNaming.duration(4.4) == "0:04" && CaptureNaming.duration(59.6) == "1:00" && CaptureNaming.duration(3_723) == "1:02:03", "duration: rounds to the second, hours when needed")
+    // Totals for the footer: only what the tab shows.
+    let t = Date(timeIntervalSince1970: 1_796_000_000)
+    let shot = CaptureRecord(fileName: "a.png", kind: .screenshot, createdAt: t, bytes: 1_200_000, pixelWidth: 1, pixelHeight: 1)
+    let cast = CaptureRecord(fileName: "b.mp4", kind: .screencast, createdAt: t, bytes: 196_000_000, pixelWidth: 1, pixelHeight: 1, duration: 747)
+    let gif = CaptureRecord(fileName: "c.gif", kind: .gif, createdAt: t, bytes: 3_400_000, pixelWidth: 1, pixelHeight: 1)
+    let all = [shot, cast, gif]
+    check(HistoryStore.totalBytes(all) == 200_600_000, "footer: total of all captures")
+    check(HistoryStore.totalBytes(HistoryStore.filter(all, kind: .screencast, query: "")) == 196_000_000, "footer: total of the Screencasts tab only")
+    check(HistoryStore.totalBytes([]) == 0, "footer: an empty tab weighs nothing")
+    // Notices.
+    check(CaptureNaming.savedDetail(shot) == "On this Mac · \(CaptureNaming.size(1_200_000)) · copied to the clipboard", "notice: screenshot size and clipboard")
+    check(CaptureNaming.savedDetail(cast) == "On this Mac · \(CaptureNaming.size(196_000_000)) · 12:27", "notice: screencast size and length")
+    check(CaptureNaming.savedDetail(gif) == "On this Mac · \(CaptureNaming.size(3_400_000))", "notice: a GIF without a known length shows only its size")
+    check(CaptureNaming.uploadProgress(0.64, bytes: 196_000_000) == "64% of \(CaptureNaming.size(196_000_000))", "upload: 64% of the size")
+    check(CaptureNaming.uploadProgress(1.7, bytes: 10).hasPrefix("100% of"), "upload: never over 100%")
+    // Window titles and the trimmed record.
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(identifier: "UTC")!
+    check(CaptureNaming.title(cast, calendar: utc) == "Screencast 30 Nov 00:53", "title: kind, day and time (got \(CaptureNaming.title(cast, calendar: utc)))")
+    let linked = cast.uploaded(link: "https://x/e/1", fileId: "f", shareId: "s", at: t)
+    let cut = linked.trimmed(bytes: 1_000, duration: 9.5)
+    check(cut.id == linked.id && cut.bytes == 1_000 && cut.duration == 9.5 && cut.fileName == linked.fileName, "trimmed: same capture, new size and length")
+    check(cut.link == linked.link && cut.amforaShareId == "s" && cut.uploadedAt == t, "trimmed: the link to the old video is left alone")
+}
+
+// MARK: 0.8.0 recording
+// The estimate in the ready bar: the video bit rate for the area and the settings, plus the one sound track.
+check(Quality.recordingMegabytesPerMinute(width: 400, height: 300, size: .original, fps: 30, microphone: false, computer: false) == 15,
+      "estimate: a small area records at the 2 Mbps floor, 15 MB a minute")
+check(Quality.recordingMegabytesPerMinute(width: 400, height: 300, size: .original, fps: 30, microphone: true, computer: true) == 16,
+      "estimate: microphone and computer audio add one 128 kbps track, about 16 MB a minute as in the mockup")
+check(Quality.audioBitRate(microphone: true, computer: false) == Quality.micBitRate && Quality.audioBitRate(microphone: false, computer: false) == 0
+      && Quality.audioBitRate(microphone: false, computer: true) == Quality.mixBitRate, "estimate: sound is mono 96 kbps, mixed 128 kbps, or nothing")
+let retina = Quality.videoPixels(width: 3024, height: 1964, size: .p1080)
+check(Quality.recordingMegabytesPerMinute(width: 3024, height: 1964, size: .p1080, fps: 30, microphone: true, computer: false)
+      == Quality.megabytesPerMinute(bitRate: Quality.videoBitRate(width: retina.width, height: retina.height, fps: 30) + 96_000),
+      "estimate: 1080p scales the area down before the bit rate")
+check(Quality.recordingMegabytesPerMinute(width: 5120, height: 2880, size: .original, fps: 60, microphone: false, computer: false)
+      == Quality.recordingMegabytesPerMinute(width: 5120, height: 2880, size: .original, fps: 30, microphone: false, computer: false),
+      "estimate: a 5K area records at 30 frames, so 60 costs nothing extra")
+check(Quality.recordingMegabytesPerMinute(width: 1920, height: 1080, size: .original, fps: 60, microphone: false, computer: false)
+      > Quality.recordingMegabytesPerMinute(width: 1920, height: 1080, size: .original, fps: 30, microphone: false, computer: false),
+      "estimate: 60 frames cost more than 30 where they fit")
+
+// Countdown: Off, 3, 5, 10, stored as seconds, 3 when nothing is stored.
+check(Countdown.value(stored: nil) == 3 && Countdown.value(stored: 7) == 3, "countdown: nothing stored, or a stale number, is 3")
+check(Countdown.value(stored: 0) == 0 && Countdown.value(stored: 10) == 10, "countdown: Off and 10 stay")
+check(Countdown.choices.map(Countdown.next) == [3, 5, 10, 0], "countdown chip cycles Off, 3, 5, 10 and back to Off")
+check(Countdown.next(after: 4) == 3, "countdown chip starts at 3 from a stale number")
+check(Countdown.title(0) == "Off" && Countdown.title(10) == "10 s", "countdown chip reads Off or 10 s")
+let tick0 = Countdown.state(total: 3, elapsed: 0), tick1 = Countdown.state(total: 3, elapsed: 1.25), tick2 = Countdown.state(total: 3, elapsed: 2.99)
+check(tick0.number == 3 && tick0.progress == 0 && !tick0.done, "countdown starts at 3 with an empty ring")
+check(tick1.number == 2 && abs(tick1.progress - 0.25) < 1e-9 && !tick1.done, "countdown: after 1.25 s it shows 2, the ring a quarter round")
+check(tick2.number == 1 && !tick2.done && Countdown.state(total: 3, elapsed: 3).done, "countdown ends after the last second")
+
+// micDevice: "off", "" or a device ID; before 0.8 the toggle micOn.
+check(MicChoice.resolve(stored: nil, legacyMicOn: nil) == .systemDefault, "microphone: a new install records the system default")
+check(MicChoice.resolve(stored: nil, legacyMicOn: true) == .systemDefault, "microphone: 0.7 with the microphone on becomes the system default")
+check(MicChoice.resolve(stored: nil, legacyMicOn: false) == .off, "microphone: 0.7 with the microphone off stays off")
+check(MicChoice.resolve(stored: "off", legacyMicOn: true) == .off && MicChoice.resolve(stored: "", legacyMicOn: false) == .systemDefault,
+      "microphone: a stored choice wins over the old toggle")
+check(MicChoice.resolve(stored: "AppleUSBAudioEngine:Blue:Yeti:1", legacyMicOn: nil) == .device("AppleUSBAudioEngine:Blue:Yeti:1"), "microphone: a device ID is a device")
+check(["off", "", "BuiltInMicrophoneDevice"].allSatisfy { MicChoice(stored: $0).stored == $0 }, "microphone: stored values round trip")
+check(!MicChoice.off.isOn && MicChoice.systemDefault.isOn && MicChoice.device("x").isOn, "microphone: only Off is off")
+
+// systemAudio: "off", "all" or "app"; anything else is off.
+check(SystemAudio(stored: nil) == .off && SystemAudio(stored: "") == .off && SystemAudio(stored: "loud") == .off, "computer audio: nothing or unknown is off")
+check(SystemAudio(stored: "all") == .all && SystemAudio(stored: "app") == .app && SystemAudio(stored: "off") == .off, "computer audio: stored values")
+check(SystemAudio.allCases.map(\.title) == ["Off", "All apps", "One app"], "computer audio: the three choices in Settings")
+
+// Size so far in the recording bar.
+check(RecordingSize.text(bytes: 0) == "0.0 MB" && RecordingSize.text(bytes: 3_400_000) == "3.4 MB", "size: one decimal under 10 MB")
+check(RecordingSize.text(bytes: 201_000_000) == "201 MB" && RecordingSize.text(bytes: 1_400_000_000) == "1.4 GB", "size: whole megabytes, then gigabytes")
+check(RecordingSize.text(bytes: 999_600_000) == "1.0 GB" && RecordingSize.text(bytes: 12_400_000_000) == "12 GB", "size: no 1000 MB, whole gigabytes from 10")
+
+// Apps with sound now: a helper process plays for its app.
+let playingNow: Set<String> = ["com.google.Chrome.helper", "us.zoom.xos"]
+check(SoundMatch.isPlaying("com.google.Chrome", playing: playingNow) && SoundMatch.isPlaying("us.zoom.xos", playing: playingNow),
+      "sound: an app plays itself or through its helper")
+check(!SoundMatch.isPlaying("com.apple.Safari", playing: playingNow) && !SoundMatch.isPlaying("com.google.Chrome.canary", playing: playingNow)
+      && !SoundMatch.isPlaying("", playing: [""]), "sound: other apps, a longer ID or no ID do not play")
+
+// MARK: 0.8.0 editing, review fixes
+do {
+    let a = UUID(), b = UUID()
+    var work = CaptureWork()
+    check(work.beginTrim(a) && work.isTrimming(a), "work: a trim starts")
+    check(!work.beginUpload(a) && !work.isUploading(a), "work: no link while the video is being trimmed")
+    check(!work.beginTrim(a), "work: no second trim of the same video")
+    check(work.beginUpload(b) && !work.beginTrim(b), "work: no trim while the link is being made")
+    check(work.isBusy(a) && work.isBusy(b), "work: busy captures wait with deleting")
+    work.endTrim(a)
+    work.endUpload(b)
+    check(!work.isBusy(a) && !work.isBusy(b) && work.beginUpload(a), "work: after the trim the link can be made")
+    let t = Date(timeIntervalSince1970: 1_796_000_000)
+    let cut = CaptureRecord(fileName: "b.mp4", kind: .screencast, createdAt: t, bytes: 196_000_000, pixelWidth: 1, pixelHeight: 1, duration: 747)
+    let plain = TrimMath.notice(cut)
+    check(plain.title == "Screencast trimmed" && plain.detail == CaptureNaming.savedDetail(cut) && !plain.offersDeleteLink,
+          "trim notice: no link, size and length, no Delete Link")
+    let shared = TrimMath.notice(cut.uploaded(link: "https://x/e/1", fileId: "f", shareId: "s", at: t))
+    check(shared.title == "Screencast trimmed" && shared.detail == "The link still shows the old video." && shared.offersDeleteLink,
+          "trim notice: with a link, says the link shows the old video and offers Delete Link")
+}
+
+
+// MARK: 0.8.0 recording, pauses and sound files
+import CoreMedia
+
+// Pauses on the host clock: a still screen sends no frames, so the last frame says nothing about when Pause was hit.
+let sec = { (s: Double) in CMTime(seconds: s, preferredTimescale: 1_000_000_000) }
+var pauses = PauseTimeline()
+check(pauses.offset(at: sec(1000)) == .zero && pauses.position(at: sec(1000)) == sec(1000), "pause: nothing paused moves nothing")
+pauses.pause(at: sec(1010))
+check(pauses.isPaused && pauses.offset(at: sec(1009.99)) == .zero, "pause: a buffer taken just before the pause stays where it was")
+check(pauses.offset(at: sec(1010)) == nil && pauses.offset(at: sec(1012)) == nil, "pause: buffers taken while paused are dropped")
+check(pauses.position(at: sec(1015)) == sec(1010), "pause: Stop while paused ends where the pause began")
+pauses.resume(at: sec(1020))
+check(!pauses.isPaused && pauses.offset(at: sec(1020)) == sec(10) && pauses.offset(at: sec(1025)) == sec(10),
+      "pause: after ten seconds of pause everything moves back ten seconds")
+check(pauses.offset(at: sec(1015)) == nil && pauses.offset(at: sec(1005)) == .zero, "pause: late buffers keep their own place, also after the resume")
+check(pauses.position(at: sec(1020)) == sec(1010), "pause: the first sound after the resume follows the last before it, with no gap and no overlap")
+pauses.pause(at: sec(1030))
+pauses.resume(at: sec(1031))
+check(pauses.offset(at: sec(1040)) == sec(11) && pauses.position(at: sec(1030.5)) == sec(1020), "pause: two pauses add up")
+pauses.resume(at: sec(1050))
+pauses.pause(at: sec(1060))
+pauses.pause(at: sec(1070))
+check(pauses.position(at: sec(1080)) == sec(1049), "pause: a second Pause while paused changes nothing, and a Resume without a pause neither")
+
+// The sound file follows its source: no conversion for 44.1 kHz stereo, a headset at 16 kHz, or a mono microphone.
+check(SoundFormat.aac(sampleRate: 48_000, channels: 1) == (48_000, 1, Quality.micBitRate), "sound file: mono microphone at 48 kHz, 96 kbps")
+check(SoundFormat.aac(sampleRate: 44_100, channels: 2) == (44_100, 2, Quality.mixBitRate), "sound file: a 44.1 kHz stereo USB microphone stays as it is")
+check(SoundFormat.aac(sampleRate: 16_000, channels: 1) == (16_000, 1, nil), "sound file: a 16 kHz headset keeps its rate, the encoder picks the bit rate")
+check(SoundFormat.aac(sampleRate: 96_000, channels: 6).sampleRate == 48_000 && SoundFormat.aac(sampleRate: 96_000, channels: 6).channels == 2,
+      "sound file: more than AAC takes comes down to 48 kHz stereo")
+
+print("capio-selftest with 0.8.0: \(checks) checks passed")

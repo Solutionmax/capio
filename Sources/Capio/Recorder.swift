@@ -4,46 +4,67 @@ import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
-/// Records one area of one display to an MP4: ScreenCaptureKit frames (and the microphone) into AVAssetWriter.
-/// Pausing drops samples and shifts later timestamps back, so the file has no gap.
+/// Records one area of one display: ScreenCaptureKit frames into an MP4, and each sound source (microphone,
+/// computer) into a file of its own that is mixed into the video after Stop (see `AudioTrackWriter`, `AudioMerge`).
+/// Pausing drops samples and shifts later timestamps back, so the files have no gap (see `PauseTimeline`).
 final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     struct Failure: LocalizedError { let errorDescription: String? }
+
+    /// Where the computer's sound comes from: nowhere, every app (on the video stream), or one app (a stream of its own).
+    enum Computer {
+        case none
+        case all
+        case app(SCContentFilter)
+    }
+
+    /// The length in seconds and the sound files, still to be mixed into `output`.
+    struct Result {
+        let seconds: Double
+        let sounds: [URL]
+    }
 
     let output: URL
     /// Microphone level 0...1, on the recorder queue.
     var onLevel: (@Sendable (Float) -> Void)?
+    /// Computer sound level 0...1, on the recorder queue.
+    var onComputerLevel: (@Sendable (Float) -> Void)?
     /// The stream stopped by itself (display gone, permission pulled).
     var onStopped: (@Sendable (Error) -> Void)?
 
     private let queue = DispatchQueue(label: "net.solutionmax.capio.recorder")
     private var stream: SCStream?
+    private var tap: AudioTap?
     private var writer: AVAssetWriter?
     private var videoIn: AVAssetWriterInput?
-    private var audioIn: AVAssetWriterInput?
+    private var mic: AudioTrackWriter?
+    private var computer: AudioTrackWriter?
     private var firstPTS: CMTime?
     private var lastPTS = CMTime.zero
-    private var offset = CMTime.zero
-    private var pausedAt: CMTime?
-    private var resumePending = false
-    private var paused = false
+    private var timeline = PauseTimeline()
     private var micMuted = false
-    private var frameGap = CMTime(value: 1, timescale: 30)
+    private var computerMuted = false
+    /// Set on the recorder queue once the files are being finished: late buffers are dropped.
+    private var isFinished = false
     /// Pixel size of the video, known once `start` has run.
     private(set) var pixelSize = (width: 0, height: 0)
+    /// Every file this recording writes, for the size so far.
+    private(set) var files: [URL] = []
 
     init(output: URL) {
         self.output = output
     }
 
     /// `rect` is in display points with a top left origin, like the overlay. `size` caps the height; the stream scales down itself.
-    func start(display: SCDisplay, rect: CGRect, scale: CGFloat, excluding: [SCWindow], microphone: Bool, fps: Int,
-               size: VideoSize) async throws {
+    /// `micDevice` is the unique ID of the microphone, nil for none. Returns false when the computer's sound could not be started
+    /// (the picture and the microphone still record).
+    @discardableResult
+    func start(display: SCDisplay, rect: CGRect, scale: CGFloat, excluding: [SCWindow], micDevice: String?, computer source: Computer,
+               fps: Int, size: VideoSize) async throws -> Bool {
         let (w, h) = Quality.videoPixels(width: Int(rect.width * scale), height: Int(rect.height * scale), size: size)
         guard w >= 16, h >= 16 else { throw Failure(errorDescription: "The area is too small to record.") }
         pixelSize = (w, h)
         let rate = Quality.videoRate(width: w, height: h, wanted: fps)
         if rate != fps { log.info("area \(w)x\(h) is too large for \(fps) frames a second, recording at \(rate)") }
-        frameGap = CMTime(value: 1, timescale: CMTimeScale(rate))
         let cfg = SCStreamConfiguration()
         cfg.sourceRect = rect
         cfg.width = w
@@ -52,9 +73,16 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         cfg.showsCursor = true
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.queueDepth = 6
-        cfg.capturesAudio = false
-        cfg.captureMicrophone = microphone
-        if microphone { cfg.microphoneCaptureDeviceID = AVCaptureDevice.default(for: .audio)?.uniqueID }
+        cfg.captureMicrophone = micDevice != nil
+        if let micDevice { cfg.microphoneCaptureDeviceID = micDevice }
+        var allApps = false
+        if case .all = source { allApps = true }
+        cfg.capturesAudio = allApps
+        if allApps {
+            cfg.excludesCurrentProcessAudio = true
+            cfg.sampleRate = 48_000
+            cfg.channelCount = 2
+        }
 
         try? FileManager.default.removeItem(at: output)
         let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
@@ -67,76 +95,134 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         ])
         video.expectsMediaDataInRealTime = true
         writer.add(video)
-        if microphone {
-            let audio = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-                AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 48_000, AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 96_000,
-            ])
-            audio.expectsMediaDataInRealTime = true
-            if writer.canAdd(audio) { writer.add(audio); audioIn = audio }
-        }
         self.writer = writer
         videoIn = video
+        let base = output.deletingPathExtension().path
+        if micDevice != nil { mic = AudioTrackWriter(url: URL(fileURLWithPath: base + "-mic.m4a")) }
+        if case .none = source {} else { computer = AudioTrackWriter(url: URL(fileURLWithPath: base + "-computer.m4a")) }
+        files = [output] + [mic, computer].compactMap { $0?.url }
 
         let filter = SCContentFilter(display: display, excludingWindows: excluding)
         let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        if microphone { try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
+        if micDevice != nil { try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
+        if allApps { try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
         self.stream = stream
         try await stream.startCapture()
+
+        guard case .app(let appFilter) = source else { return true }
+        let tap = AudioTap()
+        tap.onSample = { [weak self] sb in self?.appendComputer(sb) }
+        do {
+            try await tap.start(filter: appFilter, queue: queue)
+            self.tap = tap
+            return true
+        } catch {
+            log.error("one app sound did not start: \(error.localizedDescription)")
+            queue.async { self.computer?.cancel(); self.computer = nil }
+            return false
+        }
     }
 
+    /// The moment is read on the recorder queue: every buffer handled before it was taken earlier, so nothing that is
+    /// already written can end up after a later one.
     func setPaused(_ p: Bool) {
         queue.async {
-            guard p != self.paused else { return }
-            self.paused = p
-            if p { self.pausedAt = self.lastPTS } else { self.resumePending = true }
+            let now = Self.hostNow()
+            if p { self.timeline.pause(at: now) } else { self.timeline.resume(at: now) }
         }
     }
 
-    func setMicMuted(_ m: Bool) { queue.async { self.micMuted = m } }
+    static func hostNow() -> CMTime { CMClockGetTime(CMClockGetHostTimeClock()) }
 
-    /// Stops and finishes the file; returns its length in seconds.
-    func stop() async throws -> Double {
+    func setMicMuted(_ m: Bool) { queue.async { self.micMuted = m } }
+    func setComputerMuted(_ m: Bool) { queue.async { self.computerMuted = m } }
+
+    /// What the files hold so far, read from disk.
+    func bytesWritten() -> Int64 {
+        files.reduce(Int64(0)) { sum, url in
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber
+            return sum + (size?.int64Value ?? 0)
+        }
+    }
+
+    /// Stops and finishes the files: the video in `output`, the sound in `Result.sounds`.
+    func stop() async throws -> Result {
         if let stream { try? await stream.stopCapture() }
         stream = nil
-        return try await withCheckedThrowingContinuation { (done: CheckedContinuation<Double, Error>) in
-            queue.async {
-                guard let writer = self.writer, writer.status == .writing, let first = self.firstPTS else {
-                    self.writer?.cancelWriting()
-                    try? FileManager.default.removeItem(at: self.output)
-                    done.resume(throwing: Failure(errorDescription: "Nothing was recorded. Try again."))
-                    return
-                }
-                self.videoIn?.markAsFinished()
-                self.audioIn?.markAsFinished()
-                let length = CMTimeGetSeconds(CMTimeSubtract(self.lastPTS, first))
-                writer.finishWriting {
-                    if writer.status == .completed {
-                        done.resume(returning: max(length, 0))
-                    } else {
-                        done.resume(throwing: writer.error ?? Failure(errorDescription: "The video could not be finished."))
-                    }
-                }
+        if let tap { await tap.stop() }
+        tap = nil
+        return try await withCheckedThrowingContinuation { (done: CheckedContinuation<Result, Error>) in
+            queue.async { self.finish(done) }
+        }
+    }
+
+    /// After the stream failed: stops whatever still runs and throws the files away.
+    func cancel() async {
+        if let stream { try? await stream.stopCapture() }
+        stream = nil
+        if let tap { await tap.stop() }
+        tap = nil
+        queue.async {
+            self.isFinished = true
+            if self.writer?.status == .writing { self.writer?.cancelWriting() }
+            [self.mic, self.computer].forEach { $0?.cancel() }
+            try? FileManager.default.removeItem(at: self.output)
+        }
+    }
+
+    /// On the recorder queue: every writer finished, then one answer.
+    private func finish(_ done: CheckedContinuation<Result, Error>) {
+        isFinished = true
+        let sounds = [mic, computer].compactMap { $0 }
+        guard let writer, writer.status == .writing, let first = firstPTS else {
+            if writer?.status == .writing { writer?.cancelWriting() }
+            sounds.forEach { $0.cancel() }
+            try? FileManager.default.removeItem(at: output)
+            done.resume(throwing: Failure(errorDescription: "Nothing was recorded. Try again."))
+            return
+        }
+        // The recording ends now (or where a pause began), also when the screen stood still since the last frame.
+        let end = max(timeline.position(at: Self.hostNow()), lastPTS)
+        videoIn?.markAsFinished()
+        writer.endSession(atSourceTime: end)
+        let length = max(CMTimeGetSeconds(CMTimeSubtract(end, first)), 0)
+        let group = DispatchGroup()
+        let found = FoundSounds()
+        for s in sounds {
+            group.enter()
+            s.finish(at: end) { url in
+                found.add(url)
+                group.leave()
             }
         }
+        group.enter()
+        writer.finishWriting { group.leave() }
+        group.notify(queue: queue) {
+            if writer.status == .completed {
+                done.resume(returning: Result(seconds: length, sounds: found.urls))
+            } else {
+                (found.urls + [self.output]).forEach { try? FileManager.default.removeItem(at: $0) }
+                done.resume(throwing: writer.error ?? Failure(errorDescription: "The video could not be finished."))
+            }
+        }
+    }
+
+    private final class FoundSounds: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list: [URL] = []
+        var urls: [URL] { lock.withLock { list } }
+        func add(_ url: URL?) { if let url { lock.withLock { list.append(url) } } }
     }
 
     // MARK: SCStreamOutput (recorder queue)
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard sb.isValid, let writer else { return }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sb)
+        guard sb.isValid, !isFinished, let writer else { return }
         switch type {
         case .screen:
-            guard Self.isComplete(sb) else { return }
-            if paused { return }
-            if resumePending, let pausedAt {
-                // The first frame after a pause lands one frame after the last one before it.
-                offset = CMTimeSubtract(CMTimeSubtract(pts, pausedAt), frameGap)
-                resumePending = false
-                self.pausedAt = nil
-            }
-            let shifted = CMTimeSubtract(pts, offset)
+            guard Self.isComplete(sb), let offset = timeline.offset(at: CMSampleBufferGetPresentationTimeStamp(sb)) else { return }
+            let shifted = CMTimeSubtract(CMSampleBufferGetPresentationTimeStamp(sb), offset)
             if firstPTS == nil {
                 guard writer.startWriting() else { return }
                 writer.startSession(atSourceTime: shifted)
@@ -145,13 +231,26 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             guard let videoIn, videoIn.isReadyForMoreMediaData, let out = Self.retimed(sb, by: offset) else { return }
             if videoIn.append(out) { lastPTS = shifted }
         case .microphone:
-            onLevel?(micMuted ? 0 : Self.level(sb))
-            guard !paused, !micMuted, firstPTS != nil, !resumePending, let audioIn, audioIn.isReadyForMoreMediaData,
-                  let out = Self.retimed(sb, by: offset), CMSampleBufferGetPresentationTimeStamp(out) >= (firstPTS ?? .zero) else { return }
-            audioIn.append(out)
+            onLevel?(micMuted ? 0 : AudioSamples.level(sb))
+            appendSound(sb, to: mic, muted: micMuted)
+        case .audio:
+            appendComputer(sb)
         default:
             return
         }
+    }
+
+    /// The computer's sound, from the video stream (all apps) or from the tap (one app); on the recorder queue.
+    private func appendComputer(_ sb: CMSampleBuffer) {
+        guard sb.isValid, !isFinished else { return }
+        onComputerLevel?(computerMuted ? 0 : AudioSamples.level(sb))
+        appendSound(sb, to: computer, muted: computerMuted)
+    }
+
+    private func appendSound(_ sb: CMSampleBuffer, to track: AudioTrackWriter?, muted: Bool) {
+        guard let track, let first = firstPTS, let offset = timeline.offset(at: CMSampleBufferGetPresentationTimeStamp(sb)),
+              let out = Self.retimed(sb, by: offset) else { return }
+        track.append(out, start: first, muted: muted)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -178,24 +277,6 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         CMSampleBufferCreateCopyWithNewTiming(allocator: nil, sampleBuffer: sb, sampleTimingEntryCount: count,
                                               sampleTimingArray: &infos, sampleBufferOut: &out)
         return out
-    }
-
-    /// Rough RMS of a float PCM buffer, scaled for a meter.
-    static func level(_ sb: CMSampleBuffer) -> Float {
-        guard let desc = CMSampleBufferGetFormatDescription(sb),
-              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
-              asbd.mFormatFlags & kAudioFormatFlagIsFloat != 0, asbd.mBitsPerChannel == 32,
-              let block = CMSampleBufferGetDataBuffer(sb) else { return 0 }
-        var length = 0
-        var pointer: UnsafeMutablePointer<CChar>?
-        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer) == noErr,
-              let pointer, length >= 4 else { return 0 }
-        let n = length / 4
-        let floats = UnsafeRawPointer(pointer).assumingMemoryBound(to: Float.self)
-        var sum: Float = 0
-        for i in stride(from: 0, to: n, by: 4) { sum += floats[i] * floats[i] }
-        let rms = (sum / Float(max(n / 4, 1))).squareRoot()
-        return min(1, rms * 6)
     }
 }
 

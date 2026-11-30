@@ -207,7 +207,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             delete: { [weak self] r in self?.library.delete(r) },
             deleteUpload: { [weak self] r in self?.library.deleteUpload(r) },
             openFolder: { [weak self] in self?.openFolder() },
-            settings: { [weak self] in self?.showSettings() }
+            settings: { [weak self] in self?.showSettings() },
+            editImage: { [weak self] r in
+                guard let self else { return }
+                self.popover.performClose(nil)
+                EditImageWindow.open(r, library: self.library)
+            },
+            trimVideo: { [weak self] r in
+                guard let self else { return }
+                self.popover.performClose(nil)
+                TrimWindow.open(r, library: self.library, afterRecording: false)
+            }
         )
     }
 }

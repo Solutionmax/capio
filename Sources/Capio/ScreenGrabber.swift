@@ -39,8 +39,31 @@ enum ScreenGrabber {
         return out
     }
 
+    /// The frontmost normal window under `point` (CG global space), captured on its own with see through corners and
+    /// without its shadow (`WindowShadow` adds one). Nil when no normal window is there.
+    @MainActor
+    static func grabWindow(at point: CGPoint) async throws -> (image: CGImage, scale: CGFloat, frame: CGRect)? {
+        guard let id = windowList().first(where: { $0.frame.contains(point) })?.id else { return nil }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        guard let window = content.windows.first(where: { $0.windowID == id }) else { return nil }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = CGFloat(filter.pointPixelScale)
+        let cfg = SCStreamConfiguration()
+        cfg.width = Int((filter.contentRect.width * scale).rounded())
+        cfg.height = Int((filter.contentRect.height * scale).rounded())
+        cfg.ignoreShadowsSingleWindow = true
+        cfg.shouldBeOpaque = false
+        cfg.showsCursor = false
+        cfg.captureResolution = .best
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        return (image, scale, window.frame)
+    }
+
     /// Window frames in CG global space (top left of the main display), front to back.
-    static func windowFrames() -> [CGRect] {
+    static func windowFrames() -> [CGRect] { windowList().map(\.frame) }
+
+    /// Normal windows of other apps, front to back, with their window number.
+    private static func windowList() -> [(id: CGWindowID, frame: CGRect)] {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
         else { return [] }
         let pid = Int(getpid())
@@ -48,10 +71,11 @@ enum ScreenGrabber {
             guard (w[kCGWindowLayer as String] as? Int) == 0,
                   (w[kCGWindowOwnerPID as String] as? Int) != pid,
                   (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let number = w[kCGWindowNumber as String] as? Int,
                   let d = w[kCGWindowBounds as String] as? NSDictionary,
                   let r = CGRect(dictionaryRepresentation: d),
                   r.width > 40, r.height > 40 else { return nil }
-            return r
+            return (CGWindowID(number), r)
         }
     }
 }

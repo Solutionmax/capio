@@ -7,6 +7,8 @@ final class CaptureController: OverlayDelegate {
     private var windows: [OverlayWindow] = []
     private var starting = false
     private var session: RecordingSession?
+    /// Video or GIF chosen, not started yet: the ready bar and the countdown.
+    private var ready: ReadyStep?
     let library: Library
     let openSettings: () -> Void
     /// The running recording's time for the menu bar, nil when it ends.
@@ -58,6 +60,7 @@ final class CaptureController: OverlayDelegate {
         Task {
             defer { starting = false }
             do {
+                if Prefs.windowShadow, try await saveWindowWithShadow(at: mouse) { return }
                 let shots = try await ScreenGrabber.grabAll()
                 guard let shot = shots.first(where: { NSMouseInRect(mouse, $0.screen.frame, false) }) ?? shots.first else { return }
                 let frame = shot.screen.frame
@@ -73,16 +76,56 @@ final class CaptureController: OverlayDelegate {
         }
     }
 
+    /// The window under the mouse on its own, with shadow and see through corners. False when there is no window
+    /// there or ScreenCaptureKit gave nothing usable; the caller then crops the screen as before.
+    private func saveWindowWithShadow(at mouse: NSPoint) async throws -> Bool {
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        guard let shot = try await ScreenGrabber.grabWindow(at: CGPoint(x: mouse.x, y: top - mouse.y)),
+              shot.image.width > 1, shot.image.height > 1, let shadowed = WindowShadow.add(to: shot.image, scale: shot.scale)
+        else { return false }
+        let image = Prefs.imageFormat == .png ? shadowed : (Flatten.onWhite(shadowed) ?? shadowed)
+        Flash.show(CGRect(x: shot.frame.minX, y: top - shot.frame.maxY, width: shot.frame.width, height: shot.frame.height))
+        library.saveScreenshot(image, scale: shot.scale)
+        return true
+    }
+
+    /// A clicked window, drawings included: its round corners cut out with the window's own shape, then the shadow.
+    /// Anything that does not line up saves the plain picture, as before.
+    private func saveWithShadow(_ image: CGImage, scale: CGFloat, window point: CGPoint) {
+        Task {
+            var out = image
+            if let shot = try? await ScreenGrabber.grabWindow(at: point),
+               let cut = WindowShadow.cutCorners(image, like: shot.image),
+               let shadowed = WindowShadow.add(to: cut, scale: scale) {
+                out = Prefs.imageFormat == .png ? shadowed : (Flatten.onWhite(shadowed) ?? shadowed)
+            }
+            library.saveScreenshot(out, scale: scale)
+        }
+    }
+
+    /// The middle of a window given in a screen's view points, in CG global space.
+    private func globalCenter(of r: CGRect, on screen: NSScreen) -> CGPoint? {
+        guard let id = screen.displayID else { return nil }
+        let b = CGDisplayBounds(id)
+        return CGPoint(x: b.minX + r.midX, y: b.minY + r.midY)
+    }
+
     func overlayDidBeginSelection(_ canvas: CanvasView) {
         for w in windows where w.canvas !== canvas { w.canvas.clearSelection() }
         if let w = canvas.window, !w.isKeyWindow { w.makeKeyAndOrderFront(nil) }
     }
 
     func overlay(_ canvas: CanvasView, finished action: OverlayAction) {
+        // Video or GIF no longer start at once: first the ready step, in the same overlay.
+        if action == .screencast || action == .gif, canvas.selection != nil, ready == nil {
+            beginReady(action == .gif ? .gif : .screencast, canvas: canvas)
+            return
+        }
+        ready?.shutDown()
+        ready = nil
         let scale = canvas.frozen.scale
-        let screen = canvas.frozen.screen
-        let area = canvas.selection
         let image = action == .capture || action == .pin ? canvas.export() : nil
+        let window = Prefs.windowShadow ? canvas.pickedWindow.flatMap { globalCenter(of: $0, on: canvas.frozen.screen) } : nil
         close()
         // Give the keyboard back to the app the user came from, so ⌘V pastes there at once.
         if action != .settings { NSApp.deactivate() }
@@ -90,21 +133,62 @@ final class CaptureController: OverlayDelegate {
         case .cancel:
             break
         case .capture:
-            if let image { library.saveScreenshot(image, scale: scale) }
+            guard let image else { break }
+            if let window { saveWithShadow(image, scale: scale, window: window) } else { library.saveScreenshot(image, scale: scale) }
         case .pin:
             if let image { PinWindow.show(image, scale: scale) }
         case .settings:
             openSettings()
         case .screencast, .gif:
-            if let area { record(action == .gif ? .gif : .screencast, screen: screen, rect: area) }
+            break // only through the ready step, see above
         }
     }
 
     /// Stops a running recording (menu bar click, shortcut).
     func stopRecording() { session?.stop() }
 
-    private func record(_ kind: CaptureKind, screen: NSScreen, rect: CGRect) {
-        let s = RecordingSession(kind: kind, screen: screen, rect: rect, library: library)
+    // MARK: ready step
+
+    private func beginReady(_ kind: CaptureKind, canvas: CanvasView) {
+        guard let root = canvas.superview as? OverlayRoot else { return }
+        let step = ReadyStep(kind: kind, root: root, screen: canvas.frozen.screen)
+        step.onBack = { [weak self] in self?.endReady() }
+        step.onCountdown = { [weak self] on in self?.windows.forEach { $0.ignoresMouseEvents = on } }
+        step.onGo = { [weak self] step in self?.go(step) }
+        ready = step
+        for w in windows {
+            w.root?.setLive(true)
+            w.canvas.isLocked = w.canvas !== canvas
+            w.canvas.onStageKey = { [weak step] key in step?.handle(key) }
+        }
+        step.begin()
+    }
+
+    /// Back from the ready step to the selection with the round buttons, over the frozen picture again.
+    private func endReady() {
+        ready = nil
+        for w in windows {
+            w.root?.setLive(false)
+            w.canvas.isLocked = false
+            w.canvas.onStageKey = nil
+            w.ignoresMouseEvents = false
+        }
+    }
+
+    /// The countdown is over (or Return): the overlay goes, the recording starts.
+    private func go(_ step: ReadyStep) {
+        guard let rect = step.selection else { return }
+        let options = step.options()
+        let camera = step.takeCamera()
+        step.shutDown()
+        ready = nil
+        close()
+        NSApp.deactivate()
+        record(step.kind, screen: step.screen, rect: rect, options: options, camera: camera)
+    }
+
+    private func record(_ kind: CaptureKind, screen: NSScreen, rect: CGRect, options: RecordingOptions, camera: CameraBubble?) {
+        let s = RecordingSession(kind: kind, screen: screen, rect: rect, library: library, options: options, camera: camera)
         s.onTick = { [weak self] t in self?.onRecordingTick?(t) }
         s.onEnd = { [weak self] in
             self?.session = nil

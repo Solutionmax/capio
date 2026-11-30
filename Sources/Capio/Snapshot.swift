@@ -71,6 +71,11 @@ enum Snapshot {
         try save(exported, dir, "4-export")
         let text = OCR.text(in: exported)
         try text.write(to: dir.appendingPathComponent("4-export-ocr.txt"), atomically: true, encoding: .utf8)
+        // Bar check: a selection down to the bottom (the bar must go above) and a thin one at the top (menu bar).
+        canvas.demo(selection: CGRect(x: 172, y: 420, width: 596, height: 470), annotations: [], tool: nil)
+        try save(overlay(root, frozen: frozen), dir, "2-selected-low")
+        canvas.demo(selection: CGRect(x: 0, y: 0, width: 1440, height: 24), annotations: [], tool: nil)
+        try save(overlay(root, frozen: frozen), dir, "2-selected-thin")
 
         let thumb = Exporter.nsImage(exported, scale: scale)
         let local = CaptureRecord(fileName: "Capio demo.png", kind: .screenshot, createdAt: Date(), bytes: 1, pixelWidth: 1, pixelHeight: 1)
@@ -90,6 +95,7 @@ enum Snapshot {
                                      pin: noop, copyText: noop, delete: noop, deleteUpload: noop, openFolder: {}, settings: {})
         try save(try await render(HistoryView(library: library, actions: actions), settle: 1.5), dir, "8-history")
         try save(try await render(HistoryView(library: library, actions: actions, filter: .shared), settle: 1.5), dir, "8-history-public")
+        try await editing(into: dir, exported: exported, scale: scale)
         try await settingsWindow(into: dir)
 
         Toast.shared.demo(.updated("0.7.1"), thumbnail: nil)
@@ -113,6 +119,7 @@ enum Snapshot {
         try checkFormats(exported, scale: scale, into: dir)
         try checkSelecting(canvas, in: host, into: dir)
         try await checkToastPanel(into: dir)
+        try await recordingScenes(frozen: frozen, into: dir)
         try "ok \(Date())\n".write(to: dir.appendingPathComponent("DONE.txt"), atomically: true, encoding: .utf8)
     }
 
@@ -215,7 +222,7 @@ enum Snapshot {
         direct.orderOut(nil)
         try "opened on sharing \(Int(born))\n".write(to: dir.appendingPathComponent("9-settings-direct.txt"), atomically: true, encoding: .utf8)
         guard abs(born - heights[SettingsTab.sharing.rawValue]) < 2 else { throw SnapshotError("opened on Sharing at \(born), pane is \(heights[SettingsTab.sharing.rawValue])") }
-        guard tabs.tabViewItems.count == 5, Set(heights).count > 1, heights.allSatisfy({ $0 > 150 && $0 < 700 }) else {
+        guard tabs.tabViewItems.count == 5, Set(heights).count > 1, heights.allSatisfy({ $0 > 150 && $0 < 800 }) else {
             throw SnapshotError("settings window does not follow its panes: \(heights)")
         }
     }

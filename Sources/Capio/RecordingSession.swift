@@ -17,11 +17,26 @@ enum Permissions {
     }
 }
 
+/// How a recording starts, as set in the ready step.
+struct RecordingOptions {
+    var mic: MicChoice = .off
+    var micMuted = false
+    var computer: SystemAudio = .off
+    var computerApp = ""
+    var computerMuted = false
+}
+
 @MainActor
 final class RecordingModel: ObservableObject {
     @Published var elapsed: Double = 0
+    @Published var bytes: Int64 = 0
     @Published var level: Float = 0
+    @Published var computerLevel: Float = 0
+    /// Which sources are recorded at all; `micOn` and `computerOn` say whether they are muted.
+    @Published var hasMic = true
+    @Published var hasComputer = false
     @Published var micOn = true
+    @Published var computerOn = true
     @Published var camOn = false
     @Published var paused = false
     @Published var saving = false
@@ -30,7 +45,7 @@ final class RecordingModel: ObservableObject {
     init(kind: CaptureKind) { self.kind = kind }
 }
 
-/// One screencast or GIF: red frame, control bar, optional webcam bubble, click rings, then save and upload.
+/// One screencast or GIF: red frame, control bar, optional webcam bubble, click rings, then sound mixed in, save and upload.
 @MainActor
 final class RecordingSession {
     let kind: CaptureKind
@@ -42,13 +57,17 @@ final class RecordingSession {
     var onEnd: (() -> Void)?
 
     private let library: Library
+    private let options: RecordingOptions
     private var recorder: ScreenRecorder?
+    /// The stream ended on its own before the start was through.
+    private var endedWhileStarting: Error?
     private var frame: NSWindow?
     private var bar: NSPanel?
     private var camera: CameraBubble?
     private var clicks: ClickLayer?
     private var clickMonitor: Any?
     private var timer: Timer?
+    private var ticks = 0
     private var startedAt = Date()
     private var pausedTotal: Double = 0
     private var pausedSince: Date?
@@ -56,11 +75,14 @@ final class RecordingSession {
     /// Read once, so a GIF is made at the rate it was recorded at.
     private let gifRate = Prefs.gifRate
 
-    init(kind: CaptureKind, screen: NSScreen, rect: CGRect, library: Library) {
+    /// `camera` is the webcam bubble from the ready step, already on screen; nil for none.
+    init(kind: CaptureKind, screen: NSScreen, rect: CGRect, library: Library, options: RecordingOptions, camera: CameraBubble?) {
         self.kind = kind
         self.screen = screen
         self.rect = rect
         self.library = library
+        self.options = options
+        self.camera = camera
         model = RecordingModel(kind: kind)
         temp = FileManager.default.temporaryDirectory.appendingPathComponent("capio-\(UUID().uuidString).mp4")
     }
@@ -71,12 +93,18 @@ final class RecordingSession {
     }
 
     func start() async {
-        let mic = kind == .screencast ? await Permissions.microphone() : false
-        model.micOn = mic && UserDefaults.standard.object(forKey: Prefs.Key.micOn) as? Bool ?? true
+        let micDevice = await microphone()
+        model.hasMic = micDevice != nil
+        model.micOn = !options.micMuted
+        let computer = await computerSource()
+        model.computerOn = !options.computerMuted
+        if let camera {
+            camera.level = .statusBar
+            model.camOn = true
+        }
         showFrame()
         showBar()
         if Prefs.clickRings { showClickLayer() }
-        if kind == .screencast, UserDefaults.standard.bool(forKey: Prefs.Key.camOn) { await setCamera(true) }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let id = screen.displayID, let display = content.displays.first(where: { $0.displayID == id }) else {
@@ -84,31 +112,88 @@ final class RecordingSession {
             }
             let ours = [bar, frame].compactMap { $0?.windowNumber }.map { CGWindowID($0) }
             let excluded = content.windows.filter { ours.contains($0.windowID) }
-            let rec = ScreenRecorder(output: temp)
-            rec.onLevel = { [weak model] l in Task { @MainActor in model?.level = l } }
-            rec.onStopped = { [weak self] e in Task { @MainActor in self?.fail(e) } }
-            // A GIF is recorded at full size and scaled when it is made, so its width stays a free choice.
-            try await rec.start(display: display, rect: rect, scale: screen.backingScaleFactor, excluding: excluded,
-                                microphone: mic, fps: kind == .gif ? gifRate : Prefs.videoRate,
-                                size: kind == .gif ? .original : Prefs.videoSize)
-            rec.setMicMuted(!model.micOn)
-            recorder = rec
-            startedAt = Date()
-            timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.tick() }
-            }
-            tick()
+            try await startRecorder(display: display, excluded: excluded, micDevice: micDevice, computer: computer)
         } catch {
             fail(error)
         }
     }
 
+    /// The recorder itself. A start that fails stops whatever did start (a stream, the one app tap).
+    private func startRecorder(display: SCDisplay, excluded: [SCWindow], micDevice: AVCaptureDevice?, computer: ScreenRecorder.Computer) async throws {
+        let rec = ScreenRecorder(output: temp)
+        rec.onLevel = { [weak model] l in Task { @MainActor in model?.level = l } }
+        rec.onComputerLevel = { [weak model] l in Task { @MainActor in model?.computerLevel = l } }
+        rec.onStopped = { [weak self] e in Task { @MainActor in self?.streamEnded(e) } }
+        // Muted in the ready step: silent from the first buffer on.
+        rec.setMicMuted(!model.micOn)
+        rec.setComputerMuted(!model.computerOn)
+        let computerOK: Bool
+        do {
+            // A GIF is recorded at full size and scaled when it is made, so its width stays a free choice.
+            computerOK = try await rec.start(display: display, rect: rect, scale: screen.backingScaleFactor, excluding: excluded,
+                                             micDevice: micDevice?.uniqueID, computer: computer,
+                                             fps: kind == .gif ? gifRate : Prefs.videoRate,
+                                             size: kind == .gif ? .original : Prefs.videoSize)
+        } catch {
+            await rec.cancel()
+            throw error
+        }
+        if !computerOK, model.hasComputer {
+            model.hasComputer = false
+            fitBar()
+            Toast.shared.showError("No computer audio", detail: "The computer's sound could not be started. The picture and the microphone are recorded.")
+        }
+        recorder = rec
+        startedAt = Date()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        tick()
+        if let early = endedWhileStarting { streamEnded(early) }
+    }
+
+    /// The microphone to record, nil for none (a GIF, Off, or no permission).
+    private func microphone() async -> AVCaptureDevice? {
+        guard kind == .screencast, options.mic.isOn else { return nil }
+        guard await Permissions.microphone() else {
+            log.info("no microphone access, recording without it")
+            return nil
+        }
+        return Microphones.device(for: options.mic)
+    }
+
+    /// Where the computer's sound comes from. One app that does not run gives none, with a notice.
+    private func computerSource() async -> ScreenRecorder.Computer {
+        model.hasComputer = false
+        guard kind == .screencast else { return .none }
+        switch options.computer {
+        case .off:
+            return .none
+        case .all:
+            model.hasComputer = true
+            return .all
+        case .app:
+            if let filter = try? await AudioTap.filter(.app, app: options.computerApp, displayID: screen.displayID) {
+                model.hasComputer = true
+                return .app(filter)
+            }
+            let name = options.computerApp.isEmpty ? "No app is chosen" : "\(SoundApps.name(of: options.computerApp)) is not running"
+            Toast.shared.showError("No computer audio", detail: "\(name), so its sound is not in this recording.")
+            return .none
+        }
+    }
+
     // MARK: controls
 
+    /// Mutes for this recording only; the choice in Settings stays.
     func toggleMic() {
         model.micOn.toggle()
-        UserDefaults.standard.set(model.micOn, forKey: Prefs.Key.micOn)
         recorder?.setMicMuted(!model.micOn)
+    }
+
+    func toggleComputer() {
+        model.computerOn.toggle()
+        recorder?.setComputerMuted(!model.computerOn)
     }
 
     func toggleCamera() {
@@ -127,7 +212,14 @@ final class RecordingSession {
         tick()
     }
 
-    func stop() {
+    func stop() { finish(trim: false) }
+
+    /// The scissors: stop, save, and open Trim Video.
+    func stopAndTrim() { finish(trim: true) }
+
+    /// Stop, or the stream ended by itself (`early`: display asleep or changed, a stream error). Either way what was
+    /// written is saved; only a recording without a single frame is thrown away.
+    private func finish(trim: Bool, early: Error? = nil) {
         guard let recorder, !model.saving else { return }
         model.saving = true
         timer?.invalidate()
@@ -135,22 +227,103 @@ final class RecordingSession {
         Task {
             defer { close() }
             do {
-                let seconds = try await recorder.stop()
+                let result = try await recorder.stop()
                 if kind == .gif {
-                    Toast.shared.showWorking("Making your GIF…")
-                    let gif = temp.deletingPathExtension().appendingPathExtension("gif")
-                    let size = try await GIFMaker.make(from: temp, to: gif, fps: Double(gifRate), maxWidth: CGFloat(Prefs.gifWidth))
-                    try? FileManager.default.removeItem(at: temp)
-                    library.saveRecording(from: gif, kind: .gif, duration: seconds, pixelSize: size)
+                    try await saveGIF(result)
+                    if let early { tellLater("The GIF stopped early", "\(early.localizedDescription) What was recorded until then is saved.") }
                 } else {
-                    library.saveRecording(from: temp, kind: .screencast, duration: seconds, pixelSize: recorder.pixelSize)
+                    let (file, kept, problem) = await withSound(result)
+                    library.saveRecording(from: file, kind: .screencast, duration: result.seconds, pixelSize: recorder.pixelSize,
+                                          trim: trim && early == nil)
+                    var lines: [String] = []
+                    if let early { lines.append("\(early.localizedDescription) What was recorded until then is saved.") }
+                    if let problem { lines.append(problem + keep(kept)) }
+                    if !lines.isEmpty {
+                        tellLater(early != nil ? "The recording stopped early" : "The video has no sound", lines.joined(separator: " "))
+                    }
                 }
             } catch {
-                Toast.shared.showError("Recording failed", detail: error.localizedDescription)
+                let detail = early.map { "\($0.localizedDescription) " } ?? ""
+                Toast.shared.showError(early != nil ? "Recording stopped" : "Recording failed", detail: detail + error.localizedDescription)
             }
         }
     }
 
+    /// A notice after the saved one (which it replaces), for what the user must know about the saved file.
+    private func tellLater(_ title: String, _ detail: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { Toast.shared.showError(title, detail: detail) }
+    }
+
+    /// The recording turned into a GIF; on failure neither the video nor a half GIF stays behind.
+    private func saveGIF(_ result: ScreenRecorder.Result) async throws {
+        Toast.shared.showWorking("Making your GIF…")
+        let gif = temp.deletingPathExtension().appendingPathExtension("gif")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        do {
+            let size = try await GIFMaker.make(from: temp, to: gif, fps: Double(gifRate), maxWidth: CGFloat(Prefs.gifWidth))
+            library.saveRecording(from: gif, kind: .gif, duration: result.seconds, pixelSize: size)
+        } catch {
+            try? FileManager.default.removeItem(at: gif)
+            throw error
+        }
+    }
+
+    /// Sound files that could not be mixed in go to the captures folder, next to the video, named after it.
+    /// Returns where they went, for the notice.
+    private func keep(_ sounds: [URL]) -> String {
+        let folder = Prefs.folder
+        let stem = CaptureNaming.fileName(kind: .screencast, date: Date()) { _ in false }.replacingOccurrences(of: ".mp4", with: "")
+        var names: [String] = []
+        for url in sounds {
+            let part = url.lastPathComponent.hasSuffix("-mic.m4a") ? "microphone" : "computer audio"
+            var name = "\(stem) \(part).m4a"
+            var n = 2
+            while FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
+                name = "\(stem) \(part) (\(n)).m4a"
+                n += 1
+            }
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: url, to: folder.appendingPathComponent(name))
+                names.append(name)
+            } catch {
+                log.error("could not keep \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        guard !names.isEmpty else { return " The sound could not be kept either." }
+        return " The sound is next to the video in \(Prefs.folderDisplay): " + names.joined(separator: ", ") + "."
+    }
+
+    /// The video with its sound mixed into one track. When that fails: the video alone, the sound files to keep,
+    /// and what to tell the user.
+    private func withSound(_ result: ScreenRecorder.Result) async -> (URL, [URL], String?) {
+        guard !result.sounds.isEmpty else { return (temp, [], nil) }
+        let mixed = temp.deletingLastPathComponent().appendingPathComponent("capio-\(UUID().uuidString).mp4")
+        let notice = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if !Task.isCancelled { Toast.shared.showWorking("Adding the sound…") }
+        }
+        defer { notice.cancel() }
+        do {
+            try await AudioMerge.merge(video: temp, sounds: result.sounds, into: mixed)
+            try? FileManager.default.removeItem(at: temp)
+            result.sounds.forEach { try? FileManager.default.removeItem(at: $0) }
+            return (mixed, [], nil)
+        } catch {
+            log.error("mixing the sound failed: \(error.localizedDescription)")
+            return (temp, result.sounds, "Mixing the sound into the video failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// The stream ended by itself: save what is there, like Stop. While starting, the start finishes first.
+    private func streamEnded(_ error: Error) {
+        guard recorder != nil else { endedWhileStarting = error; return }
+        guard !model.saving else { log.info("stream ended while saving: \(error.localizedDescription)"); return }
+        log.error("recording stream ended: \(error.localizedDescription)")
+        finish(trim: false, early: error)
+    }
+
+    /// The recording could not start: nothing to save.
     private func fail(_ error: Error) {
         log.error("recording failed: \(error.localizedDescription)")
         Toast.shared.showError("Recording stopped", detail: error.localizedDescription)
@@ -163,6 +336,12 @@ final class RecordingSession {
         let paused = pausedSince.map { Date().timeIntervalSince($0) } ?? 0
         model.elapsed = Date().timeIntervalSince(startedAt) - pausedTotal - paused
         onTick?(CaptureNaming.duration(model.elapsed))
+        ticks += 1
+        // About once a second: the size from disk, and room for a longer time or size.
+        if ticks % 4 == 1, let recorder {
+            model.bytes = recorder.bytesWritten()
+            fitBar()
+        }
     }
 
     private func setCamera(_ on: Bool) async {
@@ -171,16 +350,14 @@ final class RecordingSession {
                 Toast.shared.showError("No camera access", detail: "Allow Capio in System Settings, Privacy & Security, Camera.")
                 return
             }
-            let size: CGFloat = min(150, rect.width / 3, rect.height / 2)
-            let origin = NSPoint(x: cocoaRect.maxX - size - 14, y: cocoaRect.minY + 14)
-            camera = CameraBubble(frame: NSRect(origin: origin, size: NSSize(width: size, height: size)))
+            camera = CameraBubble(frame: CameraBubble.frame(in: cocoaRect))
             camera?.orderFrontRegardless()
         } else {
             camera?.shutDown()
             camera = nil
         }
         model.camOn = camera != nil
-        UserDefaults.standard.set(model.camOn, forKey: "camOn")
+        UserDefaults.standard.set(model.camOn, forKey: Prefs.Key.camOn)
     }
 
     // MARK: windows
@@ -203,7 +380,9 @@ final class RecordingSession {
         let host = NSHostingView(rootView: RecordingBar(model: model, mic: { [weak self] in self?.toggleMic() },
                                                         camera: { [weak self] in self?.toggleCamera() },
                                                         pause: { [weak self] in self?.togglePause() },
-                                                        stop: { [weak self] in self?.stop() }))
+                                                        stop: { [weak self] in self?.stop() },
+                                                        computer: { [weak self] in self?.toggleComputer() },
+                                                        trim: { [weak self] in self?.stopAndTrim() }))
         let size = host.fittingSize
         let local = SelectionMath.barOrigin(selection: rect, barSize: size, bounds: CGRect(origin: .zero, size: screen.frame.size))
         let origin = NSPoint(x: screen.frame.minX + local.x, y: screen.frame.maxY - local.y - size.height)
@@ -219,6 +398,15 @@ final class RecordingSession {
         p.contentView = host
         p.orderFrontRegardless()
         bar = p
+    }
+
+    /// Keeps the bar as wide as its content (the time and size grow, a source can drop out), centred where it was.
+    private func fitBar() {
+        guard let bar, let host = bar.contentView else { return }
+        let want = host.fittingSize
+        guard abs(want.width - bar.frame.width) > 0.5 else { return }
+        let f = bar.frame
+        bar.setFrame(NSRect(x: f.midX - want.width / 2, y: f.minY, width: want.width, height: f.height), display: true)
     }
 
     private func showClickLayer() {
@@ -314,6 +502,8 @@ final class ClickLayer: NSPanel {
 /// Round webcam preview, movable, recorded with the screen.
 final class CameraBubble: NSPanel {
     private let session = AVCaptureSession()
+    /// Start and stop in order, so the camera light cannot stay on after the bubble is gone.
+    private let control = DispatchQueue(label: "net.solutionmax.capio.camera")
 
     init(frame: NSRect) {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -340,99 +530,21 @@ final class CameraBubble: NSPanel {
             preview.connection?.isVideoMirrored = true
             view.layer?.insertSublayer(preview, at: 0)
             let s = session
-            DispatchQueue.global(qos: .userInitiated).async { s.startRunning() }
+            control.async { s.startRunning() }
         }
         contentView = view
     }
 
+    /// Where the bubble goes in an area (Cocoa screen coordinates): the bottom right corner, at most 150 points.
+    static func frame(in area: NSRect) -> NSRect {
+        let size: CGFloat = min(150, area.width / 3, area.height / 2)
+        return NSRect(x: area.maxX - size - 14, y: area.minY + 14, width: size, height: size)
+    }
+
     func shutDown() {
         let s = session
-        DispatchQueue.global(qos: .userInitiated).async { s.stopRunning() }
+        control.async { s.stopRunning() }
         orderOut(nil)
     }
 }
 
-struct RecordingBar: View {
-    @ObservedObject var model: RecordingModel
-    let mic: () -> Void
-    let camera: () -> Void
-    let pause: () -> Void
-    let stop: () -> Void
-    @State private var blink = false
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Circle().fill(Color.red).frame(width: 9, height: 9)
-                .opacity(model.paused || blink ? 0.35 : 1)
-                .animation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true), value: blink)
-                .onAppear { blink = true }
-                .padding(.leading, 14)
-            Text(model.saving ? "Saving…" : CaptureNaming.duration(model.elapsed))
-                .font(.system(size: 14, weight: .semibold, design: .monospaced)).monospacedDigit()
-                .padding(.horizontal, 8)
-            Rectangle().fill(.white.opacity(0.22)).frame(width: 0.5, height: 22).padding(.horizontal, 4)
-            if model.kind == .screencast {
-                BarButton(help: model.micOn ? "Microphone on" : "Microphone off", action: mic) {
-                    HStack(spacing: 6) {
-                        Image(systemName: model.micOn ? "mic.fill" : "mic.slash.fill")
-                        if model.micOn { LevelMeter(level: model.level) }
-                    }
-                }
-                BarButton(help: model.camOn ? "Hide webcam" : "Show webcam", action: camera) {
-                    Image(systemName: model.camOn ? "video.fill" : "video.slash.fill")
-                }
-            }
-            BarButton(help: model.paused ? "Resume" : "Pause", action: pause) {
-                Image(systemName: model.paused ? "play.fill" : "pause.fill")
-            }
-            Button(action: stop) {
-                HStack(spacing: 6) {
-                    RoundedRectangle(cornerRadius: 2.5).fill(.white).frame(width: 10, height: 10)
-                    Text("Stop").font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                }
-                .fixedSize()
-                .padding(.horizontal, 13).frame(height: 36)
-                .background(Capsule().fill(Color(nsColor: .systemRed)))
-            }
-            .buttonStyle(.plain).help("Stop and save (⌃⌘4)").disabled(model.saving).padding(.leading, 4)
-        }
-        .fixedSize()
-        .foregroundStyle(.white)
-        .padding(.trailing, 5)
-        .frame(height: 46)
-        .background(Capsule().fill(Color(white: 0.1, opacity: 0.82)))
-        .overlay(Capsule().stroke(.white.opacity(0.12), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.4), radius: 14, y: 6)
-        .padding(14)
-        .environment(\.colorScheme, .dark)
-    }
-}
-
-struct BarButton<Label: View>: View {
-    let help: String
-    let action: () -> Void
-    @ViewBuilder let label: () -> Label
-    @State private var hover = false
-
-    var body: some View {
-        Button(action: action) {
-            label().font(.system(size: 15, weight: .semibold)).padding(.horizontal, 10).frame(minWidth: 36, minHeight: 36)
-                .background(Capsule().fill(.white.opacity(hover ? 0.14 : 0)))
-        }
-        .buttonStyle(.plain).help(help).onHover { hover = $0 }
-    }
-}
-
-struct LevelMeter: View {
-    let level: Float
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 2) {
-            ForEach(0..<4) { i in
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Float(i) / 4 < level ? Color.green : Color.white.opacity(0.25))
-                    .frame(width: 3, height: CGFloat(5 + i * 3))
-            }
-        }
-        .animation(.easeOut(duration: 0.12), value: level)
-    }
-}

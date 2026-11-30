@@ -78,7 +78,6 @@ struct SettingsPane: View {
 private struct GeneralPane: View {
     @State private var folder = Prefs.folderDisplay
     @State private var loginItem = SMAppService.mainApp.status == .enabled
-    @State private var screenOK = ScreenGrabber.hasPermission
     @State private var problem = ""
     @ObservedObject private var updates = UpdateController.shared
     @AppStorage(Prefs.Key.autoCheck) private var autoCheck = true
@@ -99,21 +98,7 @@ private struct GeneralPane: View {
                     Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Color.orange).font(.callout)
                 }
             }
-            Section {
-                LabeledContent("Screen Recording") {
-                    HStack {
-                        Text(screenOK ? "Allowed" : "Not allowed").foregroundStyle(screenOK ? Color.green : Color.orange)
-                        if !screenOK {
-                            Button("Open System Settings") {
-                                ScreenGrabber.requestPermission()
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            PermissionsSection()
             Section("Updates") {
                 Toggle(isOn: $autoCheck) {
                     Text("Check for updates automatically")
@@ -130,9 +115,6 @@ private struct GeneralPane: View {
                     Text(updates.status)
                 }
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            screenOK = ScreenGrabber.hasPermission
         }
     }
 
@@ -165,6 +147,7 @@ private struct ScreenshotsPane: View {
     @AppStorage(Prefs.Key.drawColor) private var drawColor = 0
     @AppStorage(Prefs.Key.imageFormat) private var format = ImageFormat.png
     @AppStorage(Prefs.Key.imageSize) private var size = ImageSize.retina
+    @AppStorage(Prefs.Key.windowShadow) private var shadow = true
 
     var body: some View {
         Form {
@@ -177,6 +160,14 @@ private struct ScreenshotsPane: View {
                 }
             } footer: {
                 Text("While drawing, 1 to 5 switch the colour.").font(.footnote).foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("Include the window shadow", isOn: $shadow)
+            } header: {
+                Text("Window screenshots")
+            } footer: {
+                Text("For Window screenshot. PNG keeps the shadow see through; with JPEG the shadow sits on white.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             Section {
                 ChoicePicker("Format", ImageFormat.allCases, selection: $format) { $0.title }
@@ -211,13 +202,20 @@ private struct ChoicePicker<Value: Hashable>: View {
 }
 
 private struct ScreencastsPane: View {
-    @AppStorage(Prefs.Key.micOn) private var mic = true
+    // Before 0.8 the microphone was a toggle; nothing stored yet means what that toggle said.
+    @AppStorage(Prefs.Key.micDevice) private var micDevice = Prefs.micChoice.stored
+    @AppStorage(Prefs.Key.systemAudio) private var systemAudio = SystemAudio.off
+    @AppStorage(Prefs.Key.systemAudioApp) private var systemApp = ""
+    @AppStorage(Prefs.Key.countdown) private var countdown = Countdown.standard
     @AppStorage(Prefs.Key.camOn) private var cam = false
     @AppStorage(Prefs.Key.clickRings) private var rings = true
     @AppStorage(Prefs.Key.videoSize) private var videoSize = VideoSize.original
     @AppStorage(Prefs.Key.videoRate) private var videoRate = Quality.defaultVideoRate
     @AppStorage(Prefs.Key.gifWidth) private var gifWidth = Quality.defaultGIFWidth
     @AppStorage(Prefs.Key.gifRate) private var gifRate = Quality.defaultGIFRate
+    @State private var mics = Microphones.all()
+    @State private var apps: [SoundApp] = []
+    @State private var visible = false
 
     /// The main display in pixels, for the megabytes in the hint.
     private var screenPixels: (width: Int, height: Int) {
@@ -228,7 +226,27 @@ private struct ScreencastsPane: View {
     var body: some View {
         Form {
             Section {
-                Toggle("Microphone on when a screencast starts", isOn: $mic)
+                Picker("Microphone", selection: $micDevice) {
+                    Text("Off").tag(MicChoice.off.stored)
+                    Text("System default").tag(MicChoice.systemDefault.stored)
+                    Divider()
+                    ForEach(mics) { Text($0.name).tag($0.id) }
+                    if case .device(let id) = MicChoice(stored: micDevice), !mics.contains(where: { $0.id == id }) {
+                        Text("Not connected").tag(id)
+                    }
+                }
+                ChoicePicker("Computer audio", SystemAudio.allCases, selection: $systemAudio) { $0.title }
+                if systemAudio == .app { appPicker }
+            } footer: {
+                Text("Records what you hear, also through a headset. Microphone and computer audio end up in one sound track. Let people know you are recording.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Section {
+                ChoicePicker("Countdown", Countdown.choices, selection: $countdown) { $0 == 0 ? "Off" : "\($0)" }
+            } footer: {
+                Text("Also for GIFs. Return starts at once, Esc cancels.").font(.footnote).foregroundStyle(.secondary)
+            }
+            Section {
                 Toggle("Webcam on when a screencast starts", isOn: $cam)
                 Toggle("Show a ring around mouse clicks", isOn: $rings)
             }
@@ -249,6 +267,41 @@ private struct ScreencastsPane: View {
                 Text(Quality.gifHint(width: gifWidth, rate: gifRate)).font(.footnote).foregroundStyle(.secondary)
             }
         }
+        .onAppear { visible = true; refresh() }
+        .onDisappear { visible = false }
+        // Microphones come and go (AirPods), and so do apps and their sound.
+        .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in if visible { refresh() } }
+        .onChange(of: systemAudio) { _, _ in refresh() }
+    }
+
+    /// Apps that play sound now on top, then the other running apps; the chosen one stays even when it is not running.
+    private var appPicker: some View {
+        let playing = apps.filter(\.isPlaying)
+        let others = apps.filter { !$0.isPlaying }
+        return Picker("App", selection: $systemApp) {
+            if systemApp.isEmpty { Text("Choose an app").tag("") }
+            if playing.isEmpty {
+                ForEach(others) { appRow($0) }
+            } else {
+                Section("Apps with sound now") { ForEach(playing) { appRow($0) } }
+                Section("Other apps") { ForEach(others) { appRow($0) } }
+            }
+            if !systemApp.isEmpty, !apps.contains(where: { $0.id == systemApp }) {
+                Divider()
+                Label { Text("\(SoundApps.name(of: systemApp)) (not running)") } icon: { Image(nsImage: SoundApps.icon(of: systemApp)) }
+                    .tag(systemApp)
+            }
+        }
+    }
+
+    private func appRow(_ app: SoundApp) -> some View {
+        Label { Text(app.name) } icon: { Image(nsImage: app.icon) }.tag(app.id)
+    }
+
+    private func refresh() {
+        let found = Microphones.all()
+        if found != mics { mics = found }
+        if systemAudio == .app { apps = SoundApps.running() }
     }
 }
 

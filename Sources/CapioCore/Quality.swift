@@ -93,6 +93,24 @@ public enum Quality {
         Int((Double(bitRate) * 60 / 8 / 1_000_000).rounded())
     }
 
+    /// The microphone alone is one mono AAC track; with the computer's sound both end up in one stereo track.
+    public static let micBitRate = 96_000
+    public static let mixBitRate = 128_000
+
+    public static func audioBitRate(microphone: Bool, computer: Bool) -> Int {
+        computer ? mixBitRate : microphone ? micBitRate : 0
+    }
+
+    /// "≈ N MB/min" in the ready bar: an area of `width` x `height` pixels at the video size and frame rate
+    /// from Settings, plus the sound that will be in the file.
+    public static func recordingMegabytesPerMinute(width: Int, height: Int, size: VideoSize, fps: Int,
+                                                   microphone: Bool, computer: Bool) -> Int {
+        let px = videoPixels(width: width, height: height, size: size)
+        let rate = videoRate(width: px.width, height: px.height, wanted: fps)
+        let video = videoBitRate(width: px.width, height: px.height, fps: rate)
+        return megabytesPerMinute(bitRate: video + audioBitRate(microphone: microphone, computer: computer))
+    }
+
     /// Size of a GIF next to the default (800 wide, 15 frames a second): pixels times frames.
     public static func gifFactor(width: Int, rate: Int) -> Double {
         let w = Double(width) / Double(defaultGIFWidth)

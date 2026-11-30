@@ -18,6 +18,8 @@ struct HistoryActions {
     var deleteUpload: (CaptureRecord) -> Void
     var openFolder: () -> Void
     var settings: () -> Void
+    var editImage: (CaptureRecord) -> Void = { _ in }
+    var trimVideo: (CaptureRecord) -> Void = { _ in }
 }
 
 struct HistoryView: View {
@@ -93,10 +95,13 @@ struct HistoryView: View {
 
             Divider()
             HStack(spacing: 10) {
-                Button { actions.openFolder() } label: { Label("Open Capio Folder", systemImage: "folder") }
-                    .buttonStyle(.plain).lineLimit(1).help(Prefs.folderDisplay)
-                Spacer()
-                Text(summary)
+                // The folder and what the captures in this tab take on disk; a click opens the folder.
+                Button { actions.openFolder() } label: {
+                    Text("\(Prefs.folderDisplay) · ") + Text(CaptureNaming.size(HistoryStore.totalBytes(items))).fontWeight(.bold).foregroundStyle(.primary)
+                }
+                .buttonStyle(.plain).lineLimit(1).truncationMode(.middle).help("Open Capio Folder")
+                Spacer(minLength: 8)
+                Text(summary).lineLimit(1).layoutPriority(1)
             }
             .font(.system(size: 11.5, weight: .medium, design: .monospaced)).foregroundStyle(.secondary)
             .padding(.horizontal, 14).frame(height: 36)
@@ -135,12 +140,17 @@ struct HistoryView: View {
             Button("Open Link") { actions.openLink(r) }
             Button("Delete External Link") { actions.deleteUpload(r) }
         } else {
-            Button("Create External Link") { actions.upload(r) }
+            // Off while the video is being trimmed: the link would get the old video.
+            Button("Create External Link") { actions.upload(r) }.disabled(library.isTrimming(r.id))
         }
         if r.kind == .screenshot {
             Divider()
+            Button("Edit Image") { actions.editImage(r) }
             Button("Pin to Screen") { actions.pin(r) }
             Button("Copy Text") { actions.copyText(r) }.disabled((r.ocrText ?? "").isEmpty)
+        } else if r.kind == .screencast {
+            Divider()
+            Button("Trim Video") { actions.trimVideo(r) }
         }
         Divider()
         Button("Delete", role: .destructive) { actions.delete(r) }
@@ -163,6 +173,12 @@ struct Tile: View {
         }
     }
 
+    /// Dark label on the picture: length or GIF bottom left, size bottom right.
+    static func chip(_ text: String) -> some View {
+        Text(text).font(.system(size: 10.5, weight: .semibold, design: .monospaced)).foregroundStyle(.white).lineLimit(1)
+            .padding(.horizontal, 5).frame(height: 16).background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4)).padding(6)
+    }
+
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         VStack(alignment: .leading, spacing: 0) {
@@ -182,10 +198,10 @@ struct Tile: View {
                 .clipped()
                 .clipShape(shape)
                 .overlay(alignment: .bottomLeading) {
-                    if let badge {
-                        Text(badge).font(.system(size: 10.5, weight: .semibold, design: .monospaced)).foregroundStyle(.white)
-                            .padding(.horizontal, 5).frame(height: 16).background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4)).padding(6)
-                    }
+                    if let badge { Self.chip(badge) }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if record.bytes > 0 { Self.chip(CaptureNaming.size(record.bytes)).accessibilityLabel("Size \(CaptureNaming.size(record.bytes))") }
                 }
                 .overlay(alignment: .topTrailing) {
                     if record.link != nil {
@@ -215,7 +231,8 @@ struct Tile: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .help("\(record.fileName) · \(CaptureNaming.size(record.bytes))")
-        .task(id: url) {
+        // Again when the size changes: a trimmed video may start on another frame.
+        .task(id: [url.path, String(record.bytes)]) {
             when = CaptureNaming.when(record.createdAt)
             image = await Thumbnails.load(url, kind: record.kind)
         }
@@ -224,6 +241,9 @@ struct Tile: View {
 
 enum Thumbnails {
     private static let cache = NSCache<NSURL, NSImage>()
+
+    /// The file changed (trimmed): the next look makes a new thumbnail.
+    static func forget(_ url: URL) { cache.removeObject(forKey: url as NSURL) }
 
     static func load(_ url: URL, kind: CaptureKind) async -> NSImage? {
         if let hit = cache.object(forKey: url as NSURL) { return hit }

@@ -216,6 +216,16 @@ enum Prefs {
         static let gifRate = "gifRate"
         static let autoCheck = "autoCheck"
         static let autoInstall = "autoInstall"
+        // 0.8.0
+        /// "off", "" (system default) or an AVCaptureDevice uniqueID.
+        static let micDevice = "micDevice"
+        /// "off", "all" or "app".
+        static let systemAudio = "systemAudio"
+        /// Bundle identifier of the app whose sound is recorded when systemAudio is "app".
+        static let systemAudioApp = "systemAudioApp"
+        /// Seconds to count down before a screencast or GIF starts: 0, 3, 5 or 10.
+        static let countdown = "countdown"
+        static let windowShadow = "windowShadow"
     }
 
     /// Updates: look when Capio starts and once a day (on until switched off), and ask before installing (until switched on).
@@ -234,6 +244,8 @@ enum Prefs {
     // Nothing stored means what Capio always did: PNG at Retina, video as large as the area at 30.
     static var imageFormat: ImageFormat { defaults.string(forKey: Key.imageFormat).flatMap(ImageFormat.init) ?? .png }
     static var imageSize: ImageSize { defaults.string(forKey: Key.imageSize).flatMap(ImageSize.init) ?? .retina }
+    /// Window screenshot with the macOS shadow and see through corners (on unless switched off).
+    static var windowShadow: Bool { defaults.object(forKey: Key.windowShadow) as? Bool ?? true }
     static var videoSize: VideoSize { defaults.string(forKey: Key.videoSize).flatMap(VideoSize.init) ?? .original }
     static var videoRate: Int { Quality.choice(defaults.integer(forKey: Key.videoRate), from: Quality.videoRates, fallback: Quality.defaultVideoRate) }
     static var gifWidth: Int { Quality.choice(defaults.integer(forKey: Key.gifWidth), from: Quality.gifWidths, fallback: Quality.defaultGIFWidth) }
@@ -317,4 +329,26 @@ enum Clipboard {
         pb.clearContents()
         pb.writeObjects([url as NSURL])
     }
+}
+
+// MARK: 0.8.0 recording choices
+
+extension Prefs {
+    /// The microphone for a screencast. Before 0.8 this was the toggle `micOn`; read from that until a choice is stored.
+    static var micChoice: MicChoice {
+        get { MicChoice.resolve(stored: defaults.string(forKey: Key.micDevice), legacyMicOn: defaults.object(forKey: Key.micOn) as? Bool) }
+        set { defaults.set(newValue.stored, forKey: Key.micDevice) }
+    }
+
+    static var systemAudio: SystemAudio { SystemAudio(stored: defaults.string(forKey: Key.systemAudio)) }
+
+    /// Bundle ID of the one app whose sound is recorded; empty when none is chosen yet.
+    static var systemAudioApp: String { defaults.string(forKey: Key.systemAudioApp) ?? "" }
+
+    static var countdown: Int {
+        get { Countdown.value(stored: defaults.object(forKey: Key.countdown) as? Int) }
+        set { defaults.set(newValue, forKey: Key.countdown) }
+    }
+
+    static var camOn: Bool { defaults.bool(forKey: Key.camOn) }
 }

@@ -35,7 +35,8 @@
 ### 1. Capture
 
 Press a shortcut and drag an area, or click a window. Take a screenshot, or record the area as a screencast or a
-GIF, with the microphone and a webcam bubble if you like.
+GIF. Before a recording starts you see your webcam, the level of your microphone and computer sound, and what a
+minute will cost in megabytes; Record starts a short countdown.
 
 ### 2. Draw
 
@@ -61,10 +62,16 @@ share and the file from Amfora again; the capture stays on your Mac.
 
 ## What is in the box
 
-- **Screenshots** as PNG or JPEG, at Retina or Normal size.
-- **Screencasts** as MP4, with microphone, webcam bubble, pause and a ring around mouse clicks.
+- **Screenshots** as PNG or JPEG, at Retina or Normal size. Window screenshots with the macOS shadow if you like.
+- **Screencasts** as MP4, with the microphone you choose, webcam bubble, pause and a ring around mouse clicks.
+- **Computer sound** from all apps or one app, so a call in Google Meet, Slack or Teams records both sides. Microphone
+  and computer sound end up in one sound track.
+- **Trim a video** right after recording (the scissors in the recording bar) or later from the history, without
+  re-encoding. **Edit Image** draws on an older screenshot and saves it as a new one.
 - **GIFs** at the width and the frames a second you choose.
-- **History** in the menu bar: search (also the text inside screenshots), filter, pin a picture on screen.
+- **History** in the menu bar: search (also the text inside screenshots), filter, pin a picture on screen, and the
+  size of every capture with a total.
+- **Permissions at a glance** in Settings, General: a dot per permission and the button that fixes it.
 - **Links from your own server**, made only when you ask, gone again after 7 days.
 - **Updates in the app.** Capio looks for a new version when it starts and once a day, shows what is new and asks
   before it installs. A download is only installed when it carries Capio's own signature.

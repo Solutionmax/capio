@@ -13,12 +13,15 @@ protocol OverlayDelegate: AnyObject {
 /// Borderless window over one display: frozen picture, dim, selection, drawings, round buttons.
 final class OverlayWindow: NSWindow {
     let canvas: CanvasView
+    /// Above the menu bar, below pop up menus so the tool menu shows on top.
+    static let overlayLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 2)
+
+    var root: OverlayRoot? { contentView as? OverlayRoot }
 
     init(frozen: FrozenScreen, delegate: OverlayDelegate) {
         canvas = CanvasView(frozen: frozen)
         super.init(contentRect: frozen.screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
-        // Above the menu bar, below pop up menus so the tool menu shows on top.
-        level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) + 2)
+        level = Self.overlayLevel
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
@@ -34,16 +37,22 @@ final class OverlayWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
-/// Stacks the frozen picture, the canvas and the action bar.
+/// Stacks the frozen picture, the canvas and the action bar (or, while a recording is set up, the ready bar).
 final class OverlayRoot: NSView {
     let canvas: CanvasView
     let bar = ActionBar()
     let strip = ToolStrip()
+    private let picture: NSView
+    /// The ready bar and the countdown while a screencast or GIF is set up; `ReadyStep` owns them.
+    var readyBar: ReadyBarView? { didSet { swap(oldValue, readyBar) } }
+    var countdownView: CountdownView? { didSet { swap(oldValue, countdownView) } }
+    /// After every placement, with the selection: the ready step follows it (estimate, webcam).
+    var onPlace: ((CGRect?) -> Void)?
 
     init(frozen: FrozenScreen, canvas: CanvasView) {
         self.canvas = canvas
+        picture = NSView(frame: NSRect(origin: .zero, size: frozen.screen.frame.size))
         super.init(frame: NSRect(origin: .zero, size: frozen.screen.frame.size))
-        let picture = NSView(frame: bounds)
         picture.wantsLayer = true
         picture.layer?.contents = frozen.image
         picture.layer?.contentsGravity = .resize
@@ -67,15 +76,47 @@ final class OverlayRoot: NSView {
 
     override var isFlipped: Bool { true }
 
+    /// Live: the frozen picture goes, so the dim lies over the real screen (a recording shows what is there now).
+    func setLive(_ live: Bool) { picture.isHidden = live }
+
+    private func swap(_ old: NSView?, _ new: NSView?) {
+        guard old !== new else { return }
+        old?.removeFromSuperview()
+        if let new { addSubview(new) }
+        placeBar()
+    }
+
     func placeBar() {
+        defer { onPlace?(canvas.selection) }
+        if canvas.stage != .selecting { placeReady(); return }
+        readyBar?.isHidden = true
         guard let s = canvas.selection, !canvas.isDragging else { bar.isHidden = true; strip.isHidden = true; return }
         bar.layout(width: BarLayout.width(for: s, in: bounds))
-        bar.frame.origin = SelectionMath.barOrigin(selection: s, barSize: bar.frame.size, bounds: bounds, gap: 8)
+        let spots = SelectionMath.tools(selection: s, barSize: bar.frame.size, stripSize: strip.frame.size, bounds: bounds)
+        bar.frame.origin = spots.bar
         bar.show(size: "\(Int(s.width.rounded())) × \(Int(s.height.rounded()))")
         bar.isHidden = false
-        strip.frame.origin = SelectionMath.stripOrigin(selection: s, stripSize: strip.frame.size, bounds: bounds)
+        strip.frame.origin = spots.strip
         strip.show(tool: canvas.tool, color: canvas.color, canUndo: canvas.canUndo)
         strip.isHidden = false
+    }
+
+    /// The ready bar where the round buttons were (no tool strip); while counting down only the countdown.
+    private func placeReady() {
+        bar.isHidden = true
+        strip.isHidden = true
+        let resting = canvas.isDragging ? nil : canvas.selection
+        if let readyBar {
+            readyBar.isHidden = canvas.stage != .ready || resting == nil
+            if let s = resting {
+                readyBar.fit()
+                readyBar.frame.origin = SelectionMath.barOrigin(selection: s, barSize: readyBar.frame.size, bounds: bounds, gap: 8)
+            }
+        }
+        if let countdownView, let s = canvas.selection {
+            countdownView.frame = bounds
+            countdownView.selection = s
+        }
     }
 }
 
@@ -89,9 +130,19 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         case drawing
     }
 
+    /// Selecting as always; ready: the ready bar is up and the area can still move and change size;
+    /// countdown: hands off until the recording starts.
+    enum Stage { case selecting, ready, countdown }
+    enum StageKey { case start, back }
+
     let frozen: FrozenScreen
     weak var delegate: OverlayDelegate?
     var onLayoutChange: (() -> Void)?
+    private(set) var stage: Stage = .selecting
+    /// Return and Esc while a recording is set up.
+    var onStageKey: ((StageKey) -> Void)?
+    /// Another screen holds the ready step: this one only dims and ignores the mouse.
+    var isLocked = false { didSet { needsDisplay = true } }
     private(set) var selection: CGRect?
     private(set) var tool: Tool?
     private(set) var annotations: [Annotation] = []
@@ -142,11 +193,21 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         onLayoutChange?()
     }
 
+    /// Into or out of the ready step. Drawings stay, but are hidden: they are not part of a video.
+    func setStage(_ next: Stage) {
+        commitText()
+        stage = next
+        if next != .selecting { tool = nil }
+        needsDisplay = true
+        onLayoutChange?()
+    }
+
     // MARK: drawing
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.setFillColor(CGColor(gray: 0, alpha: 0.45))
+        if isLocked, selection == nil { ctx.fill(bounds); return }
         guard let s = selection else {
             ctx.addRect(bounds)
             if let w = hoverWindow { ctx.addRect(w) }
@@ -163,10 +224,12 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         ctx.addRect(s)
         ctx.fillPath(using: .evenOdd)
 
-        ctx.saveGState()
-        ctx.clip(to: s)
-        AnnotationRenderer.draw(annotations + (current.map { [$0] } ?? []), in: ctx)
-        ctx.restoreGState()
+        if stage == .selecting {
+            ctx.saveGState()
+            ctx.clip(to: s)
+            AnnotationRenderer.draw(annotations + (current.map { [$0] } ?? []), in: ctx)
+            ctx.restoreGState()
+        }
 
         ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.95))
         ctx.setLineWidth(1)
@@ -237,6 +300,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
 
     override func mouseMoved(with e: NSEvent) {
         let p = point(e)
+        if isLocked || stage == .countdown { NSCursor.arrow.set(); return }
         if selection == nil {
             let w = frozen.windows.first { $0.contains(p) }
             if w != hoverWindow { hoverWindow = w; needsDisplay = true }
@@ -250,6 +314,7 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         guard let s = selection else { NSCursor.crosshair.set(); return }
         if tool != nil, s.contains(p) { (tool == .text ? NSCursor.iBeam : NSCursor.crosshair).set(); return }
         if let h = SelectionMath.handle(at: p, on: s) { cursor(for: h).set(); return }
+        if stage == .ready { (s.contains(p) ? NSCursor.openHand : NSCursor.arrow).set(); return }
         (s.contains(p) && !(picked && annotations.isEmpty) ? NSCursor.openHand : NSCursor.crosshair).set()
     }
 
@@ -268,8 +333,16 @@ final class CanvasView: NSView, NSTextFieldDelegate {
 
     override func mouseDown(with e: NSEvent) {
         let p = point(e)
+        if isLocked || stage == .countdown { return }
         commitText()
         window?.makeFirstResponder(self)
+        if stage == .ready {
+            // Move or resize only: the area stays, a click beside it does nothing.
+            guard let s = selection else { return }
+            if let h = SelectionMath.handle(at: p, on: s) { picked = false; drag = .resizing(h); onLayoutChange?(); return }
+            if s.contains(p) { drag = .moving(p, s); NSCursor.closedHand.set(); onLayoutChange?() }
+            return
+        }
         if let s = selection, let tool, s.contains(p), SelectionMath.handle(at: p, on: s) == nil {
             startMark(tool, at: p)
             return
@@ -414,6 +487,15 @@ final class CanvasView: NSView, NSTextFieldDelegate {
     // MARK: keys and buttons
 
     override func keyDown(with e: NSEvent) {
+        if stage != .selecting || isLocked {
+            switch e.keyCode {
+            case 53: if let onStageKey { onStageKey(.back) } else { delegate?.overlay(self, finished: .cancel) }
+            case 36, 76: onStageKey?(.start)
+            case 123, 124, 125, 126: if stage == .ready { nudge(e) }
+            default: break
+            }
+            return
+        }
         let chars = e.charactersIgnoringModifiers ?? ""
         switch e.keyCode {
         case 53: delegate?.overlay(self, finished: .cancel); return
@@ -500,6 +582,12 @@ final class CanvasView: NSView, NSTextFieldDelegate {
         hoverWindow = hover
         needsDisplay = true
         onLayoutChange?()
+    }
+
+    /// The window the selection came from when it was picked with a click and still matches that window exactly.
+    var pickedWindow: CGRect? {
+        guard picked, let s = selection, frozen.windows.contains(where: { $0.intersection(bounds) == s }) else { return nil }
+        return s
     }
 
     /// The selection with its drawings, at full pixel size.

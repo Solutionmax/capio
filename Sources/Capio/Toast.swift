@@ -11,6 +11,8 @@ final class Toast: ObservableObject {
         case uploading(CaptureKind, Double)
         case link(String)
         case saved(String, String)
+        /// A trimmed video whose link still serves the old one: offers Delete Link.
+        case trimmedLink(String, String)
         case info(String, String)
         case updated(String)
         case error(String, String)
@@ -55,6 +57,13 @@ final class Toast: ObservableObject {
         self.thumbnail = thumbnail
         self.record = record
         present(.saved(title, detail), hideAfter: 6)
+    }
+
+    /// After trimming a video that has a link. Stays a little longer: there is something to decide.
+    func showTrimmedWithLink(title: String, detail: String, thumbnail: NSImage?, record: CaptureRecord) {
+        self.thumbnail = thumbnail
+        self.record = record
+        present(.trimmedLink(title, detail), hideAfter: 10)
     }
 
     func showInfo(_ title: String, detail: String) {
@@ -178,6 +187,9 @@ struct ToastView: View {
                 actions(link)
             } else if case .saved = model.phase, model.record != nil {
                 savedActions
+            } else if case .trimmedLink = model.phase, let r = model.record {
+                // Only on request: the link is left alone otherwise.
+                ToastButton(title: "Delete Link", destructive: true) { model.onDeleteUpload?(r) }
             } else if case .updated(let version) = model.phase {
                 ToastButton(title: "What's New") {
                     model.hide()
@@ -210,10 +222,14 @@ struct ToastView: View {
             Text("Uploading your \(kind == .screenshot ? "screenshot" : kind == .gif ? "GIF" : "screencast")…")
                 .font(.system(size: 14, weight: .semibold))
             ProgressView(value: p).progressViewStyle(.linear).tint(Theme.accentColor).frame(width: 190)
+            if let bytes = model.record?.bytes, bytes > 0 {
+                Text(CaptureNaming.uploadProgress(p, bytes: bytes))
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced)).foregroundStyle(.secondary)
+            }
         case .link:
             Text("Link copied, ready to paste").font(.system(size: 14, weight: .semibold))
             Text("Paste it anywhere with ⌘V").font(.system(size: 12)).foregroundStyle(.secondary)
-        case .saved(let title, let detail), .info(let title, let detail):
+        case .saved(let title, let detail), .trimmedLink(let title, let detail), .info(let title, let detail):
             Text(title).font(.system(size: 14, weight: .semibold))
             Text(detail).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         case .updated(let version):

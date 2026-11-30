@@ -145,7 +145,8 @@ final class Library: ObservableObject {
     }
 
     /// A finished screencast or GIF: into the folder, file on the clipboard (pastes as an attachment), then the link.
-    func saveRecording(from temp: URL, kind: CaptureKind, duration: Double, pixelSize: (Int, Int)) {
+    /// `trim`: the Trim Video window opens instead of the notice; it calls `finish` when done.
+    func saveRecording(from temp: URL, kind: CaptureKind, duration: Double, pixelSize: (Int, Int), trim: Bool = false) {
         let folder = Prefs.folder
         let now = Date()
         do {
@@ -160,47 +161,85 @@ final class Library: ObservableObject {
                                        pixelWidth: pixelSize.0, pixelHeight: pixelSize.1, duration: duration)
             commit { try store.add(record) }
             Clipboard.copyFile(dest)
-            Task {
-                let thumb = await Thumbnails.load(dest, kind: kind)
-                afterSave(record, thumbnail: thumb)
-            }
+            if trim { TrimWindow.open(record, library: self); return }
+            finish(record)
         } catch {
             Toast.shared.showError("Could not save the recording", detail: "\(error.localizedDescription) It is still at \(temp.path).")
         }
     }
 
+    /// The notice (or the upload) for a saved screencast or GIF, with its thumbnail.
+    func finish(_ record: CaptureRecord) {
+        Task {
+            let thumb = await Thumbnails.load(url(for: record), kind: record.kind)
+            afterSave(record, thumbnail: thumb)
+        }
+    }
+
     /// A new capture stays on this Mac, unless "Always create an external link" is on.
+    /// One that has a link already keeps it: a second upload would leave the first share online with nothing to end it.
     private func afterSave(_ record: CaptureRecord, thumbnail: NSImage?) {
-        if Prefs.uploadEnabled { upload(record, thumbnail: thumbnail); return }
-        Toast.shared.showSaved(title: "\(Self.title(record.kind)) saved", detail: "On this Mac, copied to the clipboard.",
+        if Prefs.uploadEnabled, record.link == nil { upload(record, thumbnail: thumbnail); return }
+        Toast.shared.showSaved(title: "\(Self.title(record.kind)) saved", detail: CaptureNaming.savedDetail(record),
                                thumbnail: thumbnail, record: record)
     }
 
-    static func title(_ kind: CaptureKind) -> String {
-        switch kind {
-        case .screenshot: return "Screenshot"
-        case .screencast: return "Screencast"
-        case .gif: return "GIF"
+    static func title(_ kind: CaptureKind) -> String { kind.title }
+
+    // MARK: trimming
+
+    /// Captures whose link is being made or whose file is being trimmed. Published, so the overview can turn
+    /// Create External Link off while a trim runs.
+    @Published private(set) var work = CaptureWork()
+
+    func isTrimming(_ id: UUID) -> Bool { work.isTrimming(id) }
+
+    /// Starts a trim, or says no while the link for this capture is still being made.
+    func beginTrim(_ id: UUID) -> Bool { work.beginTrim(id) }
+
+    func endTrim(_ id: UUID) { work.endTrim(id) }
+
+    /// The trimmed video's new size and length in the history; nil when it left the history meanwhile.
+    func applyTrim(_ record: CaptureRecord, bytes: Int64, duration: Double) -> CaptureRecord? {
+        guard let latest = store.record(id: record.id) else { return nil }
+        let next = latest.trimmed(bytes: bytes, duration: duration)
+        commit { try store.replace(next) }
+        return next
+    }
+
+    /// The notice after trimming an older video from the overview. Never uploads: it is not a new capture.
+    /// A video with a link hears that the link still shows the old video, with Delete Link right there.
+    func showTrimmed(_ record: CaptureRecord) {
+        Task {
+            let thumb = await Thumbnails.load(url(for: record), kind: record.kind)
+            let notice = TrimMath.notice(record)
+            if notice.offersDeleteLink {
+                Toast.shared.showTrimmedWithLink(title: notice.title, detail: notice.detail, thumbnail: thumb, record: record)
+            } else {
+                Toast.shared.showSaved(title: notice.title, detail: notice.detail, thumbnail: thumb, record: record)
+            }
         }
     }
 
-    /// Captures whose link is being made right now: no second upload, no delete until it is done.
-    private var uploading: Set<UUID> = []
-
     /// Makes the external link: upload to Amfora, link on the clipboard. The share ends after a week.
+    /// Not while the file is being trimmed: the old video would go up and the link would then sit on the new one.
     func upload(_ record: CaptureRecord, thumbnail: NSImage?) {
-        guard !uploading.contains(record.id) else { return }
+        guard !work.isUploading(record.id) else { return }
+        guard !work.isTrimming(record.id) else {
+            Toast.shared.showInfo("Still trimming", detail: "Create the link once the trimmed video is saved.")
+            return
+        }
         guard let cfg = Prefs.amfora else {
             Toast.shared.showSaved(title: "\(Self.title(record.kind)) saved",
-                                   detail: "On this Mac, copied to the clipboard. Add your Amfora key in Settings to get a link.",
+                                   detail: "\(CaptureNaming.savedDetail(record)). Add your Amfora key in Settings to get a link.",
                                    thumbnail: thumbnail, record: record)
             return
         }
-        uploading.insert(record.id)
+        guard work.beginUpload(record.id) else { return }
         Toast.shared.showUploading(kind: record.kind, thumbnail: thumbnail, record: record)
         let file = url(for: record)
         Task {
-            defer { uploading.remove(record.id) }
+            defer { work.endUpload(record.id) }
             let client = AmforaClient(cfg: cfg)
             do {
                 let id = record.id
@@ -254,8 +293,12 @@ final class Library: ObservableObject {
 
     /// The file to the Trash and out of the history. A link goes first, so nothing is left behind in Amfora.
     func delete(_ record: CaptureRecord) {
-        guard !uploading.contains(record.id) else {
+        guard !work.isUploading(record.id) else {
             Toast.shared.showInfo("Still making the link", detail: "Delete it again once the link is ready.")
+            return
+        }
+        guard !work.isTrimming(record.id) else {
+            Toast.shared.showInfo("Still trimming", detail: "Delete it again once the trimmed video is saved.")
             return
         }
         // The caller may hold an old copy (the toast does): only the history knows whether there is a link now.
@@ -280,7 +323,7 @@ final class Library: ObservableObject {
     /// Links live a week: then the share and the file leave Amfora; the capture stays on this Mac.
     /// Quiet; what fails is tried again on the next round. Links on another server are left alone.
     func removeExpiredLinks(now: Date = Date()) {
-        let due = HistoryStore.expiredLinks(store.records, now: now).filter { !uploading.contains($0.id) }
+        let due = HistoryStore.expiredLinks(store.records, now: now).filter { !work.isUploading($0.id) }
         guard !expiring, !due.isEmpty, let cfg = Prefs.amfora else { return }
         expiring = true
         Task {
