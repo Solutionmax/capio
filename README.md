@@ -1,82 +1,71 @@
-<p align="center">
-  <img src="docs/capio-icon.png" alt="Capio" width="112">
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/title-dark.webp">
+  <img src="docs/readme/title-light.webp" alt="Capio. Screenshots, screencasts and GIFs from the Mac menu bar." width="100%">
+</picture>
 
-<h1 align="center">Capio</h1>
-
-<p align="center">
-  <b>Capture your screen, draw on it, share it from your own server.</b><br>
-  A menu bar app for the Mac. Screenshots, screencasts and GIFs, with a link from your own
-  <a href="https://github.com/Solutionmax/amfora">Amfora</a> when you want one.
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/take-dark.webp">
+  <img src="docs/readme/take-light.webp" alt="One take: Control Command 2, an area of an invoice is selected, a box, a number, an arrow, a note and a blur are drawn, Return saves, and a link from the own server is copied." width="100%">
+</picture>
 
 <p align="center">
-  <a href="https://github.com/Solutionmax/capio/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Solutionmax/capio?label=release&amp;color=5B5CF0"></a>
-  <img alt="macOS 15 or later" src="https://img.shields.io/badge/macOS-15%2B-0e1726?logo=apple&amp;logoColor=white">
-  <img alt="Apple silicon and Intel" src="https://img.shields.io/badge/Apple%20silicon-and%20Intel-475467">
-  <img alt="Swift 6" src="https://img.shields.io/badge/Swift-6-F05138?logo=swift&amp;logoColor=white">
-  <a href="https://github.com/Solutionmax/amfora"><img alt="Works with Amfora" src="https://img.shields.io/badge/works%20with-Amfora-0079d2"></a>
+  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 0.8.0</b></a>
+  &nbsp;·&nbsp; <a href="#install">Install</a>
+  &nbsp;·&nbsp; <a href="#connect-it-to-amfora">Connect to Amfora</a>
+  &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a>
+  &nbsp;·&nbsp; <a href="#build">Build</a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/Solutionmax/capio/releases/latest">Download</a> ·
-  <a href="#install">Install</a> ·
-  <a href="#connect-it-to-amfora">Connect to Amfora</a> ·
-  <a href="#shortcuts">Shortcuts</a> ·
-  <a href="#build">Build</a>
-</p>
+<br>
 
-<p align="center">
-  <img src="docs/capio-hero.webp" alt="An area selected and drawn on, the link copied, and the history in the menu bar" width="100%">
-</p>
+### Draw before you save
 
-## How it works
+Arrow, box, pen, text, highlight, numbers and blur, in five colours. Return saves the picture to `~/Capio` and puts it on your clipboard, with the text inside it made searchable.
 
-### 1. Capture
+<img src="docs/readme/closeup-draw.webp" alt="The drawing tools above a selected area of an invoice, with a box, a number, an arrow, a note and a blurred client name" width="100%">
 
-Press a shortcut and drag an area, or click a window. Take a screenshot, or record the area as a screencast or a
-GIF. Before a recording starts you see your webcam, the level of your microphone and computer sound, and what a
-minute will cost in megabytes; Record starts a short countdown.
+### Record the call, both sides
 
-### 2. Draw
+Your microphone and the computer sound, from all apps or one, so a call in Meet, Slack or Teams has both sides. Your webcam sits in a bubble in the corner, and the bar shows the time, the size so far and both levels. Before it starts you see what a minute costs, then a countdown.
 
-Point at things before you save: arrow, rectangle, pen, text, highlight, numbers and blur, in five colours. Return
-saves. The picture lands in `~/Capio` and on your clipboard.
+<img src="docs/readme/closeup-record.webp" alt="A call being recorded: red frame, webcam bubble, and the recording bar with 12:48, 201 MB, microphone and computer sound levels, pause, scissors and Stop" width="100%">
 
-### 3. Share when you want to
+### Cut it right after
 
-Everything stays on your Mac. Right click a capture in the history and choose **Create External Link**: the file
-goes to your own Amfora and the link is on your clipboard. A link works for 7 days. After that Capio removes the
-share and the file from Amfora again; the capture stays on your Mac.
+The scissors in the recording bar open Trim Video. Drag the ends and save. Nothing is encoded again, so a long recording is cut at once. Edit Image does the same for an older screenshot.
 
-<table>
-  <tr>
-    <td width="50%"><img src="docs/capio-result.webp" alt="The saved screenshot with its drawings, and the message that it was saved" width="100%"></td>
-    <td width="50%"><img src="docs/capio-record.webp" alt="The recording bar and the quality settings for video and GIF" width="100%"></td>
-  </tr>
-  <tr>
-    <td valign="top"><b>Saved at once.</b> On your Mac and on the clipboard, with the text inside the picture made searchable.</td>
-    <td valign="top"><b>Your own quality.</b> Video at Original, 1080p or 720p and 30 or 60 frames a second. Settings says what a choice costs in megabytes.</td>
-  </tr>
-</table>
+<img src="docs/readme/closeup-trim.webp" alt="Trim Video: a strip of frames with yellow handles, 0:10 of 0:12 kept, 220 KB instead of 263 KB" width="100%">
+
+### Everything you took, one click away
+
+The history sits under the icon in the menu bar. Search finds the text inside screenshots, every capture shows its size, and a public one shows how long its link lives.
+
+<img src="docs/readme/closeup-history.webp" alt="The history under the menu bar icon: search, filters, captures with their size, two of them public with 7 and 5 days left" width="100%">
 
 ## What is in the box
 
 - **Screenshots** as PNG or JPEG, at Retina or Normal size. Window screenshots with the macOS shadow if you like.
-- **Screencasts** as MP4, with the microphone you choose, webcam bubble, pause and a ring around mouse clicks.
-- **Computer sound** from all apps or one app, so a call in Google Meet, Slack or Teams records both sides. Microphone
-  and computer sound end up in one sound track.
-- **Trim a video** right after recording (the scissors in the recording bar) or later from the history, without
-  re-encoding. **Edit Image** draws on an older screenshot and saves it as a new one.
+- **Screencasts** as MP4 at Original, 1080p or 720p and 30 or 60 frames a second, with the microphone you choose, webcam bubble, pause and a ring around mouse clicks.
+- **Computer sound** from all apps or one app. Microphone and computer sound end up in one sound track.
 - **GIFs** at the width and the frames a second you choose.
-- **History** in the menu bar: search (also the text inside screenshots), filter, pin a picture on screen, and the
-  size of every capture with a total.
-- **Permissions at a glance** in Settings, General: a dot per permission and the button that fixes it.
 - **Links from your own server**, made only when you ask, gone again after 7 days.
 - **Updates in the app.** Capio looks for a new version when it starts and once a day, shows what is new and asks
   before it installs. A download is only installed when it carries Capio's own signature.
+- **Permissions at a glance** in Settings, General: a dot per permission and the button that fixes it.
 - **No account and no cloud of ours.** Capio talks to your Mac, to the Amfora you name, and to GitHub for updates
   (switch that off in Settings, General).
+
+## Every capture
+
+| Capture | Shortcut | File | You choose |
+| --- | --- | --- | --- |
+| Window | `⌃⌘1` | PNG or JPEG | the macOS shadow, on or off |
+| Area | `⌃⌘2` | PNG or JPEG | Retina or Normal; draw first |
+| Quick screenshot | `⌃⌘3` | PNG or JPEG | saved when you let go |
+| Screencast | `⌃⌘4` | MP4 | Original, 1080p or 720p; 30 or 60 fps; microphone, computer sound, webcam |
+| GIF | `⌃⌘5` | GIF | width and frames a second |
+
+Captures land in `~/Capio` and on your clipboard.
 
 ## Shortcuts
 
