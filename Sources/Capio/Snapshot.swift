@@ -17,6 +17,7 @@ enum Snapshot {
             exit(2)
         }
         let dir = URL(fileURLWithPath: args[i + 1], isDirectory: true)
+        stayAwake()
         Task {
             do { try await run(into: dir); exit(0) } catch {
                 log.error("snapshot failed: \(error.localizedDescription)")
@@ -25,6 +26,14 @@ enum Snapshot {
             }
         }
         return true
+    }
+
+    private static var awake: NSObjectProtocol?
+
+    /// A run without a window on screen is put to sleep by App Nap: short waits then take seconds, and writing a
+    /// test video looks like it hangs. This keeps the process at full speed until it quits.
+    static func stayAwake() {
+        awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "Capio test run")
     }
 
     static let window = CGRect(x: 150, y: 64, width: 720, height: 480)
@@ -240,7 +249,7 @@ enum Snapshot {
         guard writer.startWriting() else { throw SnapshotError("writer: \(writer.error?.localizedDescription ?? "-")") }
         writer.startSession(atSourceTime: .zero)
         for i in 0..<60 {
-            while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 5_000_000) }
+            try await wait("the GIF test video") { input.isReadyForMoreMediaData }
             var pb: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &pb)
             guard let pb else { throw SnapshotError("pixel buffer") }
@@ -256,7 +265,7 @@ enum Snapshot {
         input.markAsFinished()
         await writer.finishWriting()
         guard writer.status == .completed else { throw SnapshotError("video not finished") }
-        let size = try await GIFMaker.make(from: mp4, to: gif, fps: Double(Quality.defaultGIFRate), maxWidth: CGFloat(Quality.defaultGIFWidth))
+        let size = try await GIFMaker.make(from: mp4, to: gif, fps: Double(Quality.defaultGIFRate), maxWidth: CGFloat(Quality.gifReferenceWidth))
         guard let src = CGImageSourceCreateWithURL(gif as CFURL, nil) else { throw SnapshotError("gif unreadable") }
         let frames = CGImageSourceGetCount(src)
         let small = dir.appendingPathComponent("11-test-small.gif")

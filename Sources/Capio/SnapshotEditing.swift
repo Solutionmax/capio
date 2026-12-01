@@ -261,25 +261,38 @@ extension Snapshot {
         writer.startSession(atSourceTime: .zero)
         let format = try pcmFormat(rate: rate)
         let frames = seconds * fps, chunk = rate / 10, samples = seconds * rate
-        var frame = 0, sample = 0
-        // Whichever track is behind goes next, so the writer can interleave.
+        var frame = 0, sample = 0, idle = 0
+        // Whichever track is behind goes next, so the writer can interleave. When that one is not taking data and the
+        // other is, the other goes: the writer holds a track back until the other has caught up, and waiting for the
+        // track that is behind then never ends.
         while frame < frames || sample < samples {
-            let videoDue = frame < frames && (sample >= samples || Double(frame) / Double(fps) <= Double(sample) / Double(rate))
-            if videoDue, videoIn.isReadyForMoreMediaData {
+            let videoLeft = frame < frames, audioLeft = sample < samples
+            let videoBehind = videoLeft && (!audioLeft || Double(frame) / Double(fps) <= Double(sample) / Double(rate))
+            let videoReady = videoLeft && videoIn.isReadyForMoreMediaData, audioReady = audioLeft && audioIn.isReadyForMoreMediaData
+            if videoReady, videoBehind || !audioReady {
                 guard let pool = adaptor.pixelBufferPool else { throw SnapshotError("test video: no pixel buffer pool") }
                 let buffer = try paint(frame: frame, of: picture, width: w, height: h, pool: pool)
                 adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps)))
                 frame += 1
-            } else if !videoDue, audioIn.isReadyForMoreMediaData {
+                // Finished as soon as it is complete: the writer holds the other track back while it expects more here.
+                if frame == frames { videoIn.markAsFinished() }
+            } else if audioReady {
                 let n = min(chunk, samples - sample)
                 audioIn.append(try tone(from: sample, count: n, rate: rate, format: format))
                 sample += n
+                if sample == samples { audioIn.markAsFinished() }
             } else {
+                // A writer that failed never takes more: stop instead of waiting for ever.
+                guard writer.status == .writing else { throw SnapshotError("test video: \(writer.error?.localizedDescription ?? "writer stopped")") }
+                idle += 1
+                guard idle < 5_000 else {
+                    throw SnapshotError("test video stalled at frame \(frame) of \(frames), sample \(sample) of \(samples): video ready \(videoIn.isReadyForMoreMediaData), audio ready \(audioIn.isReadyForMoreMediaData)")
+                }
                 try await Task.sleep(nanoseconds: 2_000_000)
+                continue
             }
+            idle = 0
         }
-        videoIn.markAsFinished()
-        audioIn.markAsFinished()
         await writer.finishWriting()
         guard writer.status == .completed else { throw SnapshotError("test video not finished: \(writer.error?.localizedDescription ?? "-")") }
         return (w, h, Double(seconds))

@@ -24,11 +24,18 @@ enum AudioMerge {
         // A track only holds its asset weakly: the assets must live until the mix is written.
         let soundAssets = sounds.map { AVURLAsset(url: $0) }
         defer { withExtendedLifetime(soundAssets) {} }
+        var levels: [AVMutableAudioMixInputParameters] = []
         for asset in soundAssets {
             guard let source = try await asset.loadTracks(withMediaType: .audio).first,
                   let track = mix.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
             let range = try await source.load(.timeRange)
             try track.insertTimeRange(range, of: source, at: range.start)
+            guard isMicrophone(asset.url) else { continue }
+            let gain = microphoneGain(asset, track: source)
+            guard gain > 1 else { continue }
+            let level = AVMutableAudioMixInputParameters(track: track)
+            level.setVolume(gain, at: .zero)
+            levels.append(level)
         }
         let soundTracks = mix.tracks(withMediaType: .audio)
         guard !soundTracks.isEmpty else { throw Failure(errorDescription: "The sound files are empty.") }
@@ -51,6 +58,11 @@ enum AudioMerge {
         let soundReader = try AVAssetReader(asset: mix)
         let soundOut = AVAssetReaderAudioMixOutput(audioTracks: soundTracks, audioSettings: pcm)
         soundOut.alwaysCopiesSampleData = false
+        if !levels.isEmpty {
+            let audioMix = AVMutableAudioMix()
+            audioMix.inputParameters = levels
+            soundOut.audioMix = audioMix
+        }
         soundReader.add(soundOut)
         guard videoReader.startReading(), soundReader.startReading() else {
             throw videoReader.error ?? soundReader.error ?? Failure(errorDescription: "The recording could not be read.")
@@ -76,6 +88,40 @@ enum AudioMerge {
             try? FileManager.default.removeItem(at: output)
             throw writer.error ?? Failure(errorDescription: "The video with sound could not be finished.")
         }
+    }
+
+    /// The recorder names the microphone's file like this (see `ScreenRecorder.start`).
+    static let microphoneSuffix = "-mic.m4a"
+
+    static func isMicrophone(_ url: URL) -> Bool { url.lastPathComponent.hasSuffix(microphoneSuffix) }
+
+    /// How much louder the microphone goes into the mix (see `MicLevel`); 1 when it cannot be read.
+    /// Reads the whole file once: about a second for half an hour of sound.
+    static func microphoneGain(_ asset: AVAsset, track: AVAssetTrack) -> Float {
+        var level = MicLevel(samplesPerSecond: 96_000)
+        guard let reader = try? AVAssetReader(asset: asset) else { return 1 }
+        let out = AVAssetReaderTrackOutput(track: track, outputSettings: pcm)
+        out.alwaysCopiesSampleData = false
+        reader.add(out)
+        guard reader.startReading() else { return 1 }
+        var chunk: [Float] = []
+        while let sb = out.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(sb) else { continue }
+            let count = CMBlockBufferGetDataLength(block) / MemoryLayout<Float>.size
+            guard count > 0 else { continue }
+            if chunk.count < count { chunk = [Float](repeating: 0, count: count) }
+            let copied = chunk.withUnsafeMutableBytes {
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count * MemoryLayout<Float>.size, destination: $0.baseAddress!)
+            }
+            guard copied == kCMBlockBufferNoErr else { continue }
+            chunk.withUnsafeBufferPointer { level.add(UnsafeBufferPointer(rebasing: $0[0..<count])) }
+        }
+        guard reader.status == .completed else {
+            log.error("microphone level not read: \(reader.error?.localizedDescription ?? "-")")
+            return 1
+        }
+        log.info("microphone: speech \(level.speech), loud \(level.loud), goes in \(level.gain) times as loud")
+        return level.gain
     }
 
     /// Copies every buffer of each reader output into its writer input, taking turns as the writer is ready for them.

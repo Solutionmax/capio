@@ -56,8 +56,13 @@ public enum VideoSize: String, CaseIterable, Sendable {
 public enum Quality {
     public static let videoRates = [30, 60]
     public static let defaultVideoRate = 30
-    public static let gifWidths = [480, 640, 800, 1200]
-    public static let defaultGIFWidth = 800
+    /// The GIF width choice that means: as wide as the area on screen, in points.
+    public static let gifOriginal = 0
+    public static let gifWidths = [gifOriginal, 480, 640, 800, 1200]
+    /// Zero is also what an unset number reads as, so a Mac that never chose gets Original.
+    public static let defaultGIFWidth = gifOriginal
+    /// The width the hint under the choices compares with.
+    public static let gifReferenceWidth = 800
     public static let gifRates = [10, 15, 20]
     public static let defaultGIFRate = 15
 
@@ -111,10 +116,17 @@ public enum Quality {
         return megabytesPerMinute(bitRate: video + audioBitRate(microphone: microphone, computer: computer))
     }
 
-    /// Size of a GIF next to the default (800 wide, 15 frames a second): pixels times frames.
+    /// Size of a GIF next to the reference (800 wide, 15 frames a second): pixels times frames.
     public static func gifFactor(width: Int, rate: Int) -> Double {
-        let w = Double(width) / Double(defaultGIFWidth)
+        let w = Double(width) / Double(gifReferenceWidth)
         return w * w * Double(rate) / Double(defaultGIFRate)
+    }
+
+    /// The most pixels a GIF gets across: the chosen width, or for Original the width of the recorded area in points
+    /// (what it measures on screen, not the Retina pixels behind it). A recording that is narrower is never enlarged.
+    /// Original stops at the widest choice: every frame of a GIF is held in memory until the file is written.
+    public static func gifMaxWidth(choice: Int, areaPoints: Double) -> Int {
+        choice == gifOriginal ? min(max(1, Int(areaPoints.rounded())), gifWidths.max() ?? gifReferenceWidth) : choice
     }
 
     /// The line under the video choices. `screen` is the full display in pixels.
@@ -131,8 +143,9 @@ public enum Quality {
     }
 
     public static func gifHint(width: Int, rate: Int) -> String {
+        if width == gifOriginal { return "As large as the area you record, up to \(gifWidths.max() ?? gifReferenceWidth) wide. A large area makes a large file. GIFs have no sound." }
         let factor = gifFactor(width: width, rate: rate)
-        let reference = "\(defaultGIFWidth) at \(defaultGIFRate)"
+        let reference = "\(gifReferenceWidth) at \(defaultGIFRate)"
         if abs(factor - 1) < 0.01 { return "Fine for most captures. GIFs have no sound." }
         if factor < 1 { return "Smaller file: about \(Int((factor * 100).rounded()))% of the size of \(reference)." }
         let times = String(format: "%.1f", factor).replacingOccurrences(of: ".0", with: "")

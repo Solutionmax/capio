@@ -203,6 +203,35 @@ check(Quality.gifFactor(width: 800, rate: 15) == 1 && Quality.gifFactor(width: 1
 check(Quality.gifHint(width: 800, rate: 15).hasPrefix("Fine"), "default GIF needs no warning")
 check(Quality.gifHint(width: 1200, rate: 20) == "Larger file: about 3 times the size of 800 at 15.", "wide and fast GIF warns: \(Quality.gifHint(width: 1200, rate: 20))")
 check(Quality.gifHint(width: 480, rate: 10) == "Smaller file: about 24% of the size of 800 at 15.", "small GIF: \(Quality.gifHint(width: 480, rate: 10))")
+check(Quality.defaultGIFWidth == Quality.gifOriginal && Quality.choice(0, from: Quality.gifWidths, fallback: 800) == Quality.gifOriginal
+      && Quality.choice(800, from: Quality.gifWidths, fallback: 0) == 800, "GIF width: never chosen means Original, a chosen 800 stays")
+check(Quality.gifMaxWidth(choice: Quality.gifOriginal, areaPoints: 596.4) == 596 && Quality.gifMaxWidth(choice: 480, areaPoints: 596) == 480
+      && Quality.gifMaxWidth(choice: Quality.gifOriginal, areaPoints: 0) == 1
+      && Quality.gifMaxWidth(choice: Quality.gifOriginal, areaPoints: 1512) == 1200, "Original GIF is as wide as the area in points up to 1200, a chosen width stays")
+check(Quality.gifHint(width: Quality.gifOriginal, rate: 15).hasPrefix("As large as the area"), "Original GIF says what it is")
+do {
+    // 48 kHz stereo: a soft voice (a 440 Hz tone at 0.03) between silence, then the same with one bang in it.
+    func tone(_ amplitude: Float, seconds: Double) -> [Float] {
+        (0..<Int(seconds * 48_000)).flatMap { i -> [Float] in
+            let v = amplitude * Float(sin(2 * Double.pi * 440 * Double(i) / 48_000))
+            return [v, v]
+        }
+    }
+    var soft = MicLevel(samplesPerSecond: 96_000)
+    soft.add(tone(0, seconds: 1)); soft.add(tone(0.03, seconds: 2)); soft.add(tone(0, seconds: 1))
+    check(abs(soft.speech - 0.0212) < 0.001 && abs(soft.gain - 4.71) < 0.1, "soft microphone: silence does not count, speech goes to the target (\(soft.speech), \(soft.gain))")
+    var bang = MicLevel(samplesPerSecond: 96_000)
+    bang.add(tone(0.03, seconds: 30)); bang.add([0.95, 0.95]); bang.add(tone(0.03, seconds: 1))
+    check(abs(bang.gain - 4.71) < 0.1, "one bang in half a minute does not keep the voice soft (\(bang.gain))")
+    var loud = MicLevel(samplesPerSecond: 96_000)
+    loud.add(tone(0.5, seconds: 2))
+    var whisper = MicLevel(samplesPerSecond: 96_000)
+    whisper.add(tone(0.005, seconds: 2))
+    var room = MicLevel(samplesPerSecond: 96_000)
+    room.add(tone(0.001, seconds: 2))
+    check(loud.gain == 1 && whisper.gain == MicLevel.maxGain && room.gain == 1, "a loud voice is left alone, a whisper gets the most, room noise nothing")
+    check(MicLevel.gain(speech: 0.05, loud: 0.6) < 1.5 && MicLevel.gain(speech: 0.05, loud: 0.6) >= 1, "loud moments hold the gain back: \(MicLevel.gain(speech: 0.05, loud: 0.6))")
+}
 check(Quality.choice(12, from: Quality.gifRates, fallback: Quality.defaultGIFRate) == 15 && Quality.choice(20, from: Quality.gifRates, fallback: 15) == 20, "a stale stored number falls back")
 check(ImageFormat.png.jpegQuality == nil && ImageFormat.jpegHigh.jpegQuality! > ImageFormat.jpegMedium.jpegQuality!, "JPEG High is better than Medium")
 check(Quality.imageHint(format: .png, size: .normal).contains("quarter"), "Normal size says what it costs")
@@ -630,4 +659,4 @@ check(SoundFormat.aac(sampleRate: 16_000, channels: 1) == (16_000, 1, nil), "sou
 check(SoundFormat.aac(sampleRate: 96_000, channels: 6).sampleRate == 48_000 && SoundFormat.aac(sampleRate: 96_000, channels: 6).channels == 2,
       "sound file: more than AAC takes comes down to 48 kHz stereo")
 
-print("capio-selftest with 0.8.0: \(checks) checks passed")
+print("capio-selftest with 0.8.1: \(checks) checks passed")

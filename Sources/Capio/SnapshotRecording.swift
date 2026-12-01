@@ -80,6 +80,7 @@ extension Snapshot {
 
         try await oneAppSettings(into: dir)
         try await checkAudioMerge(into: dir)
+        try await checkQuietMicrophone(into: dir)
         guard wrong.isEmpty else { throw SnapshotError("recording scenes: " + wrong.joined(separator: "; ")) }
     }
 
@@ -123,12 +124,12 @@ extension Snapshot {
         for i in 0..<400 { // 10 ms buffers, like ScreenCaptureKit
             let t = Double(i) / 100
             if t < 2 || t >= 3 {
-                while !mic.isReady { try await Task.sleep(nanoseconds: 1_000_000) }
+                try await wait("the microphone file") { mic.isReady }
                 let pts = start + CMTime(value: CMTimeValue(i * 441), timescale: 44_100)
                 mic.append(tone(frames: 441, rate: 44_100, channels: 2, interleaved: true, at: pts, hz: 440), start: start, muted: t >= 1 && t < 2)
             }
             if t >= 1.5 && t < 2.5 {
-                while !computer.isReady { try await Task.sleep(nanoseconds: 1_000_000) }
+                try await wait("the computer audio file") { computer.isReady }
                 let pts = start + CMTime(value: CMTimeValue(i * 480), timescale: 48_000)
                 computer.append(tone(frames: 480, rate: 48_000, channels: 2, interleaved: false, at: pts, hz: 660), start: start, muted: false)
             }
@@ -171,6 +172,56 @@ extension Snapshot {
         guard wrong.isEmpty else { throw SnapshotError("sound mix: " + wrong.joined(separator: "; ")) }
     }
 
+    /// Waits until a writer takes more; a writer that failed never does, so after five seconds this gives up.
+    static func wait(_ what: String, until ready: () -> Bool) async throws {
+        var tries = 0
+        while !ready() {
+            tries += 1
+            guard tries < 2_500 else { throw SnapshotError("\(what) did not take more data") }
+            try await Task.sleep(nanoseconds: 2_000_000)
+        }
+    }
+
+    /// A call as it is recorded: your own voice comes in soft (a tone at 0.03), the people in the call loud (0.5,
+    /// in the second half). In the video the voice must be at the level of speech, and the call as loud as it was.
+    static func checkQuietMicrophone(into dir: URL) async throws {
+        let start = CMTime(value: 1000, timescale: 1), end = start + CMTime(value: 2, timescale: 1)
+        let video = dir.appendingPathComponent("18-quiet-video.mp4"), mixed = dir.appendingPathComponent("18-quiet.mp4")
+        try await writeTestVideo(video, start: start, frameSeconds: 2, end: end)
+        let mic = AudioTrackWriter(url: dir.appendingPathComponent("18-quiet" + AudioMerge.microphoneSuffix))
+        let computer = AudioTrackWriter(url: dir.appendingPathComponent("18-quiet-computer.m4a"))
+        for i in 0..<200 {
+            try await wait("the microphone file") { mic.isReady }
+            mic.append(tone(frames: 441, rate: 44_100, channels: 2, interleaved: true, at: start + CMTime(value: CMTimeValue(i * 441), timescale: 44_100),
+                            hz: 440, amplitude: 0.03), start: start, muted: false)
+            guard i >= 100 else { continue }
+            try await wait("the computer audio file") { computer.isReady }
+            computer.append(tone(frames: 480, rate: 48_000, channels: 2, interleaved: false, at: start + CMTime(value: CMTimeValue(i * 480), timescale: 48_000),
+                                 hz: 660), start: start, muted: false)
+        }
+        var sounds: [URL] = []
+        for writer in [mic, computer] {
+            let url: URL? = await withCheckedContinuation { done in writer.finish(at: end) { done.resume(returning: $0) } }
+            if let url { sounds.append(url) }
+        }
+        guard sounds.count == 2 else { throw SnapshotError("quiet microphone: \(sounds.count) sound files instead of 2") }
+        try await AudioMerge.merge(video: video, sounds: sounds, into: mixed)
+        let asset = AVURLAsset(url: mixed)
+        guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw SnapshotError("quiet microphone: no sound track") }
+        let (samples, first) = try await readSound(asset, track: track)
+        func rms(_ a: Double, _ b: Double) -> Float {
+            let lo = max(0, Int((a - first) * 48_000) * 2), hi = min(samples.count, Int((b - first) * 48_000) * 2)
+            guard hi > lo else { return -1 }
+            return (samples[lo..<hi].reduce(Float(0)) { $0 + $1 * $1 } / Float(hi - lo)).squareRoot()
+        }
+        let voice = rms(0.2, 0.8), call = rms(1.2, 1.8)
+        try "voice alone 0.2-0.8 s: rms \(voice) (recorded at 0.021, wanted \(MicLevel.target))\nvoice and call 1.2-1.8 s: rms \(call)\n"
+            .write(to: dir.appendingPathComponent("18-quiet-mic.txt"), atomically: true, encoding: .utf8)
+        for url in [video, mixed] + sounds { try? FileManager.default.removeItem(at: url) }
+        guard voice > 0.08, voice < 0.125 else { throw SnapshotError("quiet microphone: the voice is at rms \(voice), not near \(MicLevel.target)") }
+        guard call > 0.3 else { throw SnapshotError("quiet microphone: the call is at rms \(call)") }
+    }
+
     private static func fourCC(_ code: FourCharCode) -> String {
         String(bytes: [24, 16, 8, 0].map { UInt8((code >> $0) & 0xFF) }, encoding: .ascii) ?? "\(code)"
     }
@@ -195,7 +246,7 @@ extension Snapshot {
     }
 
     /// A sine tone in 32 bit float PCM, as ScreenCaptureKit hands out sound.
-    private static func tone(frames: Int, rate: Double, channels: Int, interleaved: Bool, at pts: CMTime, hz: Double) -> CMSampleBuffer {
+    private static func tone(frames: Int, rate: Double, channels: Int, interleaved: Bool, at pts: CMTime, hz: Double, amplitude: Float = 0.5) -> CMSampleBuffer {
         let bytesPerFrame = UInt32(4 * (interleaved ? channels : 1))
         var asbd = AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
                                                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | (interleaved ? 0 : kAudioFormatFlagIsNonInterleaved),
@@ -206,7 +257,7 @@ extension Snapshot {
                                        extensions: nil, formatDescriptionOut: &format)
         var values = [Float](repeating: 0, count: frames * channels)
         for f in 0..<frames {
-            let v = 0.5 * Float(sin(2 * Double.pi * hz * (pts.seconds + Double(f) / rate)))
+            let v = amplitude * Float(sin(2 * Double.pi * hz * (pts.seconds + Double(f) / rate)))
             for c in 0..<channels { values[interleaved ? f * channels + c : c * frames + f] = v }
         }
         var block: CMBlockBuffer?
@@ -234,7 +285,8 @@ extension Snapshot {
         guard writer.startWriting() else { throw SnapshotError("test video: \(writer.error?.localizedDescription ?? "-")") }
         writer.startSession(atSourceTime: start)
         for i in 0..<(frameSeconds * 30) {
-            while !input.isReadyForMoreMediaData { try await Task.sleep(nanoseconds: 2_000_000) }
+            try await wait("the test video") { input.isReadyForMoreMediaData }
+            guard writer.status == .writing else { throw SnapshotError("test video: \(writer.error?.localizedDescription ?? "writer stopped")") }
             var pb: CVPixelBuffer?
             CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &pb)
             guard let pb else { throw SnapshotError("pixel buffer") }

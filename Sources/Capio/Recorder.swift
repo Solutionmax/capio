@@ -55,10 +55,11 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     /// `rect` is in display points with a top left origin, like the overlay. `size` caps the height; the stream scales down itself.
+    /// `filter` says which display and which windows are in the picture (see `RecordingSession.pictureFilter`).
     /// `micDevice` is the unique ID of the microphone, nil for none. Returns false when the computer's sound could not be started
     /// (the picture and the microphone still record).
     @discardableResult
-    func start(display: SCDisplay, rect: CGRect, scale: CGFloat, excluding: [SCWindow], micDevice: String?, computer source: Computer,
+    func start(rect: CGRect, scale: CGFloat, filter: SCContentFilter, micDevice: String?, computer source: Computer,
                fps: Int, size: VideoSize) async throws -> Bool {
         let (w, h) = Quality.videoPixels(width: Int(rect.width * scale), height: Int(rect.height * scale), size: size)
         guard w >= 16, h >= 16 else { throw Failure(errorDescription: "The area is too small to record.") }
@@ -98,11 +99,10 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         self.writer = writer
         videoIn = video
         let base = output.deletingPathExtension().path
-        if micDevice != nil { mic = AudioTrackWriter(url: URL(fileURLWithPath: base + "-mic.m4a")) }
+        if micDevice != nil { mic = AudioTrackWriter(url: URL(fileURLWithPath: base + AudioMerge.microphoneSuffix)) }
         if case .none = source {} else { computer = AudioTrackWriter(url: URL(fileURLWithPath: base + "-computer.m4a")) }
         files = [output] + [mic, computer].compactMap { $0?.url }
 
-        let filter = SCContentFilter(display: display, excludingWindows: excluding)
         let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         if micDevice != nil { try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: queue) }
@@ -122,6 +122,11 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             queue.async { self.computer?.cancel(); self.computer = nil }
             return false
         }
+    }
+
+    /// What the stream sees changed while it runs (the webcam bubble came on).
+    func update(filter: SCContentFilter) async throws {
+        try await stream?.updateContentFilter(filter)
     }
 
     /// The moment is read on the recorder queue: every buffer handled before it was taken earlier, so nothing that is

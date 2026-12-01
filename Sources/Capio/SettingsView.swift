@@ -259,7 +259,7 @@ private struct ScreencastsPane: View {
                 Text(Quality.videoHint(size: videoSize, fps: videoRate, screen: screenPixels)).font(.footnote).foregroundStyle(.secondary)
             }
             Section {
-                ChoicePicker("Width", Quality.gifWidths, selection: $gifWidth) { "\($0)" }
+                ChoicePicker("Width", Quality.gifWidths, selection: $gifWidth) { $0 == Quality.gifOriginal ? "Original" : "\($0)" }
                 ChoicePicker("Frames per second", Quality.gifRates, selection: $gifRate) { "\($0)" }
             } header: {
                 Text("GIF")

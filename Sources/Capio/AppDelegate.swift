@@ -13,7 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsTabs: NSTabViewController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if Snapshot.runIfAsked() { return }
+        if Snapshot.runIfAsked() || RecordCheck.runIfAsked() { return }
         Prefs.migrate()
         NSApp.mainMenu = Self.editMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)

@@ -65,6 +65,9 @@ final class RecordingSession {
     private var bar: NSPanel?
     private var camera: CameraBubble?
     private var clicks: ClickLayer?
+    /// The window numbers the stream's filter lets through, and a count that tells overlapping updates apart.
+    private var filtered: Set<Int> = []
+    private var pictureRun = 0
     private var clickMonitor: Any?
     private var timer: Timer?
     private var ticks = 0
@@ -106,20 +109,75 @@ final class RecordingSession {
         showBar()
         if Prefs.clickRings { showClickLayer() }
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            guard let id = screen.displayID, let display = content.displays.first(where: { $0.displayID == id }) else {
-                throw ScreenRecorder.Failure(errorDescription: "The display went away.")
-            }
-            let ours = [bar, frame].compactMap { $0?.windowNumber }.map { CGWindowID($0) }
-            let excluded = content.windows.filter { ours.contains($0.windowID) }
-            try await startRecorder(display: display, excluded: excluded, micDevice: micDevice, computer: computer)
+            try await startRecorder(filter: try await pictureFilter(), micDevice: micDevice, computer: computer)
         } catch {
             fail(error)
         }
     }
 
+    /// The windows of Capio that belong in the video: the webcam bubble and the click rings.
+    private var inPicture: [NSWindow] { [camera, clicks].compactMap { $0 } }
+
+    /// The filter for the windows that belong in the picture right now; `filtered` remembers which those were.
+    private func pictureFilter() async throws -> SCContentFilter {
+        let content = try await Self.content(listing: inPicture)
+        guard let id = screen.displayID, let display = content.displays.first(where: { $0.displayID == id }) else {
+            throw ScreenRecorder.Failure(errorDescription: "The display went away.")
+        }
+        // Read after the wait: the bubble can have come or gone in the meantime.
+        let shown = inPicture
+        filtered = Set(shown.map(\.windowNumber))
+        return Self.pictureFilter(display: display, content: content, showing: shown)
+    }
+
+    /// What is on screen once the system lists every window in `windows`: one that was put up a moment ago can
+    /// still be missing. After half a second the list is taken as it is.
+    static func content(listing windows: [NSWindow]) async throws -> SCShareableContent {
+        let wanted = windows.map { CGWindowID($0.windowNumber) }
+        var content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        for _ in 0..<5 {
+            let listed = Set(content.windows.map(\.windowID))
+            if wanted.allSatisfy(listed.contains) { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
+        return content
+    }
+
+    /// What the stream sees of a display: nothing of Capio (the control bar, the red frame, a notice, an overlay
+    /// that is still closing, a window that opens later), except the windows in `showing`. By app and not by a list
+    /// of windows, so it does not depend on which windows the system happened to list at the start.
+    static func pictureFilter(display: SCDisplay, content: SCShareableContent, showing: [NSWindow]) -> SCContentFilter {
+        let keep = Set(showing.map { CGWindowID($0.windowNumber) })
+        let me = content.applications.filter { $0.processID == getpid() }
+        let missing = keep.subtracting(content.windows.map(\.windowID)).count
+        if missing > 0 { log.error("\(missing) of Capio's windows for the picture are not on screen yet, they stay out of the video") }
+        if !me.isEmpty {
+            return SCContentFilter(display: display, excludingApplications: me, exceptingWindows: content.windows.filter { keep.contains($0.windowID) })
+        }
+        // Capio itself is not in the list: leave out its windows one by one.
+        log.error("Capio is not among the apps on screen, hiding its windows one by one")
+        let own = Set(NSApp.windows.map { CGWindowID($0.windowNumber) }).subtracting(keep)
+        return SCContentFilter(display: display, excludingWindows: content.windows.filter { own.contains($0.windowID) })
+    }
+
+    /// The webcam bubble came on while recording: it is a new window, and only the windows named in the filter show.
+    /// Of several calls that overlap (the camera button twice in a row) only the last one sets the filter.
+    private func showInPicture() async {
+        guard let recorder else { return }
+        pictureRun += 1
+        let run = pictureRun
+        do {
+            let filter = try await pictureFilter()
+            guard run == pictureRun else { return }
+            try await recorder.update(filter: filter)
+        } catch {
+            log.error("the picture was not updated: \(error.localizedDescription)")
+        }
+    }
+
     /// The recorder itself. A start that fails stops whatever did start (a stream, the one app tap).
-    private func startRecorder(display: SCDisplay, excluded: [SCWindow], micDevice: AVCaptureDevice?, computer: ScreenRecorder.Computer) async throws {
+    private func startRecorder(filter: SCContentFilter, micDevice: AVCaptureDevice?, computer: ScreenRecorder.Computer) async throws {
         let rec = ScreenRecorder(output: temp)
         rec.onLevel = { [weak model] l in Task { @MainActor in model?.level = l } }
         rec.onComputerLevel = { [weak model] l in Task { @MainActor in model?.computerLevel = l } }
@@ -130,7 +188,7 @@ final class RecordingSession {
         let computerOK: Bool
         do {
             // A GIF is recorded at full size and scaled when it is made, so its width stays a free choice.
-            computerOK = try await rec.start(display: display, rect: rect, scale: screen.backingScaleFactor, excluding: excluded,
+            computerOK = try await rec.start(rect: rect, scale: screen.backingScaleFactor, filter: filter,
                                              micDevice: micDevice?.uniqueID, computer: computer,
                                              fps: kind == .gif ? gifRate : Prefs.videoRate,
                                              size: kind == .gif ? .original : Prefs.videoSize)
@@ -149,6 +207,8 @@ final class RecordingSession {
             MainActor.assumeIsolated { self?.tick() }
         }
         tick()
+        // The camera button was used while the stream was starting: the filter was made before that.
+        if Set(inPicture.map(\.windowNumber)) != filtered { await showInPicture() }
         if let early = endedWhileStarting { streamEnded(early) }
     }
 
@@ -260,7 +320,8 @@ final class RecordingSession {
         let gif = temp.deletingPathExtension().appendingPathExtension("gif")
         defer { try? FileManager.default.removeItem(at: temp) }
         do {
-            let size = try await GIFMaker.make(from: temp, to: gif, fps: Double(gifRate), maxWidth: CGFloat(Prefs.gifWidth))
+            let width = Quality.gifMaxWidth(choice: Prefs.gifWidth, areaPoints: rect.width)
+            let size = try await GIFMaker.make(from: temp, to: gif, fps: Double(gifRate), maxWidth: CGFloat(width))
             library.saveRecording(from: gif, kind: .gif, duration: result.seconds, pixelSize: size)
         } catch {
             try? FileManager.default.removeItem(at: gif)
@@ -275,7 +336,7 @@ final class RecordingSession {
         let stem = CaptureNaming.fileName(kind: .screencast, date: Date()) { _ in false }.replacingOccurrences(of: ".mp4", with: "")
         var names: [String] = []
         for url in sounds {
-            let part = url.lastPathComponent.hasSuffix("-mic.m4a") ? "microphone" : "computer audio"
+            let part = AudioMerge.isMicrophone(url) ? "microphone" : "computer audio"
             var name = "\(stem) \(part).m4a"
             var n = 2
             while FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
@@ -352,6 +413,7 @@ final class RecordingSession {
             }
             camera = CameraBubble(frame: CameraBubble.frame(in: cocoaRect))
             camera?.orderFrontRegardless()
+            await showInPicture()
         } else {
             camera?.shutDown()
             camera = nil

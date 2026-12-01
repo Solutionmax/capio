@@ -101,7 +101,7 @@ public enum SelectionMath {
             let r = CGRect(origin: CGPoint(x: x, y: y), size: stripSize)
             return r.minY >= bounds.minY + 4 && r.maxY <= bounds.maxY - 4 && !r.intersects(bar)
         }
-        // ponytail: a screen too small for both keeps the old spot inside the selection
+        // A screen too small for both keeps the old spot inside the selection
         return (bar.origin, CGPoint(x: x, y: free ?? s.minY + gap))
     }
 
