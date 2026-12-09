@@ -1,0 +1,24 @@
+#!/bin/sh
+# Installs a Capio update as root. Capio runs this through pkexec with the downloaded .deb, the SHA-256 of the bytes
+# it checked (signature, package, version) and the release signature from the update feed. The package is copied to
+# a folder only root can write, so nothing can swap the file between the checks and the install. Root checks again
+# on that copy: the same bytes, Capio's own package, signed with the release key. So the password prompt can never
+# install a package that Capio's release key did not sign, whoever starts it.
+set -eu
+[ "$#" -eq 3 ] || { echo "usage: install-update <package.deb> <sha256> <signature>" >&2; exit 2; }
+case "$2" in *[!0-9a-f]* | "") echo "capio: not a SHA-256" >&2; exit 2 ;; esac
+[ "${#2}" -eq 64 ] || { echo "capio: not a SHA-256" >&2; exit 2; }
+case "$3" in *[!A-Za-z0-9+/=]* | "") echo "capio: not a signature" >&2; exit 2 ;; esac
+[ "${#3}" -le 200 ] || { echo "capio: not a signature" >&2; exit 2; }
+key=/usr/share/capio/update-key.pem
+dir="$(mktemp -d /var/tmp/capio-update.XXXXXX)"
+trap 'rm -rf "$dir"' EXIT
+cp -- "$1" "$dir/capio.deb"
+# Readable for apt's own download user; only root can write here.
+chmod 755 "$dir"; chmod 644 "$dir/capio.deb"
+echo "$2  $dir/capio.deb" | sha256sum -c --status - || { echo "capio: the update changed after Capio checked it" >&2; exit 3; }
+[ "$(dpkg-deb -f "$dir/capio.deb" Package)" = capio ] || { echo "capio: not the Capio package" >&2; exit 4; }
+printf '%s' "$3" | base64 -d > "$dir/signature" 2>/dev/null || { echo "capio: not a signature" >&2; exit 2; }
+openssl pkeyutl -verify -pubin -inkey "$key" -rawin -in "$dir/capio.deb" -sigfile "$dir/signature" >/dev/null 2>&1 ||
+    { echo "capio: the update is not signed with Capio's release key" >&2; exit 4; }
+DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "$dir/capio.deb"

@@ -9,7 +9,7 @@
 </picture>
 
 <p align="center">
-  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 0.8.1</b></a>
+  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 0.9.0</b></a>
   &nbsp;·&nbsp; <a href="#install">Install</a>
   &nbsp;·&nbsp; <a href="#connect-it-to-amfora">Connect to Amfora</a>
   &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a>

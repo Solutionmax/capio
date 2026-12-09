@@ -1,0 +1,12 @@
+# Build image for Capio on Ubuntu. Built on 24.04 so the .deb runs on 24.04 and newer.
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential pkg-config curl ca-certificates git \
+      libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+      libssl-dev dpkg-dev fakeroot \
+    && rm -rf /var/lib/apt/lists/*
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/cargo PATH=/cargo/bin:/opt/rustup-bin:$PATH
+RUN curl -fsSL https://sh.rustup.rs | CARGO_HOME=/opt/rustup-bin-home sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path \
+    && ln -s /opt/rustup-bin-home/bin /opt/rustup-bin
+WORKDIR /src

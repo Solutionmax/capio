@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>SolutionMAX</vendor>
+  <vendor_url>https://github.com/Solutionmax/capio</vendor_url>
+  <action id="net.solutionmax.capio.install-update">
+    <description>Install a Capio update</description>
+    <message>Capio needs your password to install the update it downloaded and checked.</message>
+    <icon_name>net.solutionmax.capio</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/capio/install-update</annotate>
+  </action>
+</policyconfig>

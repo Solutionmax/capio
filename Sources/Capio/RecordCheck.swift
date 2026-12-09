@@ -43,7 +43,12 @@ enum RecordCheck {
         let shown = square(.green, screen: screen, x: rect.minX + side, y: rect.minY)
         // Stands for the overlay with the ready bar and the countdown: on screen until just before the recording starts.
         let closing = square(.blue, screen: screen, x: rect.minX + 2 * side, y: rect.minY)
-        defer { [hidden, shown, closing].forEach { $0.orderOut(nil) } }
+        // A grey card under the three, in the picture: where a square stays out the video shows grey, whatever the
+        // desktop picture behind it is (a blue wallpaper there read as the overlay).
+        let card = square(.gray, screen: screen, x: rect.minX, y: rect.minY, width: rect.width)
+        card.level = .floating
+        defer { [hidden, shown, closing, card].forEach { $0.orderOut(nil) } }
+        card.orderFrontRegardless()
         hidden.orderFrontRegardless()
         shown.orderFrontRegardless()
         guard let id = screen.displayID else { throw Failure(errorDescription: "no display") }
@@ -53,9 +58,9 @@ enum RecordCheck {
         closing.orderFrontRegardless()
         try await Task.sleep(nanoseconds: 400_000_000)
         closing.orderOut(nil)
-        let content = try await RecordingSession.content(listing: [hidden, shown])
+        let content = try await RecordingSession.content(listing: [hidden, shown, card])
         guard let display = content.displays.first(where: { $0.displayID == id }) else { throw Failure(errorDescription: "no display") }
-        let filter = RecordingSession.pictureFilter(display: display, content: content, showing: [shown])
+        let filter = RecordingSession.pictureFilter(display: display, content: content, showing: [shown, card])
         let after = try await record(rect: rect, screen: screen, filter: filter, blink: shown, to: dir.appendingPathComponent("record-check.mp4"))
         lines.append("Capio among the apps on screen: \(content.applications.contains { $0.processID == getpid() })")
         lines.append(describe(after))
@@ -109,8 +114,8 @@ enum RecordCheck {
         return looks
     }
 
-    private static func square(_ color: NSColor, screen: NSScreen, x: CGFloat, y: CGFloat) -> NSWindow {
-        let frame = NSRect(x: screen.frame.minX + x, y: screen.frame.maxY - y - side, width: side, height: side)
+    private static func square(_ color: NSColor, screen: NSScreen, x: CGFloat, y: CGFloat, width: CGFloat = side) -> NSWindow {
+        let frame = NSRect(x: screen.frame.minX + x, y: screen.frame.maxY - y - side, width: width, height: side)
         let w = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         w.backgroundColor = color
         w.ignoresMouseEvents = true

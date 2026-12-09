@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Name=Capio
+Comment=Screenshots, screencasts and GIFs, with links through your own Amfora
+Exec=capio %U
+Icon=net.solutionmax.capio
+Categories=Utility;Graphics;
+Keywords=screenshot;screencast;gif;capture;record;
+StartupNotify=false
+DBusActivatable=false
+SingleMainWindow=true
+Actions=area;screencast;gif;settings;
+
+[Desktop Action area]
+Name=Select an Area
+Exec=capio --area
+
+[Desktop Action screencast]
+Name=Screencast
+Exec=capio --screencast
+
+[Desktop Action gif]
+Name=GIF
+Exec=capio --gif
+
+[Desktop Action settings]
+Name=Settings
+Exec=capio --settings
