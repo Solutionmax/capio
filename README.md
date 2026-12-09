@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/title-dark.webp">
-  <img src="docs/readme/title-light.webp" alt="Capio. Screenshots, screencasts and GIFs from the Mac menu bar." width="100%">
+  <img src="docs/readme/title-light.webp" alt="Capio. Screenshots, screencasts and GIFs on your Mac and on Ubuntu." width="100%">
 </picture>
 
 <picture>
@@ -9,7 +9,7 @@
 </picture>
 
 <p align="center">
-  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 0.9.0</b></a>
+  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 0.9.0</b></a> for Mac and Ubuntu
   &nbsp;·&nbsp; <a href="#install">Install</a>
   &nbsp;·&nbsp; <a href="#connect-it-to-amfora">Connect to Amfora</a>
   &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a>
@@ -38,13 +38,13 @@ The scissors in the recording bar open Trim Video. Drag the ends and save. Nothi
 
 ### Everything you took, one click away
 
-The history sits under the icon in the menu bar. Search finds the text inside screenshots, every capture shows its size, and a public one shows how long its link lives.
+The history sits under the icon in the menu bar, or in the top bar on Ubuntu. Search finds the text inside screenshots, every capture shows its size, and a public one shows how long its link lives.
 
 <img src="docs/readme/closeup-history.webp" alt="The history under the menu bar icon: search, filters, captures with their size, two of them public with 7 and 5 days left" width="100%">
 
 ## What is in the box
 
-- **Screenshots** as PNG or JPEG, at Retina or Normal size. Window screenshots with the macOS shadow if you like.
+- **Screenshots** as PNG or JPEG, at Retina or Normal size. Window screenshots with their shadow if you like.
 - **Screencasts** as MP4 at Original, 1080p or 720p and 30 or 60 frames a second, with the microphone you choose, webcam bubble, pause and a ring around mouse clicks.
 - **Computer sound** from all apps or one app. Microphone and computer sound end up in one sound track.
 - **GIFs** at the width and the frames a second you choose.
@@ -52,34 +52,36 @@ The history sits under the icon in the menu bar. Search finds the text inside sc
 - **Updates in the app.** Capio looks for a new version when it starts and once a day, shows what is new and asks
   before it installs. A download is only installed when it carries Capio's own signature.
 - **Permissions at a glance** in Settings, General: a dot per permission and the button that fixes it.
-- **No account and no cloud of ours.** Capio talks to your Mac, to the Amfora you name, and to GitHub for updates
+- **No account and no cloud of ours.** Capio talks to your computer, to the Amfora you name, and to GitHub for updates
   (switch that off in Settings, General).
 
 ## Every capture
 
-| Capture | Shortcut | File | You choose |
-| --- | --- | --- | --- |
-| Window | `⌃⌘1` | PNG or JPEG | the macOS shadow, on or off |
-| Area | `⌃⌘2` | PNG or JPEG | Retina or Normal; draw first |
-| Quick screenshot | `⌃⌘3` | PNG or JPEG | saved when you let go |
-| Screencast | `⌃⌘4` | MP4 | Original, 1080p or 720p; 30 or 60 fps; microphone, computer sound, webcam |
-| GIF | `⌃⌘5` | GIF | width and frames a second |
+| Capture | Mac | Ubuntu | File | You choose |
+| --- | --- | --- | --- | --- |
+| Window | `⌃⌘1` | `Alt Super 1` | PNG or JPEG | the window shadow, on or off |
+| Area | `⌃⌘2` | `Alt Super 2` | PNG or JPEG | Retina or Normal; draw first |
+| Quick screenshot | `⌃⌘3` | `Alt Super 3` | PNG or JPEG | saved when you let go |
+| Screencast | `⌃⌘4` | `Alt Super 4` | MP4 | Original, 1080p or 720p; 30 or 60 fps; microphone, computer sound, webcam |
+| GIF | `⌃⌘5` | `Alt Super 5` | GIF | width and frames a second |
 
 Captures land in `~/Capio` and on your clipboard.
 
 ## Shortcuts
 
-| Shortcut | Action |
-| --- | --- |
-| ⌃⌘1 | Window screenshot: the window under the mouse |
-| ⌃⌘2 | Select an area, draw, Return saves |
-| ⌃⌘3 | Quick screenshot: drag and let go |
-| ⌃⌘4 | Screencast |
-| ⌃⌘5 | GIF |
+| Mac | Ubuntu | Action |
+| --- | --- | --- |
+| ⌃⌘1 | Alt Super 1 | Window screenshot: the window under the mouse |
+| ⌃⌘2 | Alt Super 2 | Select an area, draw, Return saves |
+| ⌃⌘3 | Alt Super 3 | Quick screenshot: drag and let go |
+| ⌃⌘4 | Alt Super 4 | Screencast |
+| ⌃⌘5 | Alt Super 5 | GIF |
 
-All five can be changed in Settings, Shortcuts.
+Super is the key with the Windows logo on most PC keyboards. All five can be changed in Settings, Shortcuts.
 
 ## Install
+
+### Mac
 
 1. Download `Capio-<version>.zip` from [Releases](https://github.com/Solutionmax/capio/releases/latest), unzip it and
    move Capio to Applications.
@@ -93,6 +95,20 @@ Needs macOS 15 or later, on Apple silicon or Intel.
 From 0.7.0 on Capio updates itself: a window says a new version is out, **Install Update** downloads it, checks
 it and opens Capio again. Screen Recording stays allowed. Coming from 0.6, install 0.7.0 by hand one more time.
 
+### Ubuntu
+
+1. Download `capio_<version>_amd64.deb` from [Releases](https://github.com/Solutionmax/capio/releases/latest).
+2. Install it in a terminal: `sudo apt install ./capio_<version>_amd64.deb`. apt brings what Capio needs along
+   (GStreamer, PipeWire, Tesseract).
+3. Log out and log in again, once. GNOME loads the Capio icon in the top bar and the shortcuts at login. After
+   that Capio starts by itself when you log in (switch that off in Settings, General).
+4. The first screencast asks which screen to share. Ubuntu remembers the answer.
+
+Needs Ubuntu 24.04 or later with GNOME, on a 64 bit PC (amd64).
+
+Capio for Ubuntu updates itself the same way. Ubuntu asks for your password before the new version is installed,
+and the update is only installed when it carries Capio's own signature.
+
 ## Connect it to Amfora
 
 Capio works without Amfora: captures are saved and copied. For links you need an
@@ -101,7 +117,7 @@ Capio works without Amfora: captures are saved and copied. For links you need an
 1. In Amfora open **Profile**, **API keys**, **New key** and choose **Full access**.
 2. In Capio open Settings, Sharing. Fill in the address of your Amfora and the key, then **Save and test**.
 
-The key is kept in your Keychain. Turn on "Always create an external link" if every capture should get a link at
+The key is kept in your Keychain, on Ubuntu in your keyring. Turn on "Always create an external link" if every capture should get a link at
 once.
 
 ## Build
@@ -112,6 +128,10 @@ Recording again after every build; `Tools/make-signing-identity.sh` makes an own
 picks up by itself. `./snapshot.sh` draws every screen to `build/shots/` off screen, without any permission
 (`CAPIO_SNAPSHOT_SCALE=2 ./snapshot.sh` for Retina size).
 
+On Ubuntu the app lives in `linux/`, in Rust with GTK 4 and GStreamer: `cargo test` and `cargo build --release`
+there. `linux/packaging/Dockerfile.build` lists the packages it builds with, and `linux/packaging/make-deb.sh`
+turns the binary into the .deb.
+
 Live upload check against an Amfora, with a full access key on stdin:
 `.build/release/capio-selftest --amfora https://files.example.net < key.txt`
 
@@ -121,6 +141,8 @@ Live upload check against an Amfora, with a full access key on stdin:
   updater, icon. No AppKit.
 - `Sources/Capio`: the app (overlay, action bar, recorder, toast, history, settings, updates, snapshot mode).
 - `Sources/capio-selftest`: assert based checks (`swift run capio-selftest`).
+- `linux/`: the Ubuntu app in Rust (capture, drawing, recording, history, Amfora, updates), with
+  `linux/helper/` the GNOME Shell extension for the top bar icon and the shortcuts.
 
 <p align="center">
   A <a href="https://solutionmax.net/">SolutionMAX</a> product
