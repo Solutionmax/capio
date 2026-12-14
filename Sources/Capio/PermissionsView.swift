@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import AVFoundation
 import SwiftUI
 
@@ -37,6 +38,8 @@ struct PermissionsSection: View {
     @State private var screen = ScreenGrabber.hasPermission ? PermissionState.allowed : .denied
     @State private var mic = PermissionState(AVCaptureDevice.authorizationStatus(for: .audio))
     @State private var camera = PermissionState(AVCaptureDevice.authorizationStatus(for: .video))
+    @State private var accessibility = AXIsProcessTrusted() ? PermissionState.allowed : .denied
+    @AppStorage(Prefs.Key.clipOn) private var clipOn = false
     /// Set when the screen recording pane was opened; still not allowed on return means macOS wants a restart.
     @State private var sentToScreenPane = false
 
@@ -46,6 +49,10 @@ struct PermissionsSection: View {
                 ask: nil, restart: sentToScreenPane && screen != .allowed)
             row("Microphone", state: mic, pane: "Privacy_Microphone", ask: .audio, restart: false)
             row("Camera", note: "Only needed for the webcam bubble", state: camera, pane: "Privacy_Camera", ask: .video, restart: false)
+            if clipOn {
+                row("Accessibility", note: "Only needed to paste from the clipboard list", state: accessibility, pane: "Privacy_Accessibility",
+                    ask: nil, restart: false)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
     }
@@ -85,6 +92,7 @@ struct PermissionsSection: View {
         screen = ScreenGrabber.hasPermission ? .allowed : .denied
         mic = PermissionState(AVCaptureDevice.authorizationStatus(for: .audio))
         camera = PermissionState(AVCaptureDevice.authorizationStatus(for: .video))
+        accessibility = AXIsProcessTrusted() ? .allowed : .denied
     }
 
     /// macOS often hands out screen recording only to a fresh process: start a new Capio, then quit this one.

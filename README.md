@@ -9,7 +9,7 @@
 </picture>
 
 <p align="center">
-  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 0.9.0</b></a> for Mac and Ubuntu
+  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 0.9.5</b></a> for Mac and Ubuntu
   &nbsp;·&nbsp; <a href="#install">Install</a>
   &nbsp;·&nbsp; <a href="#connect-it-to-amfora">Connect to Amfora</a>
   &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a>
@@ -45,9 +45,11 @@ The history sits under the icon in the menu bar, or in the top bar on Ubuntu. Se
 ## What is in the box
 
 - **Screenshots** as PNG or JPEG, at Retina or Normal size. Window screenshots with their shadow if you like.
-- **Screencasts** as MP4 at Original, 1080p or 720p and 30 or 60 frames a second, with the microphone you choose, webcam bubble, pause and a ring around mouse clicks.
+- **Screencasts** as MP4 at Original, 1080p or 720p and 30 or 60 frames a second, with the microphone and the camera you choose, webcam bubble, pause and a ring around mouse clicks.
 - **Computer sound** from all apps or one app. Microphone and computer sound end up in one sound track.
 - **GIFs** at the width and the frames a second you choose.
+- **Clipboard history**, off until you turn it on: the text and pictures you copy in a list at the mouse, with
+  search and pins. Return pastes. Passwords from a password manager are left out and nothing leaves your computer.
 - **Links from your own server**, made only when you ask, gone again after 7 days.
 - **Updates in the app.** Capio looks for a new version when it starts and once a day, shows what is new and asks
   before it installs. A download is only installed when it carries Capio's own signature.
@@ -76,8 +78,9 @@ Captures land in `~/Capio` and on your clipboard.
 | ⌃⌘3 | Alt Super 3 | Quick screenshot: drag and let go |
 | ⌃⌘4 | Alt Super 4 | Screencast |
 | ⌃⌘5 | Alt Super 5 | GIF |
+| ⇧⌘V | Alt Super V | Clipboard history, when it is on in Settings, Clipboard |
 
-Super is the key with the Windows logo on most PC keyboards. All five can be changed in Settings, Shortcuts.
+Super is the key with the Windows logo on most PC keyboards. All six can be changed in Settings, Shortcuts.
 
 ## Install
 

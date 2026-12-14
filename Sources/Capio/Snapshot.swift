@@ -129,6 +129,7 @@ enum Snapshot {
         try checkSelecting(canvas, in: host, into: dir)
         try await checkToastPanel(into: dir)
         try await recordingScenes(frozen: frozen, into: dir)
+        try await clipboardScenes(desktop: desktop, into: dir)
         try "ok \(Date())\n".write(to: dir.appendingPathComponent("DONE.txt"), atomically: true, encoding: .utf8)
     }
 
@@ -231,7 +232,7 @@ enum Snapshot {
         direct.orderOut(nil)
         try "opened on sharing \(Int(born))\n".write(to: dir.appendingPathComponent("9-settings-direct.txt"), atomically: true, encoding: .utf8)
         guard abs(born - heights[SettingsTab.sharing.rawValue]) < 2 else { throw SnapshotError("opened on Sharing at \(born), pane is \(heights[SettingsTab.sharing.rawValue])") }
-        guard tabs.tabViewItems.count == 5, Set(heights).count > 1, heights.allSatisfy({ $0 > 150 && $0 < 800 }) else {
+        guard tabs.tabViewItems.count == SettingsTab.allCases.count, Set(heights).count > 1, heights.allSatisfy({ $0 > 150 && $0 < 800 }) else {
             throw SnapshotError("settings window does not follow its panes: \(heights)")
         }
     }

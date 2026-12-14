@@ -22,6 +22,8 @@ pub struct Prefs {
     /// "off", "" (system default) or a device id. See `MicChoice`.
     pub mic_device: String,
     pub cam_on: bool,
+    /// "" (the first camera Ubuntu lists) or a camera's name.
+    pub cam_device: String,
     pub click_rings: bool,
     pub viewer_links: bool,
     /// "png", "jpegHigh", "jpegMedium".
@@ -48,6 +50,15 @@ pub struct Prefs {
     pub shortcuts: BTreeMap<String, String>,
     /// Restore token of the screen cast portal, so Ubuntu does not ask again.
     pub screencast_token: Option<String>,
+    /// "Remember the clipboard". Off until someone turns it on.
+    pub clip_on: bool,
+    /// How many clips to keep, and for how many days (0: forever). Pinned clips stay anyway.
+    pub clip_keep: u32,
+    pub clip_days: u32,
+    /// Picking a clip pastes it right away; off: it only goes on the clipboard.
+    pub clip_paste: bool,
+    /// Leave out what a password manager copies.
+    pub clip_skip_secrets: bool,
 }
 
 impl Default for Prefs {
@@ -60,6 +71,7 @@ impl Default for Prefs {
             draw_color: 0,
             mic_device: String::new(),
             cam_on: false,
+            cam_device: String::new(),
             click_rings: true,
             viewer_links: false,
             image_format: "png".into(),
@@ -78,6 +90,11 @@ impl Default for Prefs {
             countdown: 3,
             shortcuts: BTreeMap::new(),
             screencast_token: None,
+            clip_on: false,
+            clip_keep: 100,
+            clip_days: 30,
+            clip_paste: true,
+            clip_skip_secrets: true,
         }
     }
 }
@@ -185,12 +202,18 @@ pub fn history_path() -> PathBuf {
     data_dir().join("history.json")
 }
 
-pub const DEFAULT_SHORTCUTS: [(&str, &str); 5] = [
+/// The clipboard history: the list and its pictures, in a folder only this user can open.
+pub fn clips_dir() -> PathBuf {
+    data_dir().join("clipboard")
+}
+
+pub const DEFAULT_SHORTCUTS: [(&str, &str); 6] = [
     ("window", "<Alt><Super>1"),
     ("area", "<Alt><Super>2"),
     ("quick", "<Alt><Super>3"),
     ("screencast", "<Alt><Super>4"),
     ("gif", "<Alt><Super>5"),
+    ("clipboard", "<Alt><Super>v"),
 ];
 
 /// The accelerator for an action: the user's choice, else the default. Empty means none.
@@ -293,7 +316,7 @@ mod tests {
 
     #[test]
     fn default_shortcuts_mirror_the_mac() {
-        assert_eq!(DEFAULT_SHORTCUTS.len(), 5);
+        assert_eq!(DEFAULT_SHORTCUTS.len(), 6);
         assert!(DEFAULT_SHORTCUTS.iter().all(|(_, k)| k.starts_with("<Alt><Super>")));
     }
 }

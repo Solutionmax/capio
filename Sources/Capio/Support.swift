@@ -80,7 +80,8 @@ final class HotKeys {
         pause()
         refused = []
         for action in ShortcutAction.allCases {
-            guard let s = set[action] else { continue }
+            // The clipboard list only has its keys while it is switched on: ⇧⌘V stays with the other apps until then.
+            guard let s = set[action], action != .clipboard || Prefs.clipOn else { continue }
             var ref: EventHotKeyRef?
             let id = EventHotKeyID(signature: OSType(0x4341_5049), id: action.id) // 'CAPI'
             let status = RegisterEventHotKey(UInt32(s.keyCode), UInt32(s.modifiers), id, GetApplicationEventTarget(), 0, &ref)
@@ -226,6 +227,17 @@ enum Prefs {
         /// Seconds to count down before a screencast or GIF starts: 0, 3, 5 or 10.
         static let countdown = "countdown"
         static let windowShadow = "windowShadow"
+        // 0.9.5
+        /// "" (system default) or an AVCaptureDevice uniqueID.
+        static let camDevice = "camDevice"
+        /// "Remember the clipboard": off until switched on.
+        static let clipOn = "clipOn"
+        static let clipKeep = "clipKeep"
+        /// Days an item stays in the clipboard history; 0 is for ever.
+        static let clipDays = "clipDays"
+        /// Paste a picked item right away (on unless switched off), or only put it on the clipboard.
+        static let clipPaste = "clipPaste"
+        static let clipSkipSecrets = "clipSkipSecrets"
     }
 
     /// Updates: look when Capio starts and once a day (on until switched off), and ask before installing (until switched on).
@@ -290,6 +302,9 @@ enum Prefs {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Capio", isDirectory: true).appendingPathComponent("history.json")
     }
+
+    /// The clipboard history, next to the capture history.
+    static var clipboardURL: URL { historyURL.deletingLastPathComponent().appendingPathComponent("clipboard.json") }
 }
 
 enum Sounds {
@@ -308,6 +323,9 @@ enum Sounds {
 }
 
 enum Clipboard {
+    /// The pasteboard's change count after Capio's own last copy, so the clipboard history can name Capio as the source.
+    private(set) static var ownChange = -1
+
     /// The picture itself plus the file's own bytes, so an app that takes PNG or JPEG gets exactly what was saved.
     static func copyImage(data: Data, format: ImageFormat, image: NSImage) {
         let type: NSPasteboard.PasteboardType = format == .png ? .png : NSPasteboard.PasteboardType(UTType.jpeg.identifier)
@@ -316,18 +334,21 @@ enum Clipboard {
         pb.writeObjects([image])
         pb.addTypes([type], owner: nil)
         pb.setData(data, forType: type)
+        ownChange = pb.changeCount
     }
 
     static func copyText(_ s: String) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(s, forType: .string)
+        ownChange = pb.changeCount
     }
 
     static func copyFile(_ url: URL) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.writeObjects([url as NSURL])
+        ownChange = pb.changeCount
     }
 }
 
@@ -351,4 +372,20 @@ extension Prefs {
     }
 
     static var camOn: Bool { defaults.bool(forKey: Key.camOn) }
+}
+
+// MARK: 0.9.5 camera choice and clipboard history
+
+extension Prefs {
+    /// The camera for the webcam bubble: "" for the system default, or one camera's unique ID.
+    static var camDevice: String {
+        get { defaults.string(forKey: Key.camDevice) ?? "" }
+        set { defaults.set(newValue, forKey: Key.camDevice) }
+    }
+
+    static var clipOn: Bool { defaults.bool(forKey: Key.clipOn) }
+    static var clipKeep: Int { ClipRules.keep(stored: defaults.object(forKey: Key.clipKeep) as? Int) }
+    static var clipDays: Int { ClipRules.days(stored: defaults.object(forKey: Key.clipDays) as? Int) }
+    static var clipPaste: Bool { defaults.object(forKey: Key.clipPaste) as? Bool ?? true }
+    static var clipSkipSecrets: Bool { defaults.object(forKey: Key.clipSkipSecrets) as? Bool ?? true }
 }

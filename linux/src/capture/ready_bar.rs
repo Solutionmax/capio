@@ -23,6 +23,10 @@ pub struct Actions {
     pub toggle_mic: Rc<dyn Fn()>,
     pub toggle_computer: Rc<dyn Fn()>,
     pub toggle_camera: Rc<dyn Fn()>,
+    /// A camera by name (and on), or None for no camera.
+    pub choose_camera: Rc<dyn Fn(Option<String>)>,
+    /// The name of the camera that is on now.
+    pub camera_now: Rc<dyn Fn() -> Option<String>>,
     pub cycle_countdown: Rc<dyn Fn()>,
     pub cancel: Rc<dyn Fn()>,
     pub start: Rc<dyn Fn()>,
@@ -168,6 +172,14 @@ impl ReadyBar {
         let computer_meter = Meter::new(COMPUTER_BLUE);
         let cam_glyph = Glyph::new(Icon::Video, 16.0, WHITE);
         let cam_button = button("icon-button", &cam_glyph.area, "", actions.toggle_camera.clone());
+        let cam_chooser = gtk::Button::new();
+        cam_chooser.add_css_class("mic-chooser");
+        cam_chooser.set_child(Some(&Glyph::new(Icon::UpDown, 9.0, Rgba::gray(1.0, 0.85 * 0.7)).area));
+        cam_chooser.set_tooltip_text(Some("Choose the camera"));
+        cam_chooser.set_focusable(false);
+        cam_chooser.set_valign(gtk::Align::Center);
+        let (choose_camera, camera_now) = (actions.choose_camera.clone(), actions.camera_now.clone());
+        cam_chooser.connect_clicked(move |b| camera_menu(b, camera_now(), choose_camera.clone()));
         let estimate = label("", "estimate");
         estimate.set_tooltip_text(Some("About this much a minute, for this area and your settings"));
         let computer_sep = separator();
@@ -191,7 +203,10 @@ impl ReadyBar {
             row.append(&pair);
             row.append(&computer_sep);
             computer = vec![pair.upcast(), computer_sep];
-            row.append(&cam_button);
+            let cam = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            cam.append(&cam_button);
+            cam.append(&cam_chooser);
+            row.append(&cam);
             row.append(&estimate);
         }
         let chip = label("", "chip-title");
@@ -339,4 +354,42 @@ fn menu_item(title: &str, value: &str) -> gio::MenuItem {
     let item = gio::MenuItem::new(Some(title), None);
     item.set_action_and_target_value(Some("ready.mic"), Some(&value.to_variant()));
     item
+}
+
+/// The cameras as a menu at the camera button, then No camera. The one that is on has the mark.
+fn camera_menu(anchor: &gtk::Button, now: Option<String>, choose: Rc<dyn Fn(Option<String>)>) {
+    // No camera is the empty name: a camera always has one.
+    let item = |title: &str, value: &str| {
+        let item = gio::MenuItem::new(Some(title), None);
+        item.set_action_and_target_value(Some("ready.cam"), Some(&value.to_variant()));
+        item
+    };
+    let cameras = gio::Menu::new();
+    for name in crate::record::webcam::camera_names() {
+        // A menu reads "_" as "underline the next letter".
+        cameras.append_item(&item(&name.replace('_', "__"), &name));
+    }
+    let none = gio::Menu::new();
+    none.append_item(&item("No camera", ""));
+    let menu = gio::Menu::new();
+    menu.append_section(Some("Camera"), &cameras);
+    menu.append_section(None, &none);
+    let action =
+        gio::SimpleAction::new_stateful("cam", Some(glib::VariantTy::STRING), &now.unwrap_or_default().to_variant());
+    action.connect_activate(move |a, value| {
+        let Some(v) = value.and_then(|v| v.get::<String>()) else { return };
+        a.set_state(&v.to_variant());
+        choose(Some(v).filter(|v| !v.is_empty()));
+    });
+    let group = gio::SimpleActionGroup::new();
+    group.add_action(&action);
+    anchor.insert_action_group("ready", Some(&group));
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    popover.add_css_class("capio-micmenu");
+    popover.set_parent(anchor);
+    popover.connect_closed(|p| {
+        let p = p.clone();
+        glib::idle_add_local_once(move || p.unparent());
+    });
+    popover.popup();
 }

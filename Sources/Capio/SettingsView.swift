@@ -3,9 +3,9 @@ import CapioCore
 import ServiceManagement
 import SwiftUI
 
-/// The five panes of the settings window, in toolbar order.
+/// The six panes of the settings window, in toolbar order.
 enum SettingsTab: Int, CaseIterable {
-    case general, screenshots, screencasts, sharing, shortcuts
+    case general, screenshots, screencasts, sharing, shortcuts, clipboard
 
     var title: String {
         switch self {
@@ -14,6 +14,7 @@ enum SettingsTab: Int, CaseIterable {
         case .screencasts: return "Screencasts"
         case .sharing: return "Sharing"
         case .shortcuts: return "Shortcuts"
+        case .clipboard: return "Clipboard"
         }
     }
 
@@ -24,6 +25,7 @@ enum SettingsTab: Int, CaseIterable {
         case .screencasts: return "video"
         case .sharing: return "link"
         case .shortcuts: return "keyboard"
+        case .clipboard: return "clipboard"
         }
     }
 }
@@ -66,6 +68,7 @@ struct SettingsPane: View {
             case .screencasts: ScreencastsPane()
             case .sharing: SharingPane()
             case .shortcuts: ShortcutsPane()
+            case .clipboard: ClipboardPane()
             }
         }
         .formStyle(.grouped)
@@ -208,12 +211,14 @@ private struct ScreencastsPane: View {
     @AppStorage(Prefs.Key.systemAudioApp) private var systemApp = ""
     @AppStorage(Prefs.Key.countdown) private var countdown = Countdown.standard
     @AppStorage(Prefs.Key.camOn) private var cam = false
+    @AppStorage(Prefs.Key.camDevice) private var camDevice = ""
     @AppStorage(Prefs.Key.clickRings) private var rings = true
     @AppStorage(Prefs.Key.videoSize) private var videoSize = VideoSize.original
     @AppStorage(Prefs.Key.videoRate) private var videoRate = Quality.defaultVideoRate
     @AppStorage(Prefs.Key.gifWidth) private var gifWidth = Quality.defaultGIFWidth
     @AppStorage(Prefs.Key.gifRate) private var gifRate = Quality.defaultGIFRate
     @State private var mics = Microphones.all()
+    @State private var cams = Cameras.all()
     @State private var apps: [SoundApp] = []
     @State private var visible = false
 
@@ -247,6 +252,14 @@ private struct ScreencastsPane: View {
                 Text("Also for GIFs. Return starts at once, Esc cancels.").font(.footnote).foregroundStyle(.secondary)
             }
             Section {
+                Picker("Camera", selection: $camDevice) {
+                    Text("System default").tag("")
+                    if !cams.isEmpty { Divider() }
+                    ForEach(cams) { Text($0.name).tag($0.id) }
+                    if !camDevice.isEmpty, !cams.contains(where: { $0.id == camDevice }) {
+                        Text("Not connected").tag(camDevice)
+                    }
+                }
                 Toggle("Webcam on when a screencast starts", isOn: $cam)
                 Toggle("Show a ring around mouse clicks", isOn: $rings)
             }
@@ -269,7 +282,7 @@ private struct ScreencastsPane: View {
         }
         .onAppear { visible = true; refresh() }
         .onDisappear { visible = false }
-        // Microphones come and go (AirPods), and so do apps and their sound.
+        // Microphones and cameras come and go (AirPods, a USB webcam), and so do apps and their sound.
         .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in if visible { refresh() } }
         .onChange(of: systemAudio) { _, _ in refresh() }
     }
@@ -301,6 +314,8 @@ private struct ScreencastsPane: View {
     private func refresh() {
         let found = Microphones.all()
         if found != mics { mics = found }
+        let cameras = Cameras.all()
+        if cameras != cams { cams = cameras }
         if systemAudio == .app { apps = SoundApps.running() }
     }
 }

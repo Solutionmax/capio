@@ -131,11 +131,19 @@ pub enum ShortcutAction {
     Window,
     Screencast,
     Gif,
+    /// The clipboard list; only grabbed while "Remember the clipboard" is on.
+    Clipboard,
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 5] =
-        [ShortcutAction::Area, ShortcutAction::Quick, ShortcutAction::Window, ShortcutAction::Screencast, ShortcutAction::Gif];
+    pub const ALL: [ShortcutAction; 6] = [
+        ShortcutAction::Area,
+        ShortcutAction::Quick,
+        ShortcutAction::Window,
+        ShortcutAction::Screencast,
+        ShortcutAction::Gif,
+        ShortcutAction::Clipboard,
+    ];
 
     /// The action name in Settings and for the helper.
     pub fn name(self) -> &'static str {
@@ -145,6 +153,7 @@ impl ShortcutAction {
             ShortcutAction::Window => "window",
             ShortcutAction::Screencast => "screencast",
             ShortcutAction::Gif => "gif",
+            ShortcutAction::Clipboard => "clipboard",
         }
     }
 
@@ -155,6 +164,7 @@ impl ShortcutAction {
             ShortcutAction::Window => "Window screenshot",
             ShortcutAction::Screencast => "Screencast",
             ShortcutAction::Gif => "GIF",
+            ShortcutAction::Clipboard => "Clipboard history",
         }
     }
 
@@ -164,10 +174,11 @@ impl ShortcutAction {
             ShortcutAction::Quick => "Drag, let go, done",
             ShortcutAction::Window => "The window under the mouse, at once",
             ShortcutAction::Screencast | ShortcutAction::Gif => "Again to stop",
+            ShortcutAction::Clipboard => "The list at the mouse, while Remember the clipboard is on",
         }
     }
 
-    /// Alt Super 1 to 5, from `prefs::DEFAULT_SHORTCUTS`.
+    /// Alt Super 1 to 5 and Alt Super V, from `prefs::DEFAULT_SHORTCUTS`.
     pub fn standard(self) -> Shortcut {
         let accel = crate::prefs::DEFAULT_SHORTCUTS.iter().find(|(a, _)| *a == self.name()).map(|(_, k)| *k).unwrap_or("");
         Shortcut::parse(accel).unwrap_or_else(|| Shortcut::new(0, ""))
@@ -181,7 +192,7 @@ impl ShortcutAction {
 /// The user's choice per action. An action without an entry has no shortcut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutSet {
-    keys: [Option<Shortcut>; 5],
+    keys: [Option<Shortcut>; 6],
 }
 
 impl ShortcutSet {
@@ -192,7 +203,7 @@ impl ShortcutSet {
     /// From Settings: "" means none. A missing or unreadable entry means the standard keys, unless another action
     /// already took them.
     pub fn from_stored(stored: &BTreeMap<String, String>) -> Self {
-        let mut keys: [Option<Shortcut>; 5] = Default::default();
+        let mut keys: [Option<Shortcut>; 6] = Default::default();
         let mut fallback = Vec::new();
         for action in ShortcutAction::ALL {
             match stored.get(action.name()).map(String::as_str) {
@@ -282,7 +293,7 @@ mod tests {
         assert_eq!(ShortcutSet::from_stored(&std.stored()), std);
         assert_eq!(std.get(ShortcutAction::Area), Some(&two));
         let all: Vec<String> = ShortcutAction::ALL.iter().map(|a| a.standard().accelerator()).collect();
-        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), 5, "five different standard keys");
+        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), 6, "six different standard keys");
         assert_eq!(std.owner(&two, ShortcutAction::Quick), Some(ShortcutAction::Area), "double shortcut is found");
         assert_eq!(std.owner(&two, ShortcutAction::Area), None, "not against itself");
     }

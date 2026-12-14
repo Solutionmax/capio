@@ -101,6 +101,7 @@ final class ReadyStep {
                      toggleMic: { [weak self] in self?.toggleMic() },
                      toggleComputer: { [weak self] in self?.toggleComputer() },
                      toggleCamera: { [weak self] in self?.toggleCamera() },
+                     chooseCamera: { [weak self] in self?.chooseCamera() },
                      cycleCountdown: { [weak self] in self?.cycleCountdown() },
                      cancel: { [weak self] in self?.back() },
                      start: { [weak self] in self?.record() })
@@ -210,6 +211,47 @@ final class ReadyStep {
     private func toggleCamera() {
         Task {
             await setCamera(!model.camOn)
+            refocus()
+        }
+    }
+
+    /// The cameras as a menu at the mouse. Picking one turns the webcam on; No camera turns it off.
+    private func chooseCamera() {
+        let menu = NSMenu()
+        menu.addItem(NSMenuItem.sectionHeader(title: "Camera"))
+        let current = model.camOn ? Cameras.device()?.uniqueID : nil
+        for cam in Cameras.all() {
+            let item = MenuAction.item(cam.name) { [weak self] in self?.useCamera(cam.id) }
+            item.state = cam.id == current ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let none = MenuAction.item("No camera") { [weak self] in
+            Task {
+                await self?.setCamera(false)
+                self?.refocus()
+            }
+        }
+        none.state = model.camOn ? .off : .on
+        menu.addItem(none)
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+        refocus()
+    }
+
+    /// Another camera: remembered for next time, and the bubble switches at once, where it is.
+    private func useCamera(_ id: String) {
+        // The camera that is on already: nothing to switch, the bubble stays as it is.
+        let same = model.camOn && Cameras.device()?.uniqueID == id
+        Prefs.camDevice = id
+        guard !same else { refocus(); return }
+        Task {
+            let old = camera?.frame, spot = cameraSpot
+            await setCamera(false)
+            await setCamera(true)
+            if let old, let camera {
+                camera.setFrame(old, display: true)
+                cameraSpot = spot
+            }
             refocus()
         }
     }

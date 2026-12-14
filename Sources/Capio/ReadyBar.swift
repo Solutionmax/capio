@@ -37,6 +37,7 @@ struct ReadyActions {
     var toggleMic: () -> Void = {}
     var toggleComputer: () -> Void = {}
     var toggleCamera: () -> Void = {}
+    var chooseCamera: () -> Void = {}
     var cycleCountdown: () -> Void = {}
     var cancel: () -> Void = {}
     var start: () -> Void = {}
@@ -101,6 +102,12 @@ struct ReadyBar: View {
             Image(systemName: model.camOn ? "video.fill" : "video.slash.fill")
                 .foregroundStyle(model.camOn ? SoundColors.microphone : model.camNote == nil ? Color.white : Color.orange)
         }
+        Button(action: actions.chooseCamera) {
+            Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).opacity(0.7)
+                .foregroundStyle(.white.opacity(0.85)).frame(width: 16, height: 32).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).help("Choose the camera")
+        .padding(.leading, -10)
         Text("≈ \(model.megabytesPerMinute) MB/min")
             .font(.system(size: 12, weight: .semibold, design: .monospaced)).foregroundStyle(.white.opacity(0.65))
             .help("About this much a minute, for this area and your settings")

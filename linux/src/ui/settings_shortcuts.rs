@@ -224,9 +224,7 @@ pub fn stop_listening() {
 
 /// The current set back to the helper (main does the same after every settings change).
 fn restore_grabs() {
-    let pairs: Vec<(String, String)> =
-        prefs::DEFAULT_SHORTCUTS.iter().map(|(a, _)| (a.to_string(), prefs::shortcut(a))).collect();
-    helper::set_shortcuts(&pairs);
+    helper::set_shortcuts(&crate::shortcut_pairs());
 }
 
 /// Saves only a shortcut nobody else has; a double one leaves the old one in place.

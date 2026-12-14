@@ -16,6 +16,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const APP_ID = 'net.solutionmax.capio';
 const APP_PATH = '/net/solutionmax/capio';
+const CAPIO_PROGRAM = '/usr/bin/capio';
 const BUS_NAME = 'net.solutionmax.CapioHelper';
 const BUS_PATH = '/net/solutionmax/CapioHelper';
 const RING_COLOR = 'rgba(91, 92, 240, 0.9)';
@@ -27,32 +28,56 @@ const ACTION_ITEMS = [
     ['Record Screencast', 'screencast'], ['Record GIF', 'gif'],
 ];
 const ACTION_NAMES = new Set(ACTION_ITEMS.map(([, name]) => name));
+// The clipboard list has a shortcut and no place in the menu: it only opens with the keys.
+const SHORTCUT_NAMES = new Set([...ACTION_NAMES, 'clipboard']);
+// A picture bigger than this is not kept in the clipboard list; nor is longer text.
+const CLIP_MAX_BYTES = 10 * 1024 * 1024;
+const CLIP_MAX_TEXT = 1024 * 1024;
+const TEXT_MIMES = ['text/plain;charset=utf-8', 'text/plain', 'UTF8_STRING', 'STRING'];
+// Copied files (Files, a file dialog) are not kept: a path as text would paste as text, not as the file.
+const FILE_MIMES = ['text/uri-list', 'x-special/gnome-copied-files'];
+// Password managers mark what they copy with this (KeePassXC, Bitwarden, 1Password).
+const SECRET_MIME = 'x-kde-passwordManagerHint';
+// Terminals paste with Ctrl Shift V.
+const TERMINALS = /terminal|ptyxis|kgx|console|konsole|kitty|alacritty|xterm|tilix|foot|wezterm|ghostty/i;
 Gio._promisify(Shell.Screenshot.prototype, 'screenshot');
+Gio._promisify(Gio.File.prototype, 'load_bytes_async', 'load_bytes_finish');
 
 /// Exports `impl`'s methods of IFACE so that only Capio can call them: the caller must be the connection that owns
-/// Capio's name (`owner()`). Other apps in the session get AccessDenied; without this any of them could grab keys,
+/// Capio's name (`owner()`), and that connection must be the installed Capio program (`trusted(owner)`, a promise).
+/// Other apps in the session get AccessDenied; without this any of them could grab keys, read the clipboard,
 /// read other windows' titles or move them.
-function exportForCapio(impl, owner) {
+function exportForCapio(impl, owner, trusted) {
     const info = Gio.DBusNodeInfo.new_for_xml(IFACE).interfaces[0];
     const gate = {};
     for (const method of info.methods) {
         const outs = method.out_args.map(a => a.signature);
         gate[`${method.name}Async`] = (params, invocation) => {
-            if (!owner() || invocation.get_sender() !== owner()) {
-                invocation.return_dbus_error('org.freedesktop.DBus.Error.AccessDenied', 'Only Capio may use the Capio helper.');
+            const deny = () => invocation.return_dbus_error(
+                'org.freedesktop.DBus.Error.AccessDenied', 'Only Capio may use the Capio helper.');
+            const sender = invocation.get_sender();
+            if (!owner() || sender !== owner()) {
+                deny();
                 return;
             }
             const fail = e => {
                 logError(e, `Capio: ${method.name}`);
                 invocation.return_dbus_error('org.freedesktop.DBus.Error.Failed', String(e.message ?? e));
             };
-            try {
-                // Most answers are immediate; Screenshot answers once the picture is written.
-                Promise.resolve(impl[method.name](...params)).then(out => invocation.return_value(
-                    outs.length ? new GLib.Variant(`(${outs.join('')})`, outs.length === 1 ? [out] : out) : null), fail);
-            } catch (e) {
-                fail(e);
-            }
+            // Calls wait for the same answer in the order they came, so their order stays.
+            trusted(sender).then(ok => {
+                if (!ok) {
+                    deny();
+                    return;
+                }
+                try {
+                    // Most answers are immediate; Screenshot answers once the picture is written.
+                    Promise.resolve(impl[method.name](...params)).then(out => invocation.return_value(
+                        outs.length ? new GLib.Variant(`(${outs.join('')})`, outs.length === 1 ? [out] : out) : null), fail);
+                } catch (e) {
+                    fail(e);
+                }
+            });
         };
     }
     const exported = Gio.DBusExportedObject.wrapJSObject(IFACE, gate);
@@ -94,6 +119,15 @@ const IFACE = `
     <method name="Pointer"><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
     <method name="ClickRings"><arg type="b" direction="in"/></method>
 <method name="Screenshot"><arg type="s" direction="in"/></method>
+    <method name="Copy"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+    <method name="CopyFile"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+    <method name="WatchClipboard"><arg type="b" direction="in"/></method>
+    <method name="Clipboard">
+      <arg type="s" direction="in"/><arg type="b" direction="in"/>
+      <arg type="s" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/>
+    </method>
+    <method name="Paste"/>
+    <signal name="ClipboardChanged"/>
     <method name="SetRecording"><arg type="b" direction="in"/></method>
     <method name="RecordingTime"><arg type="s" direction="in"/></method>
     <method name="PanelAnchor"><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
@@ -223,15 +257,18 @@ export default class CapioHelper extends Extension {
                 runAction(name);
         });
         this._capioOwner = null;
+        // Counts enable() runs: a handler left over from an earlier run sees another number and does nothing.
+        this._run = (this._run ?? 0) + 1;
         this._watchId = Gio.bus_watch_name(Gio.BusType.SESSION, APP_ID, Gio.BusNameWatcherFlags.NONE,
             (_c, _n, owner) => (this._capioOwner = owner), () => (this._capioOwner = null));
-        this._dbus = exportForCapio(this, () => this._capioOwner);
+        this._dbus = exportForCapio(this, () => this._capioOwner, owner => this._trusted(owner));
         this._quietAttention(true);
         // A new Wayland window has no app id or title yet; it does once it shows.
         global.display.connectObject('window-created', (_d, win) => {
             const id = win.connect('shown', () => {
                 win.disconnect(id);
                 this._clearBlack(win);
+                this._keepComposited(win);
             });
         }, this);
         this._nameId = Gio.bus_own_name(Gio.BusType.SESSION, BUS_NAME, Gio.BusNameOwnerFlags.REPLACE, null, null, null);
@@ -239,9 +276,18 @@ export default class CapioHelper extends Extension {
 
     disable() {
         this._quietAttention(false);
+        try {
+            while (this._overlays > 0)
+                this._composited(false);
+        } catch (e) {
+            logError(e, 'Capio: direct scanout back on');
+        }
+        this._overlays = 0;
         global.display.disconnectObject(this);
         global.get_window_actors().forEach(a => a.disconnectObject(this));
         this.ClickRings(false);
+        this.WatchClipboard(false);
+        this._keyboard = null;
         this._ungrabAll();
         global.display.disconnect(this._acceleratorId);
         Gio.bus_unown_name(this._nameId);
@@ -249,6 +295,31 @@ export default class CapioHelper extends Extension {
         this._dbus.unexport();
         this._button.destroy();
         this._button = this._dbus = this._grabs = null;
+    }
+
+    // Capio's name on the bus is free for any program in the session to take before Capio starts. The helper
+    // reads the clipboard and types keys for whoever holds it, so the holder must be the installed Capio program.
+    // Asked once per connection; resolves to true or false.
+    _trusted(owner) {
+        if (this._trust?.owner === owner)
+            return this._trust.answer;
+        const answer = new Promise(done => Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
+            'org.freedesktop.DBus', 'GetConnectionUnixProcessID', new GLib.Variant('(s)', [owner]), null,
+            Gio.DBusCallFlags.NONE, 2000, null, (conn, res) => {
+                try {
+                    const [pid] = conn.call_finish(res).deepUnpack();
+                    // "(deleted)": an update replaced the file while this Capio still runs from it.
+                    const exe = GLib.file_read_link(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, '');
+                    if (exe !== CAPIO_PROGRAM)
+                        throw new Error(`${exe} is not ${CAPIO_PROGRAM}`);
+                    done(true);
+                } catch (e) {
+                    logError(e, 'Capio: the owner of the Capio name is not trusted');
+                    done(false);
+                }
+            }));
+        this._trust = {owner, answer};
+        return answer;
     }
 
     // ---- D-Bus methods ----
@@ -347,7 +418,7 @@ export default class CapioHelper extends Extension {
         this._ungrabAll();
         this._button.showKeys(pairs);
         return pairs.map(([name, accel]) => {
-            if (!ACTION_NAMES.has(name))
+            if (!SHORTCUT_NAMES.has(name))
                 return [name, false];
             if (!accel)
                 return [name, true];
@@ -372,6 +443,112 @@ export default class CapioHelper extends Extension {
         } finally {
             stream.close(null);
         }
+    }
+
+    // The clipboard, set by the shell. Mutter ignores a Wayland app that sets it while another app (or none)
+    // has the keyboard, and that is the usual case for Capio: the overlay is gone before the picture is saved.
+    Copy(mime, text) {
+        this._ownCopy = true;
+        const clipboard = St.Clipboard.get_default();
+        if (mime.startsWith('text/plain'))
+            clipboard.set_text(St.ClipboardType.CLIPBOARD, text);
+        else
+            clipboard.set_content(St.ClipboardType.CLIPBOARD, mime, new GLib.Bytes(new TextEncoder().encode(text)));
+    }
+
+    // The bytes of a file as `mime` (a screenshot as image/png).
+    async CopyFile(mime, path) {
+        const [bytes] = await Gio.File.new_for_path(path).load_bytes_async(null);
+        this._ownCopy = true;
+        St.Clipboard.get_default().set_content(St.ClipboardType.CLIPBOARD, mime, bytes);
+    }
+
+    // The clipboard list. A Wayland app is not told when another app copies something; the shell is. While
+    // Capio's "Remember the clipboard" is on, the helper tells Capio (and only Capio) that the clipboard changed,
+    // without the content; Capio then asks for it with Clipboard().
+    WatchClipboard(on) {
+        const selection = global.display.get_selection();
+        selection.disconnectObject(this);
+        this._ownCopy = false;
+        if (!on)
+            return;
+        selection.connectObject('owner-changed', (_s, type, source) => {
+            if (type !== Meta.SelectionType.SELECTION_CLIPBOARD || !source || !this._capioOwner)
+                return;
+            const own = this._ownCopy;
+            this._ownCopy = false;
+            // When the app that copied something quits or clears the clipboard, GNOME puts its own kept copy
+            // back, as plain text without the password mark. That is nothing new, and must not get into the
+            // list: it may be the password that was skipped a moment ago.
+            if (!own && source instanceof Meta.SelectionSourceMemory)
+                return;
+            const win = global.display.focus_window;
+            const app = win ? Shell.WindowTracker.get_default().get_window_app(win) : null;
+            this._clipApp = own ? 'Capio' : app?.get_name() ?? win?.get_wm_class() ?? '';
+            Gio.DBus.session.emit_signal(this._capioOwner, BUS_PATH, BUS_NAME, 'ClipboardChanged', null);
+        }, this);
+    }
+
+    // What is on the clipboard now: ['text', the text, app], ['image', '', app] with the PNG written to `path`
+    // (in Capio's runtime folder), ['secret', '', app] for a password with `skipSecrets`, else ['none', '', ''].
+    async Clipboard(path, skipSecrets) {
+        const clipboard = St.Clipboard.get_default();
+        const type = St.ClipboardType.CLIPBOARD;
+        const mimes = clipboard.get_mimetypes(type);
+        const app = this._clipApp ?? '';
+        if (FILE_MIMES.some(m => mimes.includes(m)))
+            return ['none', '', ''];
+        if (skipSecrets && mimes.includes(SECRET_MIME))
+            return ['secret', '', app];
+        // GNOME frees the bytes as soon as a get_content callback returns (using them later crashes the shell),
+        // so they are checked and copied inside it.
+        const read = (mime, max, take) => new Promise(done => clipboard.get_content(type, mime, (_c, bytes) => {
+            const size = bytes?.get_size() ?? 0;
+            done(size > 0 && size <= max ? take(bytes.toArray()) : null);
+        }));
+        const textMime = TEXT_MIMES.find(m => mimes.includes(m));
+        if (textMime) {
+            const text = await read(textMime, CLIP_MAX_TEXT, data => new TextDecoder().decode(data));
+            return text?.trim() ? ['text', text, app] : ['none', '', ''];
+        }
+        if (!mimes.includes('image/png'))
+            return ['none', '', ''];
+        const folder = `${GLib.get_user_runtime_dir()}/capio/`;
+        if (!path.startsWith(folder) || path.includes('/..') || !path.endsWith('.png'))
+            throw new Error('Not a Capio clipboard path');
+        const data = await read('image/png', CLIP_MAX_BYTES, bytes => new Uint8Array(bytes));
+        if (!data)
+            return ['none', '', ''];
+        // ponytail: written in one go on the shell's thread, into memory (the runtime folder). Fine up to the
+        // 10 MB limit; write in the background if a higher limit is ever wanted.
+        Gio.File.new_for_path(path).replace_contents(data, null, false,
+            Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        return ['image', '', app];
+    }
+
+    // Types the paste keys into the window that has the keyboard, once Capio's list has given it back.
+    Paste() {
+        let tries = 0;
+        const run = this._run;
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 40, () => {
+            if (run !== this._run || !this._dbus)
+                return GLib.SOURCE_REMOVE;
+            const win = global.display.focus_window;
+            if ((!win || isCapio(win)) && ++tries < 25)
+                return GLib.SOURCE_CONTINUE;
+            if (win && !isCapio(win))
+                this._typePaste(TERMINALS.test(win.get_wm_class() ?? ''));
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _typePaste(shift) {
+        this._keyboard ??= Clutter.get_default_backend().get_default_seat()
+            .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        const keys = [Clutter.KEY_Control_L, ...shift ? [Clutter.KEY_Shift_L] : [], Clutter.KEY_v];
+        const time = () => GLib.get_monotonic_time();
+        keys.forEach(k => this._keyboard.notify_keyval(time(), k, Clutter.KeyState.PRESSED));
+        keys.reverse().forEach(k => this._keyboard.notify_keyval(time(), k, Clutter.KeyState.RELEASED));
     }
 
     // Rings around mouse clicks: drawn by the shell, so they are on screen and in the screencast.
@@ -439,6 +616,40 @@ export default class CapioHelper extends Extension {
         clear();
         // GNOME shows a new window by setting it to 255, so set it again when that happens.
         actor.connectObject('child-added', clear, 'notify::opacity', clear, this);
+    }
+
+    // On a real graphics card GNOME hands a fullscreen window straight to the screen, without the desktop under
+    // it ("direct scanout"), and does not look whether the window is see through: Capio's overlay over the live
+    // screen then shows black until something else appears on top. While an overlay is open, GNOME is told to
+    // keep drawing the whole desktop.
+    _keepComposited(win) {
+        if (!isCapio(win) || !(win.get_title() ?? '').startsWith('capio:overlay-'))
+            return;
+        this._composited(true);
+        const run = this._run;
+        const id = win.connect('unmanaged', () => {
+            win.disconnect(id);
+            if (run === this._run)
+                this._composited(false);
+        });
+    }
+
+    _composited(on) {
+        // Every "off" needs its "on" (GNOME counts them); an overlay closed after the helper stopped has none.
+        if (!on && !(this._overlays > 0))
+            return;
+        const compositor = global.compositor;
+        // GNOME 48 moved this from Meta to the compositor.
+        if (on && compositor.disable_unredirect)
+            compositor.disable_unredirect();
+        else if (on)
+            Meta.disable_unredirect_for_display(global.display);
+        else if (compositor.enable_unredirect)
+            compositor.enable_unredirect();
+        else
+            Meta.enable_unredirect_for_display(global.display);
+        // After the call: a GNOME without it throws above and the count stays right.
+        this._overlays = (this._overlays ?? 0) + (on ? 1 : -1);
     }
 
     _ungrabAll() {

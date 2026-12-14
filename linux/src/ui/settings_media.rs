@@ -28,6 +28,30 @@ fn microphone() -> gtk::DropDown {
     menu
 }
 
+/// System default, then the cameras Ubuntu sees; a chosen one that is unplugged stays as Not connected.
+fn camera() -> gtk::DropDown {
+    let stored = prefs::get().cam_device;
+    let mut ids = vec![String::new()];
+    let mut names = vec!["System default".to_string()];
+    for name in crate::record::webcam::camera_names() {
+        ids.push(name.clone());
+        names.push(name);
+    }
+    if !ids.contains(&stored) {
+        ids.push(stored.clone());
+        names.push("Not connected".into());
+    }
+    let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+    let menu = gtk::DropDown::from_strings(&labels);
+    menu.set_selected(ids.iter().position(|i| *i == stored).unwrap_or(0) as u32);
+    menu.connect_selected_notify(move |d| {
+        if let Some(id) = ids.get(d.selected() as usize).cloned() {
+            prefs::set(|p| p.cam_device = id);
+        }
+    });
+    menu
+}
+
 /// One app: the apps with sound now, filled again whenever the menu shows (apps start and stop playing).
 fn sound_app_menu() -> gtk::DropDown {
     let menu = gtk::DropDown::from_strings(&[]);
@@ -108,6 +132,7 @@ pub fn pane() -> gtk::Box {
     let cam = switch(p.cam_on, |on| prefs::set(|p| p.cam_on = on));
     let rings = switch(p.click_rings, |on| prefs::set(|p| p.click_rings = on));
     page.append(&group(&[
+        row("Camera", None, &camera()),
         row("Webcam on when a screencast starts", None, &cam),
         row("Show a ring around mouse clicks", None, &rings),
     ]));

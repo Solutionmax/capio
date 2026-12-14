@@ -161,7 +161,8 @@ pub fn save_screenshot(image: image::RgbaImage, scale: f64) {
                     CaptureRecord::new(name, CaptureKind::Screenshot, now, bytes, out.width(), out.height(), None);
                 commit(|s| s.add(record.clone()));
                 let picture = texture(&out);
-                clipboard::copy_texture(&picture);
+                let saved = path(&record);
+                clipboard::copy_texture(&picture, saved.extension().is_some_and(|e| e == "png").then_some(saved.as_path()));
                 if prefs::get().screenshot_sound {
                     shutter();
                 }

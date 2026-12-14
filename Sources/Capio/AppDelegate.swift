@@ -13,7 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsTabs: NSTabViewController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if Snapshot.runIfAsked() || RecordCheck.runIfAsked() { return }
+        if Snapshot.runIfAsked() || RecordCheck.runIfAsked() || ClipboardCheck.runIfAsked() { return }
         Prefs.migrate()
         NSApp.mainMenu = Self.editMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         HotKeys.shared.onPress = { [weak self] action in self?.run(action) }
         HotKeys.shared.apply(Prefs.shortcuts)
+        ClipboardKeeper.shared.apply()
         capture.onRecordingTick = { [weak self] time in self?.showRecording(time) }
 
         Toast.shared.onDeleteUpload = { [weak self] r in self?.library.deleteUpload(r) }
@@ -81,6 +82,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// One entry for the shortcuts and the menu. While a recording runs, every one of them stops it.
     private func run(_ action: ShortcutAction) {
+        if action == .clipboard {
+            // Not over the selection or the ready step: Return and Esc belong to those.
+            if !capture.isBusy || capture.isRecording { ClipboardKeeper.shared.togglePanel() }
+            return
+        }
         popover.performClose(nil)
         if !capture.isRecording { Toast.shared.hide() }
         switch action {
@@ -89,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .window: capture.captureWindow()
         case .screencast: capture.start(mode: .screencast)
         case .gif: capture.start(mode: .gif)
+        case .clipboard: break
         }
     }
 
@@ -115,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if NSApp.currentEvent?.type == .rightMouseUp {
             let menu = NSMenu()
             let shortcuts = Prefs.shortcuts
-            for action in ShortcutAction.allCases {
+            for action in ShortcutAction.captures {
                 let item = menu.addItem(withTitle: action.menuTitle, action: #selector(menuRun(_:)), keyEquivalent: "")
                 item.representedObject = action.rawValue
                 // Limit: keys with a name (F5, arrows) run fine but are not shown in the menu.

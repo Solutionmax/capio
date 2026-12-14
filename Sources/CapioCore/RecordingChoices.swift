@@ -33,6 +33,15 @@ public enum MicChoice: Equatable, Sendable {
     }
 }
 
+/// Which camera the webcam bubble shows, as stored under `camDevice`: "" for the system default, or the unique ID
+/// of one camera.
+public enum CameraChoice {
+    /// The camera to open: the stored one while it is connected, else the system default. Nil without any camera.
+    public static func resolve(stored: String, connected: [String], systemDefault: String?) -> String? {
+        !stored.isEmpty && connected.contains(stored) ? stored : systemDefault ?? connected.first
+    }
+}
+
 /// Sound from the Mac itself, stored under `systemAudio`.
 public enum SystemAudio: String, CaseIterable, Sendable {
     case off, all, app

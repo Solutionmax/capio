@@ -566,8 +566,14 @@ final class CameraBubble: NSPanel {
     private let session = AVCaptureSession()
     /// Start and stop in order, so the camera light cannot stay on after the bubble is gone.
     private let control = DispatchQueue(label: "net.solutionmax.capio.camera")
+    /// Shown when the camera gives no picture, so the bubble does not just stay black.
+    private let note = NSTextField(wrappingLabelWithString: "No picture from this camera")
+    private var watch: FrameWatch?
+    private var hasPicture = false
+    /// How long a camera gets to give its first frame.
+    static let patience: TimeInterval = 2
 
-    init(frame: NSRect) {
+    init(frame: NSRect, device: AVCaptureDevice? = Cameras.device()) {
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isOpaque = false
         backgroundColor = .clear
@@ -583,7 +589,7 @@ final class CameraBubble: NSPanel {
         view.layer?.borderWidth = 3
         view.layer?.borderColor = NSColor.white.cgColor
         view.layer?.backgroundColor = NSColor.black.cgColor
-        if let device = AVCaptureDevice.default(for: .video), let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) {
+        if let device, let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) {
             session.addInput(input)
             let preview = AVCaptureVideoPreviewLayer(session: session)
             preview.videoGravity = .resizeAspectFill
@@ -591,10 +597,38 @@ final class CameraBubble: NSPanel {
             preview.connection?.automaticallyAdjustsVideoMirroring = false
             preview.connection?.isVideoMirrored = true
             view.layer?.insertSublayer(preview, at: 0)
+            // Only there to see the first frame arrive; the preview layer draws the picture.
+            let output = AVCaptureVideoDataOutput()
+            output.alwaysDiscardsLateVideoFrames = true
+            let watch = FrameWatch { [weak self, weak output] in
+                output?.setSampleBufferDelegate(nil, queue: nil)
+                DispatchQueue.main.async { self?.gotPicture() }
+            }
+            output.setSampleBufferDelegate(watch, queue: control)
+            if session.canAddOutput(output) { session.addOutput(output) }
+            self.watch = watch
             let s = session
             control.async { s.startRunning() }
         }
+        note.font = .systemFont(ofSize: 11, weight: .semibold)
+        note.textColor = .white
+        note.alignment = .center
+        note.isHidden = true
+        note.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(note)
+        NSLayoutConstraint.activate([note.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                                     note.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+                                     note.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -28)])
         contentView = view
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.patience) { [weak self] in
+            guard let self, !self.hasPicture else { return }
+            self.note.isHidden = false
+        }
+    }
+
+    private func gotPicture() {
+        hasPicture = true
+        note.isHidden = true
     }
 
     /// Where the bubble goes in an area (Cocoa screen coordinates): the bottom right corner, at most 150 points.
@@ -610,3 +644,14 @@ final class CameraBubble: NSPanel {
     }
 }
 
+/// Tells once that a camera delivered a frame.
+private final class FrameWatch: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
+    private var onFirst: (() -> Void)?
+
+    init(onFirst: @escaping @Sendable () -> Void) { self.onFirst = onFirst }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        onFirst?()
+        onFirst = nil
+    }
+}

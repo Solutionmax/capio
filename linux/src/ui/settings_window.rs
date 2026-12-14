@@ -1,5 +1,6 @@
-//! Mirrors Capio/SettingsView.swift and PermissionsView.swift: five tabs. OWNER: data agent (A).
-//! Panes live in settings_media.rs (Screencasts), settings_sharing.rs and settings_shortcuts.rs.
+//! Mirrors Capio/SettingsView.swift and PermissionsView.swift: six tabs. OWNER: data agent (A).
+//! Panes live in settings_media.rs (Screencasts), settings_sharing.rs, settings_shortcuts.rs and
+//! settings_clipboard.rs.
 use crate::ui::quality_hints;
 use crate::{helper, prefs};
 use gtk::gio;
@@ -8,12 +9,13 @@ use gtk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const TABS: [(&str, &str, &str); 5] = [
+const TABS: [(&str, &str, &str); 6] = [
     ("general", "General", "emblem-system-symbolic"),
     ("screenshots", "Screenshots", "camera-photo-symbolic"),
     ("screencasts", "Screencasts", "camera-video-symbolic"),
     ("sharing", "Sharing", "emblem-shared-symbolic"),
     ("shortcuts", "Shortcuts", "input-keyboard-symbolic"),
+    ("clipboard", "Clipboard", "edit-paste-symbolic"),
 ];
 const HELPER_DIR: &str = "/usr/share/gnome-shell/extensions/capio@solutionmax.net";
 
@@ -49,7 +51,7 @@ const CSS: &str = r#"
 .capio-settings .set-fixed { color: alpha(@theme_fg_color, 0.62); }
 "#;
 
-/// Opens Settings, on `tab` ("general", "screenshots", "screencasts", "sharing", "shortcuts") if given.
+/// Opens Settings, on `tab` ("general", "screenshots", "screencasts", "sharing", "shortcuts", "clipboard") if given.
 pub fn show(tab: Option<&str>) {
     let fresh = SETTINGS.with(|s| s.borrow().as_ref().is_none_or(|s| !s.window.is_visible()));
     if fresh {
@@ -148,6 +150,7 @@ fn pane(name: &str, window: &gtk::Window) -> gtk::Box {
         "screencasts" => crate::ui::settings_media::pane(),
         "sharing" => crate::ui::settings_sharing::pane(),
         "shortcuts" => crate::ui::settings_shortcuts::pane(window),
+        "clipboard" => crate::ui::settings_clipboard::pane(window),
         _ => general_pane(window),
     }
 }

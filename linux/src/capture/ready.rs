@@ -209,6 +209,18 @@ impl ReadyStep {
                 let on = !s.model.borrow().cam_on;
                 s.set_camera(on);
             }),
+            choose_camera: {
+                let me = me.clone();
+                Rc::new(move |name| {
+                    if let Some(step) = me.upgrade() {
+                        step.choose_camera(name);
+                    }
+                })
+            },
+            camera_now: {
+                let me = me.clone();
+                Rc::new(move || me.upgrade().and_then(|s| s.camera.borrow().as_ref().map(|c| c.name.clone())))
+            },
             cycle_countdown: run(|s| s.cycle_countdown()),
             cancel: run(|s| s.back()),
             start: run(|s| s.record()),
@@ -362,6 +374,17 @@ impl ReadyStep {
             m.mic != MicChoice::Off,
             m.computer_mode != SystemAudio::Off,
         );
+    }
+
+    /// From the menu at the camera button: this camera (stored, on, the bubble switches at once), or none.
+    fn choose_camera(&self, name: Option<String>) {
+        if let Some(c) = self.camera.borrow_mut().take() {
+            c.close();
+        }
+        if let Some(name) = &name {
+            crate::prefs::set(|p| p.cam_device = name.clone());
+        }
+        self.set_camera(name.is_some());
     }
 
     fn set_camera(&self, on: bool) {

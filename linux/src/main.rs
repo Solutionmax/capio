@@ -2,6 +2,7 @@
 //! Actions come from the top bar (helper button or tray icon), the shortcuts (through the helper) and the
 //! command line (`capio --area`), all as GApplication actions on net.solutionmax.capio.
 mod capture;
+mod clips;
 mod core;
 mod helper;
 mod library;
@@ -18,9 +19,9 @@ pub const APP_ID: &str = "net.solutionmax.capio";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every action Capio answers to. Shortcut actions first, in the order of Settings.
-const ACTIONS: [&str; 11] = [
+const ACTIONS: [&str; 12] = [
     "area", "quick", "window", "screencast", "gif", "history", "settings", "check-updates", "open-folder", "stop",
-    "quit",
+    "quit", "clipboard",
 ];
 
 /// Test entry points, only with CAPIO_DEBUG set: record a fixed area without the overlay.
@@ -75,6 +76,7 @@ fn startup(app: &gtk::Application) {
     capture::frozen::restore_event_sounds();
     first_run();
     library::start();
+    clips::start();
     ui::update::start();
     helper::on_appear(push_shortcuts);
     prefs::connect_changed(push_changed_shortcuts);
@@ -147,6 +149,7 @@ fn run(app: &gtk::Application, action: &str) {
         "gif" => capture::start(capture::Mode::Gif, false),
         "stop" => record::stop(),
         "history" => ui::history_window::toggle(helper::panel_anchor()),
+        "clipboard" => ui::clip_panel::toggle(),
         "settings" => ui::settings_window::show(None),
         "check-updates" => ui::update::check_now(),
         "open-folder" => open_folder(),
@@ -167,8 +170,13 @@ fn open_folder() {
 }
 
 /// The helper owns the global shortcuts; it gets the current set at start and after every change.
-fn shortcut_pairs() -> Vec<(String, String)> {
-    prefs::DEFAULT_SHORTCUTS.iter().map(|(a, _)| (a.to_string(), prefs::shortcut(a))).collect()
+pub(crate) fn shortcut_pairs() -> Vec<(String, String)> {
+    let clips = prefs::get().clip_on;
+    prefs::DEFAULT_SHORTCUTS
+        .iter()
+        // Without the clipboard history its keys stay free for other apps.
+        .map(|(a, _)| (a.to_string(), if *a == "clipboard" && !clips { String::new() } else { prefs::shortcut(a) }))
+        .collect()
 }
 
 thread_local! {

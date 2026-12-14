@@ -58,6 +58,11 @@ public struct Shortcut: Equatable, Sendable {
 /// What a system wide shortcut can start, in the order of the settings pane and the menu.
 public enum ShortcutAction: String, CaseIterable, Sendable {
     case area, quick, window, screencast, gif
+    /// 0.9.5: opens the clipboard history. Only registered while "Remember the clipboard" is on.
+    case clipboard
+
+    /// The actions that start a capture: the menu bar menu lists these, the clipboard list has no entry there.
+    public static let captures: [ShortcutAction] = [.area, .quick, .window, .screencast, .gif]
 
     public var title: String {
         switch self {
@@ -66,6 +71,7 @@ public enum ShortcutAction: String, CaseIterable, Sendable {
         case .window: return "Window screenshot"
         case .screencast: return "Screencast"
         case .gif: return "GIF"
+        case .clipboard: return "Clipboard history"
         }
     }
 
@@ -76,6 +82,7 @@ public enum ShortcutAction: String, CaseIterable, Sendable {
         case .window: return "Window Screenshot"
         case .screencast: return "Record Screencast"
         case .gif: return "Record GIF"
+        case .clipboard: return "Clipboard History"
         }
     }
 
@@ -85,6 +92,7 @@ public enum ShortcutAction: String, CaseIterable, Sendable {
         case .quick: return "Drag, let go, done"
         case .window: return "The window under the mouse, at once"
         case .screencast, .gif: return "Again to stop"
+        case .clipboard: return "While Remember the clipboard is on"
         }
     }
 
@@ -96,6 +104,7 @@ public enum ShortcutAction: String, CaseIterable, Sendable {
         case .quick: return Shortcut(keyCode: 20, modifiers: mods, label: "3")
         case .screencast: return Shortcut(keyCode: 21, modifiers: mods, label: "4")
         case .gif: return Shortcut(keyCode: 23, modifiers: mods, label: "5")
+        case .clipboard: return Shortcut(keyCode: 9, modifiers: Shortcut.shift | Shortcut.command, label: "V")
         }
     }
 

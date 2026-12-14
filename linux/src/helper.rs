@@ -198,16 +198,110 @@ pub async fn screenshot(path: &std::path::Path) -> bool {
     }
 }
 
+/// The first helper that keeps GNOME drawing the desktop under Capio's fullscreen overlay.
+const LIVE_SINCE: &str = "0.9.5";
+
+/// True when the overlay may go see through over the live screen (the ready step of a recording). An older
+/// helper, or none, would show black there on a real graphics card: GNOME hands a fullscreen window straight
+/// to the screen. Then the overlay keeps the frozen picture.
+pub fn shows_live() -> bool {
+    let version = call("Version", None).and_then(|v| v.get::<(String,)>()).map(|(v,)| v);
+    let live = version.is_some_and(|v| !crate::core::updater::is_newer(LIVE_SINCE, &v));
+    if !live && std::path::Path::new("/usr/share/gnome-shell/extensions").join(crate::HELPER_UUID).exists() {
+        ask_for_login_once();
+    }
+    live
+}
+
 /// Once per run: the installed helper is newer than the one GNOME runs.
 fn ask_for_login_once() {
     thread_local! { static ASKED: Cell<bool> = const { Cell::new(false) }; }
     if !ASKED.with(|a| a.replace(true)) {
         crate::ui::toast::show_info(
             "Log out and back in once",
-            "Ubuntu still runs the previous Capio helper. After your next login, screenshots are quick again.",
+            "Ubuntu still runs the previous Capio helper. After your next login screenshots are quick, they \
+             always reach the clipboard, and you see the live screen while you set up a recording.",
         );
     }
 }
+
+/// Text on the clipboard through the shell, as `mime` (text/plain, or text/uri-list for a file that pastes as an
+/// attachment). False without the helper: the caller then sets it itself, which Ubuntu only accepts while a
+/// Capio window has the keyboard.
+pub fn copy(mime: &str, text: &str) -> bool {
+    clipboard_call("Copy", &(mime, text).to_variant())
+}
+
+/// The bytes of the file at `path` on the clipboard as `mime`, through the shell. False without the helper.
+pub fn copy_file(mime: &str, path: &std::path::Path) -> bool {
+    clipboard_call("CopyFile", &(mime, path.to_string_lossy().as_ref()).to_variant())
+}
+
+fn clipboard_call(method: &str, args: &glib::Variant) -> bool {
+    let Some(bus) = bus().filter(|_| available()) else { return false };
+    let reply = bus.call_sync(
+        Some(NAME),
+        PATH,
+        IFACE,
+        method,
+        Some(args),
+        None,
+        gio::DBusCallFlags::NONE,
+        CLIPBOARD_MS,
+        gio::Cancellable::NONE,
+    );
+    match reply {
+        Ok(_) => true,
+        Err(e) => {
+            eprintln!("capio: helper {method}: {e}");
+            if gio::DBusError::remote_error(&e).as_deref() == Some("org.freedesktop.DBus.Error.UnknownMethod") {
+                ask_for_login_once();
+            }
+            false
+        }
+    }
+}
+
+/// Tells the helper to report clipboard changes (or to stop). False without a helper that knows how.
+pub fn watch_clipboard(on: bool) -> bool {
+    clipboard_call("WatchClipboard", &(on,).to_variant())
+}
+
+/// Runs `f` each time the helper says the clipboard changed. The signal carries no content: see `clipboard`.
+pub fn on_clipboard_changed(f: impl Fn() + 'static) {
+    let Some(bus) = bus() else { return };
+    #[allow(deprecated)] // the id is kept for the whole run; Capio never unsubscribes
+    let id = bus.signal_subscribe(
+        Some(NAME),
+        Some(IFACE),
+        Some("ClipboardChanged"),
+        Some(PATH),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |_, _, _, _, _, _| f(),
+    );
+    std::mem::forget(id);
+}
+
+/// What is on the clipboard now: ("text", the text, app), ("image", "", app) with the PNG written to `image`,
+/// ("secret", "", app) for a password when `skip_secrets`, or ("none", "", ""). None without the helper.
+pub async fn clipboard(image: &std::path::Path, skip_secrets: bool) -> Option<(String, String, String)> {
+    let bus = bus().filter(|_| available())?;
+    let args = (image.to_string_lossy().to_string(), skip_secrets).to_variant();
+    bus.call_future(Some(NAME), PATH, IFACE, "Clipboard", Some(&args), None, gio::DBusCallFlags::NONE, CLIPBOARD_MS)
+        .await
+        .map_err(|e| eprintln!("capio: helper Clipboard: {e}"))
+        .ok()?
+        .get::<(String, String, String)>()
+}
+
+/// Types the paste keys into the app that gets the keyboard back after Capio's list closes.
+pub fn paste() -> bool {
+    clipboard_call("Paste", &().to_variant())
+}
+
+/// The shell reads a large screenshot from disk before it answers.
+const CLIPBOARD_MS: i32 = 3_000;
 
 /// A 5K screen takes the shell a moment to write.
 const SCREENSHOT_MS: i32 = 10_000;

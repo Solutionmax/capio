@@ -202,8 +202,9 @@ fn with_shadow(window: image::RgbaImage, scale: f64, flat: bool) -> image::RgbaI
 fn begin_ready(kind: CaptureKind, o: Rc<Overlay>) {
     let step = ReadyStep::new(kind, o.clone());
     STATE.with(|s| s.borrow_mut().ready = Some(step.clone()));
+    let live = crate::helper::shows_live();
     for w in overlays() {
-        w.set_live(true);
+        w.set_live(live);
         w.set_locked(w.index != o.index);
     }
     step.begin();
