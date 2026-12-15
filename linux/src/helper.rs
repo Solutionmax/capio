@@ -98,15 +98,20 @@ pub fn tag(window: &impl IsA<gtk::Window>, tag: &str) {
 /// The window needs a tag (see `tag`). Retries a few times while mutter has not mapped it yet.
 pub fn place(window: &impl IsA<gtk::Window>, x: i32, y: i32) {
     let window = window.upcast_ref::<gtk::Window>().clone();
+    let name = window.title().unwrap_or_default();
     let attempt = move |tries: u32| -> glib::ControlFlow {
         let Some(title) = window.title() else { return glib::ControlFlow::Break };
         let done = call("Place", Some(&(title.as_str(), x, y, true).to_variant()))
             .and_then(|v| v.get::<(bool,)>())
             .map(|(b,)| b)
             .unwrap_or(true);
+        if !done && tries >= 20 {
+            eprintln!("capio: helper found no window {title} to place");
+        }
         if done || tries >= 20 { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
     };
     if !available() {
+        eprintln!("capio: no top bar helper, {name} stays where Ubuntu puts it");
         return;
     }
     let tries = Cell::new(0u32);

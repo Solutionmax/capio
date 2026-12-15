@@ -123,6 +123,12 @@ pub fn show_info(title: &str, detail: &str) {
     present(Phase::Info(title.into(), detail.into()), Some(5));
 }
 
+/// As `show_info`, until `hide`: for while a window of Ubuntu's own asks something.
+pub fn show_hint(title: &str, detail: &str) {
+    set_subject(None, None);
+    present(Phase::Info(title.into(), detail.into()), None);
+}
+
 /// After an update put Capio back: the new version, and a way to the release notes.
 pub fn show_updated(version: &str) {
     set_subject(None, None);

@@ -129,7 +129,7 @@ impl ReadyStep {
             self.start_computer_meter();
             self.start_ticker();
             if crate::prefs::get().cam_on {
-                self.set_camera(true);
+                self.show_camera(true);
             }
         }
         self.update_estimate();
@@ -387,7 +387,16 @@ impl ReadyStep {
         self.set_camera(name.is_some());
     }
 
+    /// The camera button and menu: the bubble on or off, remembered for the next recording.
     fn set_camera(&self, on: bool) {
+        self.show_camera(on);
+        let cam_on = self.camera.borrow().is_some();
+        crate::prefs::set(|p| p.cam_on = cam_on);
+    }
+
+    /// The bubble on or off for this recording. At the start (camera on in Settings) a camera that does not open
+    /// leaves the setting on: it is tried again next time.
+    fn show_camera(&self, on: bool) {
         if on {
             let Some(s) = self.selection() else { return };
             if self.done.get() || self.camera.borrow().is_some() {
@@ -409,7 +418,6 @@ impl ReadyStep {
         }
         let cam_on = self.camera.borrow().is_some();
         self.model.borrow_mut().cam_on = cam_on;
-        crate::prefs::set(|p| p.cam_on = cam_on);
         self.refresh();
     }
 

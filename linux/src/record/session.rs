@@ -6,7 +6,7 @@ use super::frame::Frame;
 use super::pipeline::{self, Event, Recorder};
 use super::portal::{self, Cast};
 use super::webcam::Bubble;
-use super::{gif, windows, Request};
+use super::{gif, Request};
 use crate::core::geometry::Rect;
 use crate::core::history::CaptureKind;
 use crate::core::quality::{self, VideoSize};
@@ -182,7 +182,7 @@ impl Session {
         *self.sound.borrow_mut() = (sources.mic, sources.computer);
         // Nothing shows until the first picture is in: the Share Screen dialog stays clear and the clock only runs
         // while it records.
-        let cast = if self.stop_asked.get() { None } else { portal::open(windows::monitor_spot(&self.monitor)).await };
+        let cast = if self.stop_asked.get() { None } else { portal::open(&self.monitor).await };
         if let Some(cast) = cast {
             self.parts.borrow_mut().cast = Some(Rc::new(cast));
         }

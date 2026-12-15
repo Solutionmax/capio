@@ -46,7 +46,10 @@ impl Bubble {
     /// Opens the camera from Settings (or the first one) and shows the bubble; None without a camera.
     pub fn open() -> Option<Bubble> {
         let all = cameras();
-        let camera = all.get(chosen(&names(&all), &crate::prefs::get().cam_device)?)?;
+        let Some(camera) = chosen(&names(&all), &crate::prefs::get().cam_device).and_then(|i| all.get(i)) else {
+            eprintln!("capio: webcam: Ubuntu lists no camera");
+            return None;
+        };
         let name = gst::prelude::DeviceExt::display_name(camera).to_string();
         let (pipeline, frames) = camera_pipeline(camera)?;
         windows::load_css(CSS);
@@ -89,6 +92,7 @@ impl Bubble {
             }
         });
         if pipeline.set_state(gst::State::Playing).is_err() {
+            eprintln!("capio: webcam: {name} does not start");
             let _ = pipeline.set_state(gst::State::Null);
             window.destroy();
             return None;
