@@ -1,12 +1,16 @@
-//! Mirrors Capio/RecordingSession.swift: one screencast or GIF. Red frame, recording bar, optional webcam bubble,
-//! click rings, the recording itself, then save (and the GIF made, or Trim Video opened).
+//! Mirrors Capio/RecordingSession.swift: one video or GIF. What is on the screen meanwhile (`stage`), the click rings, the
+//! recording itself, then save (and the GIF made).
 use super::audio::{self, AppCapture};
-use super::bar::{self, Actions, Bar, BarState};
-use super::frame::Frame;
+use super::bar::{Actions, BarState, RecordingRows};
+use super::bubble::Bubble;
 use super::pipeline::{self, Event, Recorder};
 use super::portal::{self, Cast};
-use super::webcam::Bubble;
-use super::{gif, Request};
+use super::stage::Stage;
+use super::trim_strip::{self, Kept};
+use super::webcam::Camera;
+use super::{gif, trimmer, Request};
+use crate::capture::Mode;
+use crate::capture::bar::{Press, Stage as BarStage};
 use crate::core::geometry::Rect;
 use crate::core::history::CaptureKind;
 use crate::core::quality::{self, VideoSize};
@@ -18,7 +22,7 @@ use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
 
 /// How long the file may stay the same size after Stop before Capio gives up on it. Finishing a long recording
@@ -30,27 +34,49 @@ const FOLLOW_TICKS: u32 = 12;
 /// Right after Share, Ubuntu 24.04 can name a screen stream that is not there yet: it is tried again this often.
 const START_RETRIES: u32 = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(300);
+const LEVELS_EVERY: Duration = Duration::from_millis(33);
+/// With a remembered answer Ubuntu starts the screen cast within this time. If not, it is asking after all.
+const ASKS_AFTER: Duration = Duration::from_millis(1500);
 
 thread_local! {
     static CURRENT: RefCell<Option<Rc<Session>>> = const { RefCell::new(None) };
+    static QUITTING: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn start(request: Request) {
     if is_recording() {
-        if let Some(camera) = request.camera {
-            camera.close();
-        }
+        (request.cover)();
         return;
     }
-    let session = Session::new(request);
+    static AT_QUIT: Once = Once::new();
+    AT_QUIT.call_once(|| {
+        if let Some(app) = gio::Application::default() {
+            app.connect_shutdown(|_| {
+                if let Some(s) = CURRENT.with(|c| c.borrow().clone()) {
+                    s.quit();
+                }
+            });
+        }
+    });
+    let (session, cover) = Session::new(request);
     CURRENT.with(|c| *c.borrow_mut() = Some(session.clone()));
-    glib::spawn_future_local(async move { session.begin().await });
+    glib::spawn_future_local(async move { session.begin(cover).await });
 }
 
 pub fn stop() {
     if let Some(s) = CURRENT.with(|c| c.borrow().clone()) {
         s.stop();
     }
+}
+
+pub fn finish_for_quit() -> bool {
+    let Some(s) = CURRENT.with(|c| c.borrow().clone()).filter(|s| s.shown.get()) else { return false };
+    QUITTING.set(true);
+    // In the strip, or still recording; else it is being saved already.
+    if !trim_strip::keep_all() {
+        s.stop();
+    }
+    true
 }
 
 pub fn is_recording() -> bool {
@@ -92,11 +118,8 @@ struct Parts {
     recorder: Option<Recorder>,
     cast: Option<Rc<Cast>>,
     app: Option<Arc<Mutex<AppCapture>>>,
-    frame: Option<Frame>,
-    bar: Option<Bar>,
-    bar_width: f64,
-    camera: Option<Bubble>,
     timer: Option<glib::SourceId>,
+    levels: Option<glib::SourceId>,
 }
 
 pub struct Session {
@@ -109,79 +132,105 @@ pub struct Session {
     /// Read once, so a GIF is made at the rate it was recorded at.
     gif_rate: i64,
     state: RefCell<BarState>,
+    stage: Rc<Stage>,
+    rows: RecordingRows,
     parts: RefCell<Parts>,
     pixel_size: Cell<(u32, u32)>,
     started_at: Cell<Instant>,
     paused_total: Cell<f64>,
     paused_since: Cell<Option<Instant>>,
     ticks: Cell<u32>,
-    trim_after: Cell<bool>,
+    /// The bin: what was recorded goes to the Trash.
+    discards: Cell<bool>,
+    opens_camera: Cell<bool>,
     early: RefCell<Option<String>>,
     stop_asked: Cell<bool>,
     /// The sound sources, kept to start the recorder again.
     sound: RefCell<(Option<Option<String>>, Option<String>)>,
-    /// The first picture came in: the frame, the bar and the clock are on.
+    /// The first picture came in: the clock runs.
     shown: Cell<bool>,
     retries: Cell<u32>,
     retrying: Cell<bool>,
+    /// GNOME asks before it logs out while this is there.
+    inhibits: Cell<Option<u32>>,
 }
 
 impl Session {
-    fn new(request: Request) -> Rc<Session> {
+    fn new(request: Request) -> (Rc<Session>, Box<dyn FnOnce()>) {
         let p = prefs::get();
         let state = BarState {
             mic_on: !request.options.mic_muted,
             computer_on: !request.options.computer_muted,
-            cam_on: request.camera.is_some(),
             ..BarState::default()
         };
-        let session = Rc::new(Session {
-            kind: request.kind,
-            monitor: request.monitor,
-            rect: request.rect,
-            options: request.options,
-            temp: std::env::temp_dir().join(format!("capio-{}.mp4", uuid::Uuid::new_v4())),
-            gif_rate: quality::stored_gif_rate(p.gif_rate),
-            state: RefCell::new(state),
-            parts: RefCell::new(Parts::default()),
-            pixel_size: Cell::new((0, 0)),
-            started_at: Cell::new(Instant::now()),
-            paused_total: Cell::new(0.0),
-            paused_since: Cell::new(None),
-            ticks: Cell::new(0),
-            trim_after: Cell::new(false),
-            early: RefCell::new(None),
-            stop_asked: Cell::new(false),
-            sound: RefCell::new((None, None)),
-            shown: Cell::new(false),
-            retries: Cell::new(0),
-            retrying: Cell::new(false),
+        let mode = if request.kind == CaptureKind::Gif { Mode::Gif } else { Mode::Screencast };
+        let session = Rc::new_cyclic(|me: &Weak<Session>| {
+            let stop = me.clone();
+            let on_press = Rc::new(move |what| {
+                if let Some(s) = stop.upgrade().filter(|_| what == Press::Go) {
+                    s.stop();
+                }
+            });
+            Session {
+                kind: request.kind,
+                stage: Stage::new(&request.monitor, request.rect, mode, on_press),
+                rows: RecordingRows::new(request.kind, &Session::actions(me)),
+                monitor: request.monitor,
+                rect: request.rect,
+                options: request.options,
+                temp: library::unfinished_file(),
+                gif_rate: quality::stored_gif_rate(p.gif_rate),
+                state: RefCell::new(state),
+                parts: RefCell::new(Parts::default()),
+                pixel_size: Cell::new((0, 0)),
+                started_at: Cell::new(Instant::now()),
+                paused_total: Cell::new(0.0),
+                paused_since: Cell::new(None),
+                ticks: Cell::new(0),
+                discards: Cell::new(false),
+                opens_camera: Cell::new(false),
+                early: RefCell::new(None),
+                stop_asked: Cell::new(false),
+                sound: RefCell::new((None, None)),
+                shown: Cell::new(false),
+                retries: Cell::new(0),
+                retrying: Cell::new(false),
+                inhibits: Cell::new(None),
+            }
         });
-        if let Some(camera) = request.camera {
-            camera.keep_above();
-            session.parts.borrow_mut().camera = Some(camera);
-        }
-        session
+        session.stage.bar.set_recording(&session.rows.time, &session.rows.controls);
+        session.put_camera(request.camera.map(|b| b.twin()));
+        session.refresh();
+        (session, request.cover)
     }
 
-    async fn begin(self: Rc<Self>) {
+    async fn begin(self: Rc<Self>, cover: Box<dyn FnOnce()>) {
         let (kind, options) = (self.kind, self.options.clone());
-        let sources = match gio::spawn_blocking(move || find_sources(kind, &options)).await {
-            Ok(s) => s,
-            Err(_) => Sources { mic: None, computer: None, app: None, computer_missing: None },
-        };
+        let sources = gio::spawn_blocking(move || find_sources(kind, &options));
+        // Ubuntu asks which screen it may be when it has no answer yet: then nothing of Capio stands in front of that,
+        // and the bar comes with the first picture.
+        if prefs::get().screencast_token.is_some() {
+            let was = if prefs::get().countdown == 0 { BarStage::Choosing } else { BarStage::Counting };
+            self.stage.show(was).await;
+        }
+        cover();
+        let sources =
+            sources.await.unwrap_or(Sources { mic: None, computer: None, app: None, computer_missing: None });
         if let Some(why) = &sources.computer_missing {
             ui::toast::error("No computer audio", &format!("{why}, so its sound is not in this recording."));
         }
-        {
-            let mut s = self.state.borrow_mut();
+        self.change(|s| {
             s.has_mic = sources.mic.is_some();
             s.has_computer = sources.computer.is_some();
-        }
+        });
         self.parts.borrow_mut().app = sources.app.map(|a| Arc::new(Mutex::new(a)));
         *self.sound.borrow_mut() = (sources.mic, sources.computer);
-        // Nothing shows until the first picture is in: the Share Screen dialog stays clear and the clock only runs
-        // while it records.
+        let me = Rc::downgrade(&self);
+        glib::timeout_add_local_once(ASKS_AFTER, move || {
+            if let Some(s) = me.upgrade().filter(|s| s.parts.borrow().cast.is_none()) {
+                s.stage.step_aside();
+            }
+        });
         let cast = if self.stop_asked.get() { None } else { portal::open(&self.monitor).await };
         if let Some(cast) = cast {
             self.parts.borrow_mut().cast = Some(Rc::new(cast));
@@ -208,8 +257,8 @@ impl Session {
     fn start_recorder(self: &Rc<Self>, cast: &Cast, mic: Option<Option<String>>, computer: Option<String>) -> Result<Recorder, String> {
         let p = prefs::get();
         let g = self.monitor.geometry();
-        let logical = cast.size.filter(|(w, h)| *w > 0 && *h > 0).map(|(w, h)| (f64::from(w), f64::from(h)));
-        let stream_size = logical.unwrap_or((f64::from(g.width()), f64::from(g.height())));
+        // The stream shows this whole monitor. What Ubuntu says of its size is in real pixels on some screens at 200%.
+        let stream_size = (f64::from(g.width()), f64::from(g.height()));
         let scale = self.monitor.scale().max(1.0);
         let px = ((self.rect.w * scale).round() as i64, (self.rect.h * scale).round() as i64);
         let (out, fps) = if self.kind == CaptureKind::Gif {
@@ -256,7 +305,9 @@ impl Session {
         if self.shown.replace(true) {
             return;
         }
-        self.show_windows();
+        let stage = self.stage.clone();
+        glib::spawn_future_local(async move { stage.show(BarStage::Recording).await });
+        self.inhibits.set(inhibit_logout());
         helper::set_recording(true);
         helper::click_rings(prefs::get().click_rings);
         self.started_at.set(Instant::now());
@@ -268,15 +319,26 @@ impl Session {
             }
             None => glib::ControlFlow::Break,
         });
-        self.parts.borrow_mut().timer = Some(timer);
+        let weak = Rc::downgrade(self);
+        let levels = glib::timeout_add_local(LEVELS_EVERY, move || match weak.upgrade() {
+            Some(s) => {
+                s.rows.hear(&s.state.borrow());
+                glib::ControlFlow::Continue
+            }
+            None => glib::ControlFlow::Break,
+        });
+        {
+            let mut parts = self.parts.borrow_mut();
+            (parts.timer, parts.levels) = (Some(timer), Some(levels));
+        }
         self.tick();
     }
 
     fn event(self: &Rc<Self>, e: Event) {
         match e {
             Event::Started => self.started(),
-            Event::MicLevel(l) => self.change(|s| s.level = l),
-            Event::ComputerLevel(l) => self.change(|s| s.computer_level = l),
+            Event::MicLevel(l) => self.state.borrow_mut().level = l,
+            Event::ComputerLevel(l) => self.state.borrow_mut().computer_level = l,
             Event::Failed(text) if !self.shown.get() => self.start_failed(text),
             Event::Failed(text) => self.stream_ended(text),
             Event::Done => self.complete(),
@@ -323,10 +385,8 @@ impl Session {
     }
 
     fn refresh(&self) {
-        let state = self.state.borrow().clone();
-        if let Some(bar) = &self.parts.borrow().bar {
-            bar.update(&state);
-        }
+        self.rows.update(&self.state.borrow(), self.stage.bar.is_mini());
+        self.stage.hush();
     }
 
     // ---- controls ----
@@ -354,6 +414,10 @@ impl Session {
         }
         self.change(|s| s.paused = !s.paused);
         let paused = self.state.borrow().paused;
+        // The strip of the webcam would be in the video.
+        if let Some(b) = self.stage.bubble() {
+            b.set_has_strip(paused);
+        }
         if let Some(r) = &self.parts.borrow().recorder {
             r.set_paused(paused);
         }
@@ -365,24 +429,47 @@ impl Session {
         self.tick();
     }
 
-    fn toggle_camera(&self) {
-        let on = self.parts.borrow().camera.is_none();
-        let opened = if on { Bubble::open() } else { None };
-        let old = std::mem::replace(&mut self.parts.borrow_mut().camera, None);
-        if let Some(old) = old {
-            old.close();
+    fn toggle_camera(self: &Rc<Self>) {
+        if self.stage.bubble().is_some() {
+            self.put_camera(None);
+            prefs::set(|p| p.cam_on = false);
+            return;
         }
-        if on && opened.is_none() {
-            ui::toast::error("No camera", "Capio found no webcam to show.");
+        if self.opens_camera.replace(true) {
+            return;
         }
-        if let Some(bubble) = &opened {
-            bubble.place(&self.monitor, self.rect);
-            bubble.keep_above();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let camera = Camera::open().await;
+            let Some(s) = weak.upgrade() else { return };
+            s.opens_camera.set(false);
+            if s.state.borrow().saving {
+                return;
+            }
+            let Some(camera) = camera else {
+                ui::toast::error("No camera", "Capio found no webcam to show.");
+                return;
+            };
+            let g = s.monitor.geometry();
+            let screen = Rect::new(0.0, 0.0, g.width().into(), g.height().into());
+            s.put_camera(Some(Bubble::new(camera, s.rect, screen)));
+            prefs::set(|p| p.cam_on = true);
+        });
+    }
+
+    /// The webcam in the area and in its button, or none.
+    fn put_camera(self: &Rc<Self>, bubble: Option<Bubble>) {
+        if let Some(b) = &bubble {
+            b.set_has_strip(self.state.borrow().paused);
+            let weak = Rc::downgrade(self);
+            b.on_close(move || {
+                if let Some(s) = weak.upgrade() {
+                    s.toggle_camera();
+                }
+            });
         }
-        let cam_on = opened.is_some();
-        self.parts.borrow_mut().camera = opened;
-        self.change(|s| s.cam_on = cam_on);
-        prefs::set(|p| p.cam_on = cam_on);
+        self.rows.show_camera(bubble.as_ref().map(Bubble::camera));
+        self.stage.set_bubble(bubble);
     }
 
     fn stop(self: &Rc<Self>) {
@@ -396,28 +483,29 @@ impl Session {
             }
             return;
         }
-        self.finish(false, None);
+        self.finish(None);
     }
 
-    /// The scissors: stop, save, and open Trim Video.
-    fn stop_and_trim(self: &Rc<Self>) {
-        self.finish(true, None);
+    /// The bin: stop, and what was recorded goes to the Trash.
+    fn discard(self: &Rc<Self>) {
+        if self.state.borrow().saving {
+            return;
+        }
+        self.discards.set(true);
+        self.stop();
     }
 
     // ---- the end ----
 
     /// Stop, or the stream ended by itself (`early`). Either way what was written is saved.
-    fn finish(self: &Rc<Self>, trim: bool, early: Option<String>) {
+    fn finish(self: &Rc<Self>, early: Option<String>) {
         if self.parts.borrow().recorder.is_none() || self.state.borrow().saving {
             return;
         }
         self.change(|s| s.saving = true);
-        self.trim_after.set(trim);
         *self.early.borrow_mut() = early;
-        if let Some(timer) = self.parts.borrow_mut().timer.take() {
-            timer.remove();
-        }
-        self.tear_down(true);
+        self.stop_clock();
+        self.tear_down(!self.discards.get());
         if let Some(r) = &self.parts.borrow().recorder {
             r.stop();
         }
@@ -428,8 +516,7 @@ impl Session {
             if s.parts.borrow().recorder.is_none() {
                 return glib::ControlFlow::Break;
             }
-            // mp4mux writes the file only at the end (faststart): while the encoders drain, the file stays empty and
-            // only the encoded bytes move. Either one moving means the finish is still on its way.
+            // The encoders drain, then mp4mux writes the index: either one moving means the finish is still on its way.
             let encoded = s.parts.borrow().recorder.as_ref().map_or(0, |r| r.bytes_written().max(0) as u64);
             let size = std::fs::metadata(&s.temp).map(|m| m.len()).unwrap_or(0) + encoded;
             if size != last_change.0 {
@@ -449,7 +536,7 @@ impl Session {
             return;
         }
         eprintln!("capio: recording stream ended: {text}");
-        self.finish(false, Some(text));
+        self.finish(Some(text));
     }
 
     /// The file is finished: save it, or make the GIF.
@@ -460,37 +547,73 @@ impl Session {
         drop(recorder);
         self.end_sources();
         let early = self.early.borrow_mut().take();
+        if self.discards.get() {
+            library::throw_away(&self.temp);
+            self.close();
+            return;
+        }
         let Some(length) = length else {
             let _ = std::fs::remove_file(&self.temp);
             ui::toast::error(if early.is_some() { "Recording stopped" } else { "Recording failed" }, "Nothing was recorded. Try again.");
             self.close();
             return;
         };
-        if self.kind == CaptureKind::Gif {
-            self.save_gif(length, early);
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let temp = me.temp.clone();
+            // Without it the video plays all the same, a link of it only starts later.
+            if let Ok(Err(e)) = gio::spawn_blocking(move || trimmer::tidy(&temp)).await {
+                eprintln!("capio: the index stays at the end: {e}");
+            }
+            me.trim(length, early);
+        });
+    }
+
+    /// The film strip where the bar was: what to keep, or nothing at all.
+    fn trim(self: &Rc<Self>, length: f64, early: Option<String>) {
+        let what = if self.kind == CaptureKind::Gif { "The GIF stopped early" } else { "The recording stopped early" };
+        let early = early.map(|why| (what.to_string(), format!("{why} What was recorded until then is saved.")));
+        self.tear_down(false);
+        helper::set_recording(false);
+        if QUITTING.get() {
+            self.save(length, early);
             return;
         }
-        let (temp, size) = (&self.temp, self.pixel_size.get());
-        match early {
-            // The scissors: Trim Video first; the saved notice comes when its window closes.
-            None if self.trim_after.get() => {
-                if let Some(record) = library::keep_recording(temp, CaptureKind::Screencast, length, size) {
-                    super::trim_window::open_new(&record);
-                }
+        let me = self.clone();
+        trim_strip::show(&self.temp, length, &self.monitor, self.rect, move |kept| match kept {
+            Kept::All => me.save(length, early),
+            Kept::Nothing => {
+                library::throw_away(&me.temp);
+                me.close();
             }
-            None => {
-                library::save_recording(temp, CaptureKind::Screencast, length, size);
+            Kept::Part(range) => {
+                glib::spawn_future_local(async move {
+                    match trimmer::trim_later(me.temp.clone(), range).await {
+                        Ok(cut) => me.save(cut.duration, early),
+                        Err(e) => {
+                            eprintln!("capio: trim failed: {e}");
+                            me.save(length, Some(("The video could not be cut".into(), format!("{e} All of it is saved."))));
+                        }
+                    }
+                });
             }
-            Some(early) => {
-                library::save_recording(temp, CaptureKind::Screencast, length, size);
-                tell_later("The recording stopped early", &format!("{early} What was recorded until then is saved."));
-            }
+        });
+    }
+
+    /// `more`: title and text of a notice about what is saved. Not when nothing is: the reason stays on the screen then.
+    fn save(self: &Rc<Self>, length: f64, more: Option<(String, String)>) {
+        if self.kind == CaptureKind::Gif {
+            self.save_gif(length, more);
+            return;
+        }
+        if library::save_recording(&self.temp, CaptureKind::Screencast, length, self.pixel_size.get()).is_some() {
+            more.iter().for_each(|(title, text)| tell_later(title, text));
         }
         self.close();
     }
 
     /// The recording turned into a GIF. When the GIF fails, the recording is kept as a screencast instead.
-    fn save_gif(self: &Rc<Self>, length: f64, early: Option<String>) {
+    fn save_gif(self: &Rc<Self>, length: f64, more: Option<(String, String)>) {
         ui::toast::working("Making your GIF…");
         let (video, gif) = (self.temp.clone(), self.temp.with_extension("gif"));
         let session = self.clone();
@@ -499,18 +622,19 @@ impl Session {
             let made = gio::spawn_blocking(move || gif::make(&v, &g)).await.unwrap_or_else(|_| Err("Could not write the GIF.".into()));
             match made {
                 Ok(size) => {
-                    let _ = std::fs::remove_file(&video);
-                    library::save_recording(&gif, CaptureKind::Gif, length, size);
-                    if let Some(early) = early {
-                        tell_later("The GIF stopped early", &format!("{early} What was recorded until then is saved."));
+                    // The video goes once the GIF has its place.
+                    if library::save_recording(&gif, CaptureKind::Gif, length, size).is_some() {
+                        let _ = std::fs::remove_file(&video);
+                        more.iter().for_each(|(title, text)| tell_later(title, text));
                     }
                 }
                 Err(e) => {
                     let _ = std::fs::remove_file(&gif);
                     eprintln!("capio: GIF failed: {e}");
-                    library::save_recording(&video, CaptureKind::Screencast, length, session.pixel_size.get());
                     let why = e.trim_end_matches('.');
-                    tell_later("Could not make the GIF", &format!("{why}. The recording is saved as a video instead."));
+                    if library::save_recording(&video, CaptureKind::Screencast, length, session.pixel_size.get()).is_some() {
+                        tell_later("Could not make the GIF", &format!("{why}. The recording is saved as a video instead."));
+                    }
                 }
             }
             session.close();
@@ -523,7 +647,7 @@ impl Session {
             r.shut_down();
         }
         self.end_sources();
-        // Not deleted, for a look afterwards (mp4mux may not have written it yet); the temp folder empties itself at restart.
+        // Not deleted: the next start saves it, when it can be opened.
         eprintln!("capio: unfinished recording left at {}", self.temp.display());
         ui::toast::error("Recording failed", why);
         self.close();
@@ -534,6 +658,15 @@ impl Session {
         eprintln!("capio: recording failed: {why}");
         ui::toast::error("Recording stopped", why);
         self.end_sources();
+        self.close();
+    }
+
+    /// Capio quits in the middle: nothing is left of it, not on the disk, not in the top bar, not in the sound of an app.
+    fn quit(&self) {
+        if !self.state.borrow().saving {
+            self.discard_recorder();
+        }
+        drop(self.parts.borrow_mut().app.take());
         self.close();
     }
 
@@ -556,7 +689,8 @@ impl Session {
         let elapsed = (self.started_at.get().elapsed().as_secs_f64() - self.paused_total.get() - paused).max(0.0);
         let n = self.ticks.get() + 1;
         self.ticks.set(n);
-        // About once a second: the size from disk, the time in the top bar, room for a longer time or size.
+        self.stage.look(self.state.borrow().paused);
+        // About once a second: the size from disk and the time in the top bar.
         if n % 4 == 1 {
             let bytes = self.parts.borrow().recorder.as_ref().map(|r| r.bytes_written()).unwrap_or(0);
             self.change(|s| {
@@ -564,7 +698,6 @@ impl Session {
                 s.bytes = bytes;
             });
             helper::recording_time(&duration_text(elapsed));
-            self.fit_bar();
         } else {
             self.change(|s| s.elapsed = elapsed);
         }
@@ -575,25 +708,11 @@ impl Session {
         }
     }
 
-    // ---- windows ----
-
-    fn show_windows(self: &Rc<Self>) {
-        let frame = Frame::show(&self.monitor, self.rect);
-        let bar = Bar::new(self.kind, &self.actions());
-        bar.update(&self.state.borrow());
-        let mut parts = self.parts.borrow_mut();
-        parts.frame = frame;
-        parts.bar = Some(bar);
-        drop(parts);
-        self.fit_bar();
-    }
-
-    fn actions(self: &Rc<Self>) -> Actions {
-        let w = Rc::downgrade(self);
+    fn actions(me: &Weak<Session>) -> Actions {
         let call = |f: fn(&Rc<Session>)| -> Rc<dyn Fn()> {
-            let w: Weak<Session> = w.clone();
+            let me = me.clone();
             Rc::new(move || {
-                if let Some(s) = w.upgrade() {
+                if let Some(s) = me.upgrade() {
                     f(&s);
                 }
             })
@@ -601,59 +720,37 @@ impl Session {
         Actions {
             mic: call(|s| s.toggle_mic()),
             computer: call(|s| s.toggle_computer()),
-            camera: call(|s| s.toggle_camera()),
+            camera: call(Session::toggle_camera),
             pause: call(|s| s.toggle_pause()),
-            trim: call(|s| s.stop_and_trim()),
-            stop: call(|s| s.stop()),
+            discard: call(Session::discard),
         }
     }
 
-    /// Keeps the bar as wide as its content, centred under the area. With no room outside the area there is no bar:
-    /// Stop is then the shortcut or the top bar.
-    fn fit_bar(&self) {
-        let parts = self.parts.borrow();
-        let Some(bar) = &parts.bar else { return };
-        let size = bar.size();
-        if (size.0 - parts.bar_width).abs() <= 0.5 {
-            return;
-        }
-        let g = self.monitor.geometry();
-        let window = bar.window.clone();
-        drop(parts);
-        self.parts.borrow_mut().bar_width = size.0;
-        match bar::bar_origin(self.rect, size, (f64::from(g.width()), f64::from(g.height()))) {
-            Some((x, y)) => {
-                window.present();
-                helper::place(&window, g.x() + x.round() as i32, g.y() + y.round() as i32);
-            }
-            None => window.set_visible(false),
-        }
+    fn stop_clock(&self) {
+        let (timer, levels) = {
+            let mut parts = self.parts.borrow_mut();
+            (parts.timer.take(), parts.levels.take())
+        };
+        [timer, levels].into_iter().flatten().for_each(|id| id.remove());
     }
 
     fn tear_down(&self, keep_bar: bool) {
-        let (frame, camera, bar) = {
-            let mut parts = self.parts.borrow_mut();
-            (parts.frame.take(), parts.camera.take(), if keep_bar { None } else { parts.bar.take() })
-        };
         helper::click_rings(false);
-        if let Some(f) = frame {
-            f.close();
-        }
-        if let Some(c) = camera {
-            c.close();
-        }
-        if let Some(b) = bar {
-            b.close();
+        self.rows.show_camera(None);
+        self.stage.end_picture();
+        if !keep_bar {
+            self.stage.close();
         }
     }
 
     fn close(&self) {
-        if let Some(timer) = self.parts.borrow_mut().timer.take() {
-            timer.remove();
-        }
+        self.stop_clock();
         self.tear_down(false);
         if self.shown.get() {
             helper::set_recording(false);
+        }
+        if let (Some(cookie), Some(app)) = (self.inhibits.take(), application()) {
+            app.uninhibit(cookie);
         }
         CURRENT.with(|c| {
             let mine = c.borrow().as_ref().is_some_and(|s| std::ptr::eq(s.as_ref(), self));
@@ -664,8 +761,18 @@ impl Session {
     }
 }
 
+fn application() -> Option<gtk::Application> {
+    gio::Application::default().and_downcast()
+}
+
+/// "Capio is recording your screen" in the question GNOME puts up before it logs out or switches off.
+fn inhibit_logout() -> Option<u32> {
+    let cookie = application()?.inhibit(gtk::Window::NONE, gtk::ApplicationInhibitFlags::LOGOUT, Some("Capio is recording your screen"));
+    (cookie != 0).then_some(cookie)
+}
+
 /// A notice after the saved one, for what the user must know about the saved file.
-fn tell_later(title: &str, detail: &str) {
+pub(crate) fn tell_later(title: &str, detail: &str) {
     let (title, detail) = (title.to_string(), detail.to_string());
     glib::timeout_add_local_once(Duration::from_secs(2), move || ui::toast::error(&title, &detail));
 }

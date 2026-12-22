@@ -131,17 +131,6 @@ pub enum Handle {
 }
 
 impl Handle {
-    pub const ALL: [Handle; 8] = [
-        Handle::TopLeft,
-        Handle::Top,
-        Handle::TopRight,
-        Handle::Right,
-        Handle::BottomRight,
-        Handle::Bottom,
-        Handle::BottomLeft,
-        Handle::Left,
-    ];
-
     /// The CSS cursor name for resizing with this grip.
     pub fn cursor(self) -> &'static str {
         match self {
@@ -188,17 +177,23 @@ impl SelectionMath {
         }
     }
 
-    /// The grip under `p`, corners first so a small selection still resizes diagonally.
-    pub fn handle(p: Point, r: &Rect) -> Option<Handle> {
-        Self::handle_within(p, r, 8.0)
-    }
+    /// How far from a side it can still be dragged.
+    const EDGE_REACH: f64 = 5.0;
 
-    pub fn handle_within(p: Point, r: &Rect, radius: f64) -> Option<Handle> {
+    /// The grip under `p`, corners first so a small selection still resizes diagonally. With `edges` the whole side is
+    /// one; without (a tool is picked) only the corners are, so a mark can start next to the edge.
+    pub fn handle(p: Point, r: &Rect, edges: bool) -> Option<Handle> {
         use Handle::*;
-        [TopLeft, TopRight, BottomRight, BottomLeft, Top, Right, Bottom, Left].into_iter().find(|h| {
+        let order = [TopLeft, TopRight, BottomRight, BottomLeft, Top, Right, Bottom, Left];
+        let grip = order.into_iter().take(if edges { 8 } else { 4 }).find(|h| {
             let q = Self::point(*h, r);
-            (q.x - p.x).abs() <= radius && (q.y - p.y).abs() <= radius
-        })
+            (q.x - p.x).abs() <= 8.0 && (q.y - p.y).abs() <= 8.0
+        });
+        if grip.is_some() || !edges || !r.inset(-Self::EDGE_REACH, -Self::EDGE_REACH).contains(p) {
+            return grip;
+        }
+        let near = [(Top, p.y - r.min_y()), (Bottom, p.y - r.max_y()), (Left, p.x - r.min_x()), (Right, p.x - r.max_x())];
+        near.into_iter().find(|(_, d)| d.abs() <= Self::EDGE_REACH).map(|(h, _)| h)
     }
 
     /// Drags one grip to `p`; the opposite edges stay where they are. Crossing over flips cleanly.
@@ -235,88 +230,6 @@ impl SelectionMath {
         let y = (r.min_y() * scale).round();
         Rect::new(x, y, (r.max_x() * scale).round() - x, (r.max_y() * scale).round() - y)
     }
-
-    /// The tool strip sits above the selection: on its left edge, or centred when the selection is narrower.
-    /// Without room above it moves inside the selection.
-    pub fn strip_origin(s: &Rect, strip: Size, bounds: &Rect, gap: f64) -> Point {
-        let wanted = if s.w >= strip.w { s.min_x() } else { s.mid_x() - strip.w / 2.0 };
-        let x = wanted.max(bounds.min_x() + 8.0).min(bounds.max_x() - strip.w - 8.0);
-        let above = s.min_y() - gap - strip.h;
-        Point::new(x, if above >= bounds.min_y() + 4.0 { above } else { s.min_y() + gap })
-    }
-
-    /// The round buttons and the tool strip together, so one never covers the other. The bar keeps its own place
-    /// (under, above, inside); the strip takes the first free spot of: above the selection, on top of the bar when
-    /// the bar went above, inside the selection, under the bar, on top of the bar.
-    pub fn tools(s: &Rect, bar: Size, strip: Size, bounds: &Rect, gap: f64) -> (Point, Point) {
-        let bar = Rect::at(Self::bar_origin(s, bar, bounds, 8.0), bar);
-        let x = Self::strip_origin(s, strip, bounds, gap).x;
-        let on_top = bar.min_y() - gap - strip.h;
-        let mut ys = vec![s.min_y() - gap - strip.h];
-        if bar.max_y() <= s.min_y() {
-            ys.push(on_top);
-        }
-        ys.extend([s.min_y() + gap, bar.max_y() + gap, on_top]);
-        let free = ys.into_iter().find(|y| {
-            let r = Rect::new(x, *y, strip.w, strip.h);
-            r.min_y() >= bounds.min_y() + 4.0 && r.max_y() <= bounds.max_y() - 4.0 && !r.intersects(&bar)
-        });
-        // A screen too small for both keeps the old spot inside the selection
-        (bar.origin(), Point::new(x, free.unwrap_or(s.min_y() + gap)))
-    }
-
-    /// Where the round buttons go: under the selection, else above it, else inside along the bottom.
-    pub fn bar_origin(s: &Rect, bar: Size, bounds: &Rect, gap: f64) -> Point {
-        let x = (s.mid_x() - bar.w / 2.0).max(bounds.min_x() + 8.0).min(bounds.max_x() - bar.w - 8.0);
-        if s.max_y() + gap + bar.h <= bounds.max_y() - 8.0 {
-            return Point::new(x, s.max_y() + gap);
-        }
-        if s.min_y() - gap - bar.h >= bounds.min_y() + 8.0 {
-            return Point::new(x, s.min_y() - gap - bar.h);
-        }
-        Point::new(x, s.max_y() - gap - bar.h)
-    }
-}
-
-/// The row under the selection: the size on the left, then one wide Screenshot button with the small
-/// screencast and GIF circles beside it, the pin, and settings on the right corner.
-/// Positions are left edges, in points from the bar's left.
-pub struct BarLayout;
-
-impl BarLayout {
-    pub const WHITE: f64 = 48.0;
-    pub const PRIME: f64 = 56.0;
-    pub const SMALL: f64 = 44.0;
-    pub const GHOST: f64 = 40.0;
-    /// The Screenshot button: as tall as `PRIME`, wide enough for its word and the Return key.
-    pub const WIDE: f64 = 200.0;
-    pub const GAP: f64 = 10.0;
-    /// Room for the shadow around the buttons.
-    pub const PAD: f64 = 6.0;
-    /// Room kept at the left for the size label.
-    pub const LABEL: f64 = 150.0;
-    const GROUP: f64 = Self::WIDE + Self::GAP + Self::SMALL + Self::GAP + Self::SMALL;
-    /// Narrowest bar in which nothing overlaps.
-    pub const MIN_WIDTH: f64 = Self::LABEL + Self::GAP + Self::GROUP + 8.0 + Self::GHOST + Self::GAP + Self::WHITE;
-
-    /// As wide as the selection, never narrower than `MIN_WIDTH` or wider than the screen.
-    pub fn width(selection: &Rect, bounds: &Rect) -> f64 {
-        selection.w.max(Self::MIN_WIDTH).min(bounds.w - 16.0 - 2.0 * Self::PAD).max(Self::MIN_WIDTH)
-    }
-
-    /// Left edges of the size label, screenshot, screencast, GIF, pin, settings.
-    /// The group is centred, but never closer to the size label than one gap.
-    pub fn slots(width: f64) -> [f64; 6] {
-        let start = (Self::LABEL + Self::GAP).max(((width - Self::GROUP) / 2.0).round());
-        [
-            0.0,
-            start,
-            start + Self::WIDE + Self::GAP,
-            start + Self::WIDE + Self::SMALL + 2.0 * Self::GAP,
-            start + Self::GROUP + 8.0,
-            width - Self::WHITE,
-        ]
-    }
 }
 
 #[cfg(test)]
@@ -336,75 +249,16 @@ mod tests {
     fn selection_math_matches_the_mac() {
         assert_eq!(SelectionMath::rect(p(300.0, 200.0), p(100.0, 50.0), &SCREEN), r(100.0, 50.0, 200.0, 150.0));
         assert_eq!(SelectionMath::rect(p(900.0, 500.0), p(1200.0, 900.0), &SCREEN), r(900.0, 500.0, 100.0, 100.0));
-        assert_eq!(SelectionMath::handle(p(103.0, 98.0), &SEL), Some(Handle::TopLeft));
-        assert_eq!(SelectionMath::handle(p(200.0, 200.0), &SEL), Some(Handle::Bottom));
-        assert_eq!(SelectionMath::handle(p(200.0, 150.0), &SEL), None);
+        assert_eq!(SelectionMath::handle(p(103.0, 98.0), &SEL, true), Some(Handle::TopLeft));
+        assert_eq!(SelectionMath::handle(p(200.0, 200.0), &SEL, true), Some(Handle::Bottom));
+        assert_eq!(SelectionMath::handle(p(200.0, 150.0), &SEL, true), None);
+        assert_eq!(SelectionMath::handle(p(130.0, 204.0), &SEL, true), Some(Handle::Bottom), "all of the side is a grip");
+        assert_eq!(SelectionMath::handle(p(130.0, 204.0), &SEL, false), None, "but not with a tool");
+        assert_eq!(SelectionMath::handle(p(103.0, 98.0), &SEL, false), Some(Handle::TopLeft));
         assert_eq!(SelectionMath::resize(&SEL, Handle::Right, p(350.0, 999.0), &SCREEN), r(100.0, 100.0, 250.0, 100.0));
         assert_eq!(SelectionMath::resize(&SEL, Handle::Left, p(400.0, 0.0), &SCREEN), r(300.0, 100.0, 100.0, 100.0));
         assert_eq!(SelectionMath::move_by(&SEL, 2000.0, -500.0, &SCREEN), r(800.0, 0.0, 200.0, 100.0));
         assert_eq!(SelectionMath::pixel_rect(&r(10.3, 5.6, 100.4, 50.2), 2.0), r(21.0, 11.0, 200.0, 101.0));
-    }
-
-    #[test]
-    fn bar_goes_under_above_or_inside() {
-        let bar = Size::new(300.0, 44.0);
-        assert_eq!(SelectionMath::bar_origin(&SEL, bar, &SCREEN, 16.0).y, 216.0);
-        assert_eq!(SelectionMath::bar_origin(&r(0.0, 500.0, 1000.0, 100.0), bar, &SCREEN, 16.0).y, 440.0);
-        assert_eq!(SelectionMath::bar_origin(&SCREEN, bar, &SCREEN, 16.0).y, 540.0);
-    }
-
-    #[test]
-    fn bar_layout_matches_the_mac() {
-        assert_eq!(BarLayout::slots(600.0), [0.0, 160.0, 370.0, 424.0, 476.0, 552.0]);
-        assert_eq!(BarLayout::slots(1000.0)[1], 346.0);
-        assert_eq!(BarLayout::width(&r(0.0, 0.0, 120.0, 80.0), &SCREEN), BarLayout::MIN_WIDTH);
-        assert_eq!(BarLayout::width(&SEL.inset(-200.0, 0.0), &SCREEN), 600.0);
-        assert_eq!(BarLayout::width(&SCREEN, &SCREEN), SCREEN.w - 28.0);
-        let narrow = BarLayout::slots(BarLayout::MIN_WIDTH);
-        assert!(narrow[0] + BarLayout::LABEL < narrow[1] && narrow[4] + BarLayout::GHOST <= narrow[5]);
-        assert_eq!(BarLayout::MIN_WIDTH, 574.0);
-    }
-
-    #[test]
-    fn buttons_and_tools_never_overlap_and_stay_on_screen() {
-        let screen = r(0.0, 0.0, 1512.0, 982.0);
-        let bar_h = BarLayout::PRIME + 2.0 * BarLayout::PAD;
-        let strip = Size::new(430.0, 40.0);
-        let mut clashes = Vec::new();
-        for y in (0..=960).step_by(20) {
-            for h in [20, 60, 120, 300, 600, 982] {
-                if (y + h) as f64 > screen.max_y() {
-                    continue;
-                }
-                for x in [0, 300, 900] {
-                    for w in [40, 400, 1512] {
-                        if (x + w) as f64 > screen.max_x() {
-                            continue;
-                        }
-                        let s = r(x as f64, y as f64, w as f64, h as f64);
-                        let bar_w = BarLayout::width(&s, &screen) + 2.0 * BarLayout::PAD;
-                        let (b, t) = SelectionMath::tools(&s, Size::new(bar_w, bar_h), strip, &screen, 10.0);
-                        let bar = Rect::at(b, Size::new(bar_w, bar_h));
-                        let st = Rect::at(t, strip);
-                        let inside = |q: &Rect| q.intersection(&screen) == *q;
-                        if bar.intersects(&st) || !inside(&bar) || !inside(&st) {
-                            clashes.push(s);
-                        }
-                    }
-                }
-            }
-        }
-        assert!(clashes.is_empty(), "first clash {:?} of {}", clashes.first(), clashes.len());
-    }
-
-    #[test]
-    fn tool_strip_places_like_the_mac() {
-        let strip = Size::new(430.0, 40.0);
-        let at = |s: Rect| SelectionMath::strip_origin(&s, strip, &SCREEN, 10.0);
-        assert_eq!(at(r(244.0, 166.0, 524.0, 274.0)), p(244.0, 116.0));
-        assert_eq!(at(r(330.0, 230.0, 300.0, 140.0)), p(265.0, 180.0));
-        assert_eq!(at(r(0.0, 20.0, 1000.0, 500.0)), p(8.0, 30.0));
-        assert_eq!(at(r(900.0, 300.0, 100.0, 100.0)).x, 562.0);
     }
 
     #[test]

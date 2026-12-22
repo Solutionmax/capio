@@ -1,395 +1,436 @@
-//! Mirrors `ReadyBar` in Capio/ReadyBar.swift: the dark bar under the selection before a screencast or GIF: what
-//! will be recorded, the countdown, Cancel and Record. GTK widgets styled by `style::CSS`; glyphs drawn by `icons`.
-use crate::core::recording_choices::countdown;
+//! Mirrors Capio/ReadyBar.swift: the sources of a video or GIF in the bar. What is on, how loud it is, and an arrow for
+//! which one. The recording uses the same buttons.
+use super::canvas_drawing::Scene;
+use super::glass::{self, Glyph, color_of, melt};
 use super::icons::{self, Icon};
-use super::ready::Model;
 use crate::core::annotation::Rgba;
+use crate::core::geometry::Rect;
 use crate::core::history::CaptureKind;
 use crate::core::recording_choices::{MicChoice, SystemAudio};
+use crate::record::webcam::Camera;
 use gtk::prelude::*;
-use gtk::{gio, glib};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-const BACKGROUND: Rgba = Rgba::hex(0x1F2024);
-const ORANGE: Rgba = Rgba::hex(0xFF9F0A);
-pub const MIC_GREEN: Rgba = Rgba::hex(0x30D158);
-const COMPUTER_BLUE: Rgba = Rgba::new(0x7D as f64 / 255.0, 0xA8 as f64 / 255.0, 1.0, 1.0);
-const WHITE: Rgba = Rgba::gray(1.0, 1.0);
+const CSS: &str = r#"
+.capio-hud .chip { border-radius: 20px; transition: background-color 240ms ease-out; }
+.capio-hud .chip.on { background-color: rgba(255,255,255,0.12); }
+.chip button.capio-btn { padding: 0 11px; min-width: 18px; }
+.chip button.capio-btn.has-face { padding: 0 6px; min-width: 28px; }
+.chip button.capio-btn.arrow { padding: 0; min-width: 28px; }
+.chip button.capio-btn.wait { padding: 0 14px 0 11px; }
+.chip button.arrow .glyph { opacity: 0.75; }
+.chip .off { opacity: 0.55; }
+.capio-hud .levels { color: @accent_lit; }
+.chip .mark { color: @record; transform: translate(8px, 4px); }
+.chip .has-face .mark { transform: translate(3px, 4px); }
+popover.capio-menu { background: none; }
+popover.capio-menu > contents {
+  background: linear-gradient(@hud_top, @hud_low); color: @hud_ink; border: none; border-radius: 16px; padding: 6px;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,0.13), 0 0 0 1px rgba(0,0,0,0.42), 0 8px 22px rgba(0,0,0,0.36);
+}
+popover.capio-menu button {
+  all: unset; min-height: 32px; min-width: 190px; padding: 0 12px 0 8px; border-radius: 10px; font-size: 14px; font-weight: 500;
+}
+popover.capio-menu button:hover, popover.capio-menu button:focus-visible { background: @accent; color: white; }
+"#;
 
-/// What the buttons do; set by the ready step.
-pub struct Actions {
-    pub set_mic: Rc<dyn Fn(MicChoice)>,
-    pub toggle_mic: Rc<dyn Fn()>,
-    pub toggle_computer: Rc<dyn Fn()>,
-    pub toggle_camera: Rc<dyn Fn()>,
-    /// A camera by name (and on), or None for no camera.
-    pub choose_camera: Rc<dyn Fn(Option<String>)>,
-    /// The name of the camera that is on now.
-    pub camera_now: Rc<dyn Fn() -> Option<String>>,
-    pub cycle_countdown: Rc<dyn Fn()>,
-    pub cancel: Rc<dyn Fn()>,
-    pub start: Rc<dyn Fn()>,
+pub type Run = Rc<dyn Fn()>;
+/// Opens a menu above this button.
+pub type Choose = Rc<dyn Fn(&gtk::Button)>;
+
+pub fn load() {
+    thread_local! {
+        static LOADED: Cell<bool> = const { Cell::new(false) };
+    }
+    glass::load();
+    if !LOADED.with(|l| l.replace(true)) {
+        crate::ui::style::add(CSS);
+    }
 }
 
-/// A glyph in a drawing area, optionally slashed like the Mac's "slash" symbols.
-#[derive(Clone)]
-struct Glyph {
-    area: gtk::DrawingArea,
-    state: Rc<Cell<(Icon, Rgba, bool)>>,
+/// What a video or GIF is set up with (`ReadyModel` on the Mac).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Model {
+    pub kind: CaptureKind,
+    pub mic: MicChoice,
+    /// Off for this recording only; the choice stays.
+    pub mic_muted: bool,
+    /// What is wrong; None when all is well.
+    pub mic_note: Option<String>,
+    pub computer: SystemAudio,
+    pub computer_muted: bool,
+    pub computer_note: Option<String>,
+    pub cam_note: Option<String>,
+    pub countdown: u32,
 }
 
-impl Glyph {
-    fn new(icon: Icon, size: f64, color: Rgba) -> Glyph {
-        let area = gtk::DrawingArea::new();
-        area.set_content_width(size.ceil() as i32);
-        area.set_content_height(size.ceil() as i32);
-        area.set_valign(gtk::Align::Center);
-        area.set_can_target(false);
-        let state = Rc::new(Cell::new((icon, color, false)));
-        let s = state.clone();
-        area.set_draw_func(move |_, cr, _, _| {
-            let (icon, color, slash) = s.get();
-            icons::draw(cr, icon, 0.0, 0.0, size, color, color);
-            if slash {
-                icons::draw_slash(cr, 0.0, 0.0, size, color, BACKGROUND);
-            }
-        });
-        Glyph { area, state }
+impl Model {
+    pub fn mic_on(&self) -> bool {
+        self.mic.is_on() && !self.mic_muted
     }
 
-    fn set(&self, icon: Icon, color: Rgba, slash: bool) {
-        if self.state.get() != (icon, color, slash) {
-            self.state.set((icon, color, slash));
-            self.area.queue_draw();
+    pub fn computer_on(&self) -> bool {
+        self.computer != SystemAudio::Off && !self.computer_muted
+    }
+}
+
+pub struct Actions {
+    pub toggle_mic: Run,
+    pub toggle_computer: Run,
+    pub toggle_camera: Run,
+    pub choose_mic: Choose,
+    pub choose_computer: Choose,
+    pub choose_camera: Choose,
+    pub choose_countdown: Choose,
+}
+
+/// Microphone, computer sound, camera and countdown. A GIF only has the countdown.
+pub struct Sources {
+    pub widget: gtk::Box,
+    pub mic: SoundChip,
+    computer: SoundChip,
+    camera: CameraChip,
+    wait: gtk::Button,
+    title: gtk::Label,
+}
+
+impl Sources {
+    pub fn new(kind: CaptureKind, a: &Actions) -> Sources {
+        load();
+        let widget = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let mic = SoundChip::new("Microphone", Icon::Mic, true, &a.toggle_mic, Some(&a.choose_mic));
+        let computer = SoundChip::new("Computer sound", Icon::Speaker, false, &a.toggle_computer, Some(&a.choose_computer));
+        let camera = CameraChip::new(&a.toggle_camera, Some(&a.choose_camera));
+        if kind != CaptureKind::Gif {
+            for (i, chip) in [&mic.chip, &computer.chip, &camera.chip].into_iter().enumerate() {
+                melt(&chip.widget, i);
+                widget.append(&chip.widget);
+            }
+        }
+        let (row, title) = (gtk::Box::new(gtk::Orientation::Horizontal, 7), gtk::Label::new(None));
+        row.append(&Glyph::new(Icon::Timer, 20.0).area);
+        row.append(&title);
+        let wait = glass::button(&row, "Countdown");
+        wait.add_css_class("wait");
+        let choose = a.choose_countdown.clone();
+        wait.connect_clicked(move |b| choose(b));
+        let chip = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        chip.add_css_class("chip");
+        chip.add_css_class("on");
+        chip.append(&wait);
+        melt(&chip, 3);
+        widget.append(&chip);
+        Sources { widget, mic, computer, camera, wait, title }
+    }
+
+    pub fn show(&self, m: &Model, camera: Option<Rc<Camera>>) {
+        self.mic.show(m.mic_on(), m.mic_note.as_deref());
+        self.computer.show(m.computer_on(), m.computer_note.as_deref());
+        self.camera.show(camera, m.cam_note.as_deref());
+        self.title.set_text(&crate::core::recording_choices::countdown::title(m.countdown));
+        let words = if m.countdown == 0 { "Countdown, off".to_string() } else { format!("Countdown, {} seconds", m.countdown) };
+        self.wait.update_property(&[gtk::accessible::Property::Label(&words)]);
+    }
+}
+
+/// One source: press for on or off, the arrow next to it chooses which one. On is a light patch, off has none.
+pub struct Chip {
+    pub widget: gtk::Box,
+    button: gtk::Button,
+    mark: gtk::DrawingArea,
+    name: &'static str,
+}
+
+impl Chip {
+    fn new(name: &'static str, label: &impl IsA<gtk::Widget>, toggle: &Run, choose: Option<&Choose>) -> Chip {
+        load();
+        let (widget, child) = (gtk::Box::new(gtk::Orientation::Horizontal, 0), gtk::Overlay::new());
+        widget.add_css_class("chip");
+        child.set_child(Some(label));
+        let mark = mark();
+        child.add_overlay(&mark);
+        let button = glass::button(&child, name);
+        let run = toggle.clone();
+        button.connect_clicked(move |_| run());
+        widget.append(&button);
+        if let Some(choose) = choose {
+            let glyph = Glyph::new(Icon::Chevron, 14.0).area;
+            glyph.add_css_class("glyph");
+            let arrow = glass::button(&glyph, &format!("Choose {}", name.to_lowercase()));
+            arrow.add_css_class("arrow");
+            let choose = choose.clone();
+            arrow.connect_clicked(move |b| choose(b));
+            widget.append(&arrow);
+        }
+        Chip { widget, button, mark, name }
+    }
+
+    /// `note`: what is wrong with it, shown as the tip and as a small mark.
+    fn show(&self, is_on: bool, note: Option<&str>) {
+        let state = format!("{} is {}", self.name, if is_on { "on" } else { "off" });
+        self.button.set_tooltip_text(Some(note.unwrap_or(&state)));
+        self.button.update_property(&[gtk::accessible::Property::Label(self.name)]);
+        let pressed = if is_on { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
+        self.button.update_state(&[gtk::accessible::State::Pressed(pressed)]);
+        self.mark.set_visible(note.is_some());
+        if is_on {
+            self.widget.add_css_class("on");
+        } else {
+            self.widget.remove_css_class("on");
         }
     }
 }
 
-/// Four bars that light up with the sound (`LevelMeter` in RecordingBar.swift).
-#[derive(Clone)]
-struct Meter {
-    area: gtk::DrawingArea,
-    level: Rc<Cell<f32>>,
+/// A red dot with an exclamation mark in the top right corner.
+fn mark() -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::new();
+    area.add_css_class("mark");
+    area.set_size_request(12, 16); // its margins count in this
+    area.set_halign(gtk::Align::End);
+    area.set_valign(gtk::Align::Start);
+    area.set_can_target(false);
+    area.set_draw_func(|a, cr, w, h| {
+        cr.translate(f64::from(w - 12), f64::from(h - 12));
+        let c = color_of(a);
+        cr.arc(6.0, 6.0, 5.5, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(c.r, c.g, c.b, c.a);
+        let _ = cr.fill();
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        icons::rounded(cr, 5.2, 2.8, 1.6, 4.0, 0.8);
+        let _ = cr.fill();
+        cr.arc(6.0, 8.7, 0.95, 0.0, std::f64::consts::TAU);
+        let _ = cr.fill();
+    });
+    area
+}
+
+/// A source you hear: its glyph, with the level in front of it when it is on.
+pub struct SoundChip {
+    pub chip: Chip,
+    glyph: Glyph,
+    icon: Icon,
+    meter: Option<Meter>,
+}
+
+impl SoundChip {
+    pub fn new(name: &'static str, icon: Icon, has_meter: bool, toggle: &Run, choose: Option<&Choose>) -> SoundChip {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let meter = has_meter.then(Meter::new);
+        if let Some(m) = &meter {
+            row.append(&m.area);
+        }
+        let glyph = Glyph::new(icon, 20.0);
+        row.append(&glyph.area);
+        SoundChip { chip: Chip::new(name, &row, toggle, choose), glyph, icon, meter }
+    }
+
+    pub fn show(&self, is_on: bool, note: Option<&str>) {
+        self.chip.show(is_on, note);
+        self.glyph.set(self.icon, !is_on);
+        dim(&self.glyph.area, !is_on);
+        if let Some(m) = &self.meter {
+            m.area.set_visible(is_on);
+        }
+    }
+
+    pub fn hear(&self, level: f32) {
+        if let Some(m) = &self.meter {
+            m.hear(level);
+        }
+    }
+}
+
+fn dim(w: &impl IsA<gtk::Widget>, on: bool) {
+    if on {
+        w.add_css_class("off");
+    } else {
+        w.remove_css_class("off");
+    }
+}
+
+/// The camera, with a small live picture of it in the button when it is on.
+pub struct CameraChip {
+    pub chip: Chip,
+    glyph: Glyph,
+    face: Scene,
+    camera: Rc<RefCell<Option<Rc<Camera>>>>,
+}
+
+const FACE: f64 = 28.0;
+
+impl CameraChip {
+    pub fn new(toggle: &Run, choose: Option<&Choose>) -> CameraChip {
+        let (row, glyph, face) = (gtk::Box::new(gtk::Orientation::Horizontal, 0), Glyph::new(Icon::Person, 20.0), Scene::new());
+        face.set_size_request(FACE as i32, FACE as i32);
+        face.set_valign(gtk::Align::Center);
+        face.set_can_target(false);
+        let camera: Rc<RefCell<Option<Rc<Camera>>>> = Rc::default();
+        let shown = camera.clone();
+        face.set_draw(move |s| {
+            let r = Rect::new(0.0, 0.0, FACE, FACE);
+            if let Some(c) = shown.borrow().as_ref() {
+                c.draw(s, &r, FACE / 2.0);
+            }
+            let ring = gtk::gsk::RoundedRect::from_rect(super::canvas_drawing::graphene(&r), (FACE / 2.0) as f32);
+            s.append_border(&ring, &[1.5; 4], &[gtk::gdk::RGBA::new(1.0, 1.0, 1.0, 0.9); 4]);
+        });
+        row.append(&glyph.area);
+        row.append(&face);
+        let chip = CameraChip { chip: Chip::new("Camera", &row, toggle, choose), glyph, face, camera };
+        chip.show(None, None);
+        chip
+    }
+
+    pub fn show(&self, camera: Option<Rc<Camera>>, note: Option<&str>) {
+        let is_on = camera.is_some();
+        self.chip.show(is_on, note);
+        self.glyph.set(Icon::Person, !is_on);
+        dim(&self.glyph.area, !is_on);
+        self.glyph.area.set_visible(!is_on);
+        self.face.set_visible(is_on);
+        if is_on {
+            self.chip.button.add_css_class("has-face");
+        } else {
+            self.chip.button.remove_css_class("has-face");
+        }
+        let is_same = match (&camera, self.camera.borrow().as_ref()) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if is_same {
+            return;
+        }
+        if let Some(c) = &camera {
+            c.watch(&self.face);
+        }
+        self.camera.replace(camera);
+        self.face.queue_draw();
+    }
+}
+
+/// Five bars that go up and down with a voice, the middle one most.
+pub struct Meter {
+    pub area: gtk::DrawingArea,
+    level: Rc<Cell<f64>>,
+}
+
+/// How high a bar is, from 0 to 1.
+fn bar_height(i: usize, level: f64) -> f64 {
+    let v = (level * 1.5 - (i as f64 - 2.0).abs() * 0.24).clamp(0.0, 1.0);
+    0.17 + 0.83 * v
 }
 
 impl Meter {
-    fn new(color: Rgba) -> Meter {
-        let area = gtk::DrawingArea::new();
-        area.set_content_width(4 * 3 + 3 * 2);
-        area.set_content_height(14);
-        area.set_valign(gtk::Align::Center);
-        let level = Rc::new(Cell::new(0.0f32));
+    pub fn new() -> Meter {
+        let level = Rc::new(Cell::new(0.0));
         let l = level.clone();
-        area.set_draw_func(move |_, cr, _, h| {
-            for i in 0..4 {
-                let bar_h = f64::from(5 + i * 3);
-                let lit = (i as f32) / 4.0 < l.get();
-                let c = if lit { color } else { Rgba::gray(1.0, 0.25) };
-                icons::rounded(cr, f64::from(i * 5), f64::from(h) - bar_h, 3.0, bar_h, 1.5);
-                cr.set_source_rgba(c.r, c.g, c.b, c.a);
-                let _ = cr.fill();
-            }
-        });
+        let area = bars(5, 18.0, move |i| bar_height(i, l.get()));
         Meter { area, level }
     }
 
-    fn set(&self, level: f32) {
-        if (self.level.get() - level).abs() > 0.01 {
-            self.level.set(level);
+    /// Called about 30 times a second; the levels come ten times a second, so it runs after them.
+    pub fn hear(&self, level: f32) {
+        let now = self.level.get();
+        let next = now + (f64::from(level) - now) * 0.45;
+        if (self.level.replace(next) - next).abs() > 0.004 {
             self.area.queue_draw();
         }
     }
 }
 
-pub struct ReadyBar {
-    /// The bar with the Mac's outer padding (top 6, sides 14, bottom 22), as placed in the overlay.
-    pub widget: gtk::Widget,
-    kind: CaptureKind,
-    mic_button: gtk::Button,
-    mic_glyph: Glyph,
-    mic_name: gtk::Label,
-    mic_meter: Meter,
-    computer: Vec<gtk::Widget>,
-    computer_button: gtk::Button,
-    computer_glyph: Glyph,
-    computer_meter: Meter,
-    cam_button: gtk::Button,
-    cam_glyph: Glyph,
-    estimate: gtk::Label,
-    chip: gtk::Label,
-}
-
-fn button(class: &str, child: &impl IsA<gtk::Widget>, tip: &str, run: Rc<dyn Fn()>) -> gtk::Button {
-    let b = gtk::Button::new();
-    b.add_css_class(class);
-    b.set_child(Some(child));
-    b.set_tooltip_text(Some(tip));
-    // The keys stay with the overlay (Return, Esc, arrows), also after a click here.
-    b.set_focusable(false);
-    b.set_focus_on_click(false);
-    b.set_valign(gtk::Align::Center);
-    b.connect_clicked(move |_| run());
-    b
-}
-
-fn label(text: &str, class: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    l.add_css_class(class);
-    l
-}
-
-fn separator() -> gtk::Widget {
-    let s = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    s.add_css_class("sep");
-    s.set_valign(gtk::Align::Center);
-    s.upcast()
-}
-
-impl ReadyBar {
-    pub fn new(model: &Model, actions: Actions) -> ReadyBar {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row.add_css_class("capio-ready");
-        let mic_glyph = Glyph::new(Icon::Mic, 16.0, WHITE);
-        let mic_button = button("icon-button", &mic_glyph.area, "", actions.toggle_mic.clone());
-        let mic_name = label(&model.mic_name, "mic-name");
-        mic_name.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        mic_name.set_max_width_chars(22);
-        mic_name.set_xalign(0.0);
-        let chooser_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        chooser_row.append(&mic_name);
-        chooser_row.append(&Glyph::new(Icon::UpDown, 9.0, Rgba::gray(1.0, 0.85 * 0.7)).area);
-        let chooser = gtk::Button::new();
-        chooser.add_css_class("mic-chooser");
-        chooser.set_child(Some(&chooser_row));
-        chooser.set_tooltip_text(Some("Choose the microphone"));
-        chooser.set_focusable(false);
-        let set_mic = actions.set_mic.clone();
-        chooser.connect_clicked(move |b| mic_menu(b, set_mic.clone()));
-        let mic_meter = Meter::new(MIC_GREEN);
-        let computer_glyph = Glyph::new(Icon::Speaker, 16.0, WHITE);
-        let computer_button = button("icon-button", &computer_glyph.area, "", actions.toggle_computer.clone());
-        let computer_meter = Meter::new(COMPUTER_BLUE);
-        let cam_glyph = Glyph::new(Icon::Video, 16.0, WHITE);
-        let cam_button = button("icon-button", &cam_glyph.area, "", actions.toggle_camera.clone());
-        let cam_chooser = gtk::Button::new();
-        cam_chooser.add_css_class("mic-chooser");
-        cam_chooser.set_child(Some(&Glyph::new(Icon::UpDown, 9.0, Rgba::gray(1.0, 0.85 * 0.7)).area));
-        cam_chooser.set_tooltip_text(Some("Choose the camera"));
-        cam_chooser.set_focusable(false);
-        cam_chooser.set_valign(gtk::Align::Center);
-        let (choose_camera, camera_now) = (actions.choose_camera.clone(), actions.camera_now.clone());
-        cam_chooser.connect_clicked(move |b| camera_menu(b, camera_now(), choose_camera.clone()));
-        let estimate = label("", "estimate");
-        estimate.set_tooltip_text(Some("About this much a minute, for this area and your settings"));
-        let computer_sep = separator();
-        let mut computer: Vec<gtk::Widget> = Vec::new();
-        if model.kind == CaptureKind::Gif {
-            let tag = label("GIF", "gif-tag");
-            tag.set_valign(gtk::Align::Center);
-            row.append(&tag);
-            row.append(&label("No sound in a GIF", "no-sound"));
-        } else {
-            // The chooser hugs the mic icon (the Mac pulls it 8 closer than the row spacing).
-            let mic = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            mic.append(&mic_button);
-            mic.append(&chooser);
-            row.append(&mic);
-            row.append(&mic_meter.area);
-            row.append(&separator());
-            let pair = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            pair.append(&computer_button);
-            pair.append(&computer_meter.area);
-            row.append(&pair);
-            row.append(&computer_sep);
-            computer = vec![pair.upcast(), computer_sep];
-            let cam = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-            cam.append(&cam_button);
-            cam.append(&cam_chooser);
-            row.append(&cam);
-            row.append(&estimate);
+/// Round bars next to each other in the light accent, `height` says how high each is now.
+pub fn bars(count: usize, high: f64, height: impl Fn(usize) -> f64 + 'static) -> gtk::DrawingArea {
+    const WIDTH: f64 = 3.0;
+    const STEP: f64 = 5.5;
+    let area = gtk::DrawingArea::new();
+    area.add_css_class("levels");
+    area.set_size_request((count as f64 * STEP - (STEP - WIDTH)).ceil() as i32, high as i32);
+    area.set_valign(gtk::Align::Center);
+    area.set_can_target(false);
+    area.set_draw_func(move |a, cr, _, _| {
+        let c: Rgba = color_of(a);
+        cr.set_source_rgba(c.r, c.g, c.b, c.a);
+        for i in 0..count {
+            let h = (high * height(i)).max(WIDTH);
+            icons::rounded(cr, i as f64 * STEP, (high - h) / 2.0, WIDTH, h, WIDTH / 2.0);
+            let _ = cr.fill();
         }
-        let chip = label("", "chip-title");
-        let chip_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        chip_row.append(&Glyph::new(Icon::Timer, 14.0, WHITE).area);
-        chip_row.append(&chip);
-        row.append(&button(
-            "chip",
-            &chip_row,
-            "Countdown before the start: click for Off, 3, 5 or 10 seconds",
-            actions.cycle_countdown.clone(),
-        ));
-        let cancel = button("cancel", &gtk::Label::new(Some("Cancel")), "Back to the selection (Esc)", actions.cancel.clone());
-        cancel.set_margin_start(14);
-        row.append(&cancel);
-        row.append(&go_button(model.kind, actions.start.clone()));
-        row.set_margin_top(6);
-        row.set_margin_start(14);
-        row.set_margin_end(14);
-        row.set_margin_bottom(22);
-        let bar = ReadyBar {
-            widget: row.upcast(),
-            kind: model.kind,
-            mic_button,
-            mic_glyph,
-            mic_name,
-            mic_meter,
-            computer,
-            computer_button,
-            computer_glyph,
-            computer_meter,
-            cam_button,
-            cam_glyph,
-            estimate,
-            chip,
-        };
-        bar.show(model);
-        bar
-    }
+    });
+    area
+}
 
-    /// Everything but the levels, from the model.
-    pub fn show(&self, m: &Model) {
-        self.chip.set_text(&countdown::title(m.countdown));
-        if self.kind == CaptureKind::Gif {
-            return;
+/// One line of a menu: what it says, whether it is what is picked, and what it does.
+pub struct Line {
+    title: String,
+    is_on: bool,
+    run: Run,
+}
+
+impl Line {
+    pub fn new(title: impl Into<String>, is_on: bool, run: impl Fn() + 'static) -> Line {
+        Line { title: title.into(), is_on, run: Rc::new(run) }
+    }
+}
+
+/// A menu of the bar: dark like the bar, above the button it belongs to, a check in front of what is picked.
+pub fn open_menu(above: &gtk::Button, lines: Vec<Line>) {
+    if !above.is_mapped() {
+        return; // what is in it took a while to find, and the bar is gone or shows something else
+    }
+    let (menu, column) = (gtk::Popover::new(), gtk::Box::new(gtk::Orientation::Vertical, 0));
+    menu.add_css_class("capio-menu");
+    menu.set_has_arrow(false);
+    menu.set_position(gtk::PositionType::Top);
+    menu.set_offset(0, -10);
+    let mut first = None;
+    for line in lines {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let check = Glyph::new(Icon::Check, 16.0).area;
+        check.set_opacity(if line.is_on { 1.0 } else { 0.0 });
+        let title = gtk::Label::new(Some(&line.title));
+        title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        title.set_max_width_chars(34);
+        row.append(&check);
+        row.append(&title);
+        let b = gtk::Button::new();
+        b.set_child(Some(&row));
+        let checked = if line.is_on { gtk::AccessibleTristate::True } else { gtk::AccessibleTristate::False };
+        b.update_state(&[gtk::accessible::State::Pressed(checked)]);
+        b.update_property(&[gtk::accessible::Property::Label(&line.title)]);
+        let (m, run) = (menu.downgrade(), line.run);
+        b.connect_clicked(move |_| {
+            if let Some(m) = m.upgrade() {
+                m.popdown();
+            }
+            run();
+        });
+        column.append(&b);
+        if line.is_on || first.is_none() {
+            first = Some(b);
         }
-        let mic_on = m.mic != MicChoice::Off;
-        self.mic_glyph.set(Icon::Mic, WHITE, !mic_on || m.mic_muted);
-        self.mic_button.set_tooltip_text(Some(mic_help(mic_on, m.mic_muted)));
-        self.mic_name.set_text(&m.mic_name);
-        self.mic_meter.area.set_visible(mic_on);
-        let has_computer = m.computer_mode != SystemAudio::Off;
-        self.computer.iter().for_each(|w| w.set_visible(has_computer));
-        let computer_color = if m.computer_note.is_some() { ORANGE } else { WHITE };
-        self.computer_glyph.set(Icon::Speaker, computer_color, !m.computer_on);
-        self.computer_meter.area.set_visible(m.computer_on && m.computer_note.is_none());
-        let computer_tip = m.computer_note.as_deref().unwrap_or(if m.computer_on {
-            "Computer audio on, click to mute"
-        } else {
-            "Computer audio muted, click to turn it on"
-        });
-        self.computer_button.set_tooltip_text(Some(computer_tip));
-        let cam_color = match (m.cam_on, m.cam_note.is_some()) {
-            (true, _) => MIC_GREEN,
-            (false, true) => ORANGE,
-            (false, false) => WHITE,
-        };
-        self.cam_glyph.set(Icon::Video, cam_color, !m.cam_on);
-        let cam_tip = m.cam_note.as_deref().unwrap_or(if m.cam_on {
-            "Webcam on, click to hide it"
-        } else {
-            "Webcam off, click to show it"
-        });
-        self.cam_button.set_tooltip_text(Some(cam_tip));
-        self.estimate.set_text(&format!("≈ {} MB/min", m.megabytes_per_minute));
     }
-
-    pub fn show_levels(&self, mic: f32, computer: f32) {
-        self.mic_meter.set(mic);
-        self.computer_meter.set(computer);
-    }
-}
-
-fn mic_help(on: bool, muted: bool) -> &'static str {
-    match (on, muted) {
-        (false, _) => "Microphone off, click to turn it on",
-        (true, true) => "Microphone muted, click to turn it on",
-        (true, false) => "Microphone on, click to mute",
-    }
-}
-
-/// The red Record (or Start GIF) capsule: a white dot, the word, and the Return key.
-fn go_button(kind: CaptureKind, start: Rc<dyn Fn()>) -> gtk::Button {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    dot.add_css_class("dot");
-    dot.set_valign(gtk::Align::Center);
-    row.append(&dot);
-    row.append(&gtk::Label::new(Some(if kind == CaptureKind::Gif { "Start GIF" } else { "Record" })));
-    let key = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    key.add_css_class("key");
-    key.set_valign(gtk::Align::Center);
-    let glyph = Glyph::new(Icon::Return, 13.0, WHITE);
-    glyph.area.set_hexpand(true);
-    glyph.area.set_halign(gtk::Align::Center);
-    key.append(&glyph.area);
-    row.append(&key);
-    let tip = if kind == CaptureKind::Gif { "Start the GIF (Return)" } else { "Start recording (Return)" };
-    button("go", &row, tip, start)
-}
-
-/// The device list as a menu under the name: Off, the system default, every microphone.
-fn mic_menu(anchor: &gtk::Button, set_mic: Rc<dyn Fn(MicChoice)>) {
-    let current = super::ready::mic_value(&super::ready::mic_from_prefs(&crate::prefs::get().mic_device));
-    let first = gio::Menu::new();
-    first.append_item(&menu_item("Off", "off"));
-    first.append_item(&menu_item("System default", ""));
-    let devices = gio::Menu::new();
-    for mic in crate::record::audio::mics() {
-        devices.append_item(&menu_item(&mic.name, &mic.id));
-    }
-    let menu = gio::Menu::new();
-    menu.append_section(Some("Microphone"), &first);
-    menu.append_section(None, &devices);
-    let action = gio::SimpleAction::new_stateful("mic", Some(glib::VariantTy::STRING), &current.to_variant());
-    action.connect_activate(move |a, value| {
-        let Some(v) = value.and_then(|v| v.get::<String>()) else { return };
-        a.set_state(&v.to_variant());
-        set_mic(super::ready::mic_from_prefs(&v));
+    menu.set_child(Some(&column));
+    menu.set_parent(above);
+    menu.connect_closed(|m| {
+        let m = m.clone();
+        gtk::glib::idle_add_local_once(move || m.unparent());
     });
-    let group = gio::SimpleActionGroup::new();
-    group.add_action(&action);
-    anchor.insert_action_group("ready", Some(&group));
-    let popover = gtk::PopoverMenu::from_model(Some(&menu));
-    popover.add_css_class("capio-micmenu");
-    popover.set_parent(anchor);
-    popover.connect_closed(|p| {
-        let p = p.clone();
-        glib::idle_add_local_once(move || p.unparent());
-    });
-    popover.popup();
-}
-
-fn menu_item(title: &str, value: &str) -> gio::MenuItem {
-    let item = gio::MenuItem::new(Some(title), None);
-    item.set_action_and_target_value(Some("ready.mic"), Some(&value.to_variant()));
-    item
-}
-
-/// The cameras as a menu at the camera button, then No camera. The one that is on has the mark.
-fn camera_menu(anchor: &gtk::Button, now: Option<String>, choose: Rc<dyn Fn(Option<String>)>) {
-    // No camera is the empty name: a camera always has one.
-    let item = |title: &str, value: &str| {
-        let item = gio::MenuItem::new(Some(title), None);
-        item.set_action_and_target_value(Some("ready.cam"), Some(&value.to_variant()));
-        item
-    };
-    let cameras = gio::Menu::new();
-    for name in crate::record::webcam::camera_names() {
-        // A menu reads "_" as "underline the next letter".
-        cameras.append_item(&item(&name.replace('_', "__"), &name));
+    menu.popup();
+    if let Some(b) = first {
+        b.grab_focus();
     }
-    let none = gio::Menu::new();
-    none.append_item(&item("No camera", ""));
-    let menu = gio::Menu::new();
-    menu.append_section(Some("Camera"), &cameras);
-    menu.append_section(None, &none);
-    let action =
-        gio::SimpleAction::new_stateful("cam", Some(glib::VariantTy::STRING), &now.unwrap_or_default().to_variant());
-    action.connect_activate(move |a, value| {
-        let Some(v) = value.and_then(|v| v.get::<String>()) else { return };
-        a.set_state(&v.to_variant());
-        choose(Some(v).filter(|v| !v.is_empty()));
-    });
-    let group = gio::SimpleActionGroup::new();
-    group.add_action(&action);
-    anchor.insert_action_group("ready", Some(&group));
-    let popover = gtk::PopoverMenu::from_model(Some(&menu));
-    popover.add_css_class("capio-micmenu");
-    popover.set_parent(anchor);
-    popover.connect_closed(|p| {
-        let p = p.clone();
-        glib::idle_add_local_once(move || p.unparent());
-    });
-    popover.popup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_middle_bar_goes_highest() {
+        assert_eq!(bar_height(2, 0.0), 0.17);
+        assert!(bar_height(2, 0.4) > bar_height(1, 0.4) && bar_height(1, 0.4) == bar_height(3, 0.4));
+        assert_eq!(bar_height(0, 1.0), 1.0);
+    }
 }

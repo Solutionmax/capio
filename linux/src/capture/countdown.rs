@@ -1,100 +1,92 @@
-//! Mirrors Capio/Countdown.swift: the circle over the selection. The numbers (choices, the chip, where a running
+//! Mirrors Capio/Countdown.swift: a large number in a dark circle, and a red line that runs round the area once while it
+//! counts, so you see the time without looking at the number. The numbers themselves (choices, words, where a running
 //! countdown is) are in `core::recording_choices::countdown`.
-use super::{render, style};
+use super::canvas_drawing::{graphene, set, strips};
+use super::{icons, style};
 use crate::core::annotation::Rgba;
 use crate::core::geometry::Rect;
+use gtk::prelude::*;
 use gtk::{cairo, pango};
 
-pub const DIAMETER: f64 = 130.0;
-const DIM: Rgba = Rgba::new(20.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0, 0.62);
-const RED: Rgba = Rgba::hex(0xFF3B30);
+const RED: Rgba = Rgba::hex(0xF0372F);
+const DISC: Rgba = Rgba::new(10.0 / 255.0, 20.0 / 255.0, 28.0 / 255.0, 0.62);
 
-/// The big number in a dark circle with a red ring that runs round each second, and the keys under it.
-pub fn draw(cr: &cairo::Context, selection: &Rect, bounds: &Rect, number: u32, progress: f64) {
-    let (cx, cy) = (selection.mid_x(), selection.mid_y());
-    let r = DIAMETER / 2.0;
-    let tau = std::f64::consts::TAU;
-    cr.new_path();
-    cr.arc(cx, cy, r, 0.0, tau);
-    set(cr, DIM);
+/// A running countdown: the number, how far its second is, and how far all of it is (0 to 1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Count {
+    pub number: u32,
+    pub second: f64,
+    pub all: f64,
+}
+
+/// How large and how clear a number is: it comes in large, falls into place and fades at the end of its second.
+fn look(second: f64, moves: bool) -> (f64, f64) {
+    if !moves {
+        return (1.0, 1.0);
+    }
+    let scale = 1.0 + 0.5 * (1.0 - second * 4.0).max(0.0).powi(3);
+    (scale, if second > 0.82 { 1.0 - (second - 0.82) / 0.18 } else { (second * 8.0).min(1.0) })
+}
+
+pub fn draw(s: &gtk::Snapshot, area: &Rect, radius: f64, bounds: &Rect, now: Count, moves: bool) {
+    let r = area.inset(-2.0, -2.0).intersection(&bounds.inset(2.5, 2.5));
+    let corner = (radius + 2.0).min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    for part in strips(&r, 6.0, 6.0 + corner, bounds).1 {
+        draw_line(&s.append_cairo(&graphene(&part)), &r, corner, now.all.clamp(0.0, 1.0));
+    }
+    // It is over: the line is all the way round, the recording starts.
+    if now.number == 0 {
+        return;
+    }
+    // The circle fits in a small area too.
+    let size = (area.w.min(area.h) - 16.0).max(84.0).min(190.0);
+    let place = Rect::new(area.mid_x() - size / 2.0, area.mid_y() - size / 2.0, size, size);
+    let cr = s.append_cairo(&graphene(&place.inset(-size * 0.2, -size * 0.2)));
+    cr.arc(area.mid_x(), area.mid_y(), size / 2.0, 0.0, std::f64::consts::TAU);
+    set(&cr, DISC);
     let _ = cr.fill();
-    cr.arc(cx, cy, r - 2.5, 0.0, tau);
-    set(cr, Rgba::gray(1.0, 0.18));
-    cr.set_line_width(5.0);
-    let _ = cr.stroke();
-    if progress > 0.0 {
-        // From twelve o'clock, clockwise.
-        let start = -std::f64::consts::FRAC_PI_2;
-        cr.new_path();
-        cr.arc(cx, cy, r - 2.5, start, start + tau * progress.min(1.0));
-        set(cr, RED);
-        cr.set_line_cap(cairo::LineCap::Round);
-        let _ = cr.stroke();
-    }
-    let digits = style::layout(cr, &number.to_string(), &style::font(64.0, pango::Weight::Heavy));
+    let (scale, alpha) = look(now.second, moves);
+    let digits = style::layout(&cr, &now.number.to_string(), &style::font(size * 0.59 * scale, pango::Weight::Bold));
     let (w, h) = style::size(&digits);
-    cr.move_to(cx - w / 2.0, cy - h / 2.0);
-    set(cr, Rgba::gray(1.0, 1.0));
-    pangocairo::functions::show_layout(cr, &digits);
-    draw_note(cr, selection, bounds, number, cy + r);
+    cr.move_to(area.mid_x() - w / 2.0, area.mid_y() - h / 2.0);
+    set(&cr, Rgba::gray(1.0, alpha));
+    pangocairo::functions::show_layout(&cr, &digits);
 }
 
-/// "Recording starts in 3 · ⏎ now · Esc cancel", the keys in light caps: under the selection on the dim. Without
-/// room there it goes inside, under the circle, on a dark pill so it reads on any content.
-fn draw_note(cr: &cairo::Context, selection: &Rect, bounds: &Rect, number: u32, circle_bottom: f64) {
-    let text_font = style::font(14.0, pango::Weight::Semibold);
-    let key_font = style::mono(12.0, pango::Weight::Semibold);
-    let parts = [
-        (format!("Recording starts in {number} · "), false),
-        ("⏎".to_string(), true),
-        (" now · ".to_string(), false),
-        ("Esc".to_string(), true),
-        (" cancel".to_string(), false),
-    ];
-    let cap_pad = 6.0;
-    let pieces: Vec<(pango::Layout, bool, f64)> = parts
-        .iter()
-        .map(|(t, key)| {
-            let l = style::layout(cr, t, if *key { &key_font } else { &text_font });
-            let w = style::size(&l).0 + if *key { 2.0 * cap_pad } else { 0.0 };
-            (l, *key, w)
-        })
-        .collect();
-    let total: f64 = pieces.iter().map(|p| p.2).sum();
-    let line = style::size(&pieces[0].0).1;
-    let mut x = selection.mid_x() - total / 2.0;
-    let below = selection.max_y() + 16.0;
-    let fits = below + line + 8.0 <= bounds.max_y();
-    let top = if fits { below } else { (circle_bottom + 22.0).min(selection.max_y() - line - 14.0) };
-    if !fits {
-        let h = line + 14.0;
-        super::icons::rounded(cr, x - 14.0, top - 7.0, total + 28.0, h, h / 2.0);
-        set(cr, DIM);
-        let _ = cr.fill();
+fn draw_line(cr: &cairo::Context, r: &Rect, corner: f64, all: f64) {
+    use std::f64::consts::{FRAC_PI_2, TAU};
+    icons::rounded(cr, r.x, r.y, r.w, r.h, corner);
+    cr.set_line_width(2.0);
+    set(cr, Rgba::gray(1.0, 0.55));
+    let _ = cr.stroke();
+    if all <= 0.0 {
+        return;
     }
-    for (layout, key, width) in pieces {
-        if key {
-            super::icons::rounded(cr, x, top - 2.0, width, line + 4.0, 5.0);
-            set(cr, Rgba::gray(1.0, 0.2));
-            let _ = cr.fill();
-            let kh = style::size(&layout).1;
-            cr.move_to(x + cap_pad, top + (line - kh) / 2.0);
-            set(cr, Rgba::gray(1.0, 1.0));
-            pangocairo::functions::show_layout(cr, &layout);
-        } else {
-            let (lx, ly) = (x, top);
-            let shown = layout.clone();
-            let _ = render::with_shadow(cr, (0.0, 1.0), 3.0, Rgba::gray(0.0, 0.6), &move |cr: &cairo::Context| {
-                cr.move_to(lx, ly);
-                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
-                pangocairo::functions::show_layout(cr, &shown);
-                Ok(())
-            });
-        }
-        x += width;
+    // Clockwise from the middle of the top.
+    let (l, t, right, b) = (r.x + corner, r.y + corner, r.max_x() - corner, r.max_y() - corner);
+    cr.move_to(r.mid_x(), r.y);
+    for (i, (x, y)) in [(right, t), (right, b), (l, b), (l, t)].into_iter().enumerate() {
+        let start = FRAC_PI_2 * (i as f64 - 1.0);
+        cr.arc(x, y, corner, start, start + FRAC_PI_2);
     }
+    cr.line_to(r.mid_x(), r.y);
+    let length = 2.0 * (r.w + r.h) - 8.0 * corner + TAU * corner;
+    cr.set_dash(&[length * all, length * 2.0], 0.0);
+    cr.set_line_width(5.0);
+    cr.set_line_cap(cairo::LineCap::Round);
+    set(cr, RED);
+    let _ = cr.stroke();
 }
 
-fn set(cr: &cairo::Context, c: Rgba) {
-    cr.set_source_rgba(c.r, c.g, c.b, c.a);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_number_falls_into_place_and_fades() {
+        assert_eq!(look(0.0, true), (1.5, 0.0));
+        assert_eq!(look(0.5, true), (1.0, 1.0));
+        assert!(look(0.95, true).1 < 0.3);
+        assert_eq!(look(0.95, false), (1.0, 1.0));
+    }
 }

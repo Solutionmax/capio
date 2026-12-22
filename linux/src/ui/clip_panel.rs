@@ -1,415 +1,479 @@
-//! The clipboard list (ClipboardPanel.swift on the Mac): opens at the mouse with its shortcut and nowhere else.
-//! Type to search, arrows to move, Return pastes, Ctrl 1 to 9 pastes that line at once, Esc closes.
+//! The clipboard list (Capio/ClipboardPanel.swift and ClipboardView.swift): opens in the middle of the screen with its
+//! shortcut and nowhere else. Search on top, what was copied on the left, the picked one large on the right. It pastes
+//! into the window you were in.
+use crate::core::clip_look::{footer, frame};
 use crate::core::clips::{Clip, ClipFilter, ClipKind};
-use crate::core::history::naming;
+use crate::core::geometry::{Rect, Size};
+use crate::ui::clip_row::{self, Row};
+use crate::ui::paint::{Edges, Glyph};
+use crate::ui::pane::{Pane, ROOM};
+use crate::ui::pane_parts::{Glider, Tabs, field, label, menu, menu_is_open, round, say};
+use crate::ui::{clip_preview, desk, pane, pane_parts, style, toast};
 use crate::{clips, helper, prefs};
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
-use std::cell::RefCell;
+use gtk::{gdk, glib};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use uuid::Uuid;
 
-const WIDTH: i32 = 380;
-const HEIGHT: i32 = 470;
-/// The picture next to a copied image fits a square this big, in logical pixels (decoded at three times that).
-const THUMB: i32 = 52;
-/// As much of a long text as two lines can ever show.
-const PREVIEW_CHARS: usize = 220;
+mod keys;
+
+/// From row to row, and how high and wide one is.
+const PITCH: f64 = 58.0;
+const HIGH: f64 = 56.0;
+const EDGE: f64 = 6.0;
+const LIST: i32 = 362;
+/// What lies around the preview in the sheet: the list and its margins, the search, the buttons.
+const BESIDE: f64 = 400.0;
+const ABOVE: f64 = 78.0;
+const BELOW: f64 = 68.0;
+/// So many rows have a digit, and come in one after the other when the list opens.
+const DIGITS: usize = 9;
+/// The small pill the list grows out of.
+const PILL: (f64, f64) = (160.0, 50.0);
+
+const CSS: &str = "
+.capio-field.clip-find { border-radius: 25px; padding: 0 17px; }
+.capio-field.clip-find text { font-size: 18px; min-height: 50px; }
+.clip-list, .clip-list viewport { background: none; }
+.clip-glow { border-radius: 18px; background-color: @seg_on; box-shadow: 0 4px 8px rgba(0,0,0,0.12); }
+.clip-foot { font-size: 13px; }
+button.capio-btn.words { padding: 0 12px; }
+button.capio-btn.words .key { font-size: 13px; font-weight: 500; color: @pane_mute; }
+";
+
+#[derive(Default)]
+struct State {
+    filter: Option<ClipFilter>,
+    query: String,
+    /// The clips on the list, and which one is picked.
+    shown: Vec<Clip>,
+    picked: usize,
+    total: usize,
+}
+
+struct Buttons {
+    all: gtk::Box,
+    pin: gtk::Button,
+    plain: gtk::Button,
+    plain_text: gtk::Label,
+    go: gtk::Button,
+    go_text: gtk::Label,
+}
 
 struct Panel {
-    window: gtk::Window,
-    search: gtk::SearchEntry,
-    list: gtk::ListBox,
+    pane: Rc<Pane>,
+    search: gtk::Text,
+    tabs: Tabs<ClipFilter>,
     scroller: gtk::ScrolledWindow,
-    pages: gtk::Stack,
-    empty: gtk::Label,
+    glow: Rc<Glider>,
+    fixed: gtk::Fixed,
+    none: gtk::Label,
+    card: gtk::Box,
+    /// How large the preview is.
+    room: Cell<Size>,
     summary: gtk::Label,
-    keys: gtk::Label,
-    first_tab: gtk::ToggleButton,
-    filter: ClipFilter,
-    /// The clips on screen, in the order of the rows.
-    shown: Vec<Clip>,
+    buttons: Buttons,
+    state: RefCell<State>,
+    /// The rows in sight.
+    live: RefCell<HashMap<Uuid, Row>>,
+    /// What the preview shows.
+    large: RefCell<Option<Clip>>,
+    /// Where the pointer was: a row that comes under a pointer that does not move is not picked by it.
+    pointer: Cell<Option<(f64, f64)>>,
+    lands: Cell<bool>,
+    held: Cell<Option<gdk::Key>>,
 }
 
 thread_local! {
-    static PANEL: RefCell<Option<Panel>> = const { RefCell::new(None) };
-    /// The small pictures by file name: the list is built again on every letter typed in the search field.
-    static THUMBS: RefCell<std::collections::HashMap<String, gdk::Texture>> = RefCell::new(Default::default());
+    static PANEL: RefCell<Option<Rc<Panel>>> = const { RefCell::new(None) };
 }
 
-const CSS: &str = r#"
-window.capio-clips { background: transparent; }
-.capio-clips .cl-panel { background: @theme_bg_color; border-radius: 14px;
-  border: 1px solid alpha(@theme_fg_color, 0.16); }
-.capio-clips .cl-search { min-height: 30px; border-radius: 8px; margin: 12px 12px 8px; }
-.capio-clips .cl-tabs { margin: 0 12px 8px; }
-.capio-clips .cl-tabs button { min-height: 26px; padding: 0 8px; font-size: 12.5px; }
-.capio-clips list { background: transparent; }
-.capio-clips list > row { padding: 7px 8px; margin: 1px 6px; border-radius: 9px; color: @theme_fg_color; }
-.capio-clips list > row:selected { background: alpha(@capio_accent, 0.12);
-  box-shadow: inset 0 0 0 1.5px @capio_accent; }
-.capio-clips .cl-num { font-family: monospace; font-size: 11px; font-weight: 600; min-width: 20px;
-  min-height: 20px; border-radius: 6px; background: alpha(@theme_fg_color, 0.08);
-  color: alpha(@theme_fg_color, 0.6); }
-.capio-clips row:selected .cl-num { background: @capio_accent; color: white; }
-.capio-clips .cl-title { font-size: 13px; }
-.capio-clips .cl-link { color: @capio_accent; }
-.capio-clips .cl-sub { font-size: 11px; color: alpha(@theme_fg_color, 0.55); }
-.capio-clips .cl-actions { opacity: 0; }
-.capio-clips row:selected .cl-actions, .capio-clips row:hover .cl-actions { opacity: 1; }
-.capio-clips .cl-actions button { min-width: 26px; min-height: 26px; padding: 0; }
-.capio-clips .cl-actions button.on { color: @capio_accent; }
-.capio-clips .cl-footer { font-family: monospace; font-size: 11.5px; font-weight: 500;
-  color: alpha(@theme_fg_color, 0.6); min-height: 34px; padding: 0 14px;
-  border-top: 1px solid alpha(@theme_fg_color, 0.12); }
-.capio-clips .cl-empty { font-size: 12.5px; color: alpha(@theme_fg_color, 0.6); }
-"#;
-
-/// The shortcut: opens the list at the mouse, or closes it. Without "Remember the clipboard" (someone ran
-/// `capio --clipboard`) it opens the setting instead.
+/// The shortcut: opens the list, or closes it. Without "Remember the clipboard" (someone ran `capio --clipboard`) it
+/// opens the setting instead.
 pub fn toggle() {
     if !prefs::get().clip_on {
         crate::ui::settings_window::show(Some("clipboard"));
         return;
     }
-    if PANEL.with(|p| p.borrow().as_ref().is_some_and(|p| p.window.is_visible())) {
-        close();
-        return;
-    }
-    let window = ensure();
-    // Outside the borrow: both calls run handlers that read the panel.
-    let parts = PANEL.with(|p| p.borrow().as_ref().map(|p| (p.search.clone(), p.first_tab.clone())));
-    let Some((search, first_tab)) = parts else { return };
-    search.set_text("");
-    first_tab.set_active(true);
-    refresh();
-    window.present();
-    place(&window);
-    helper::focus(&window);
-    search.grab_focus();
+    let panel = PANEL.with(|p| p.borrow_mut().get_or_insert_with(Panel::new).clone());
+    if panel.pane.is_open() { panel.pane.close() } else { panel.open() }
 }
 
-fn close() {
-    if let Some(w) = PANEL.with(|p| p.borrow().as_ref().map(|p| p.window.clone())) {
-        w.set_visible(false);
+/// `f` with the panel, when it still exists.
+fn with(me: &Weak<Panel>, f: impl Fn(&Rc<Panel>) + 'static) -> impl Fn() + 'static {
+    let me = me.clone();
+    move || {
+        if let Some(p) = me.upgrade() {
+            f(&p);
+        }
     }
 }
 
-/// With its top left corner at the mouse, kept on the mouse's monitor. Ubuntu tells no app where the text
-/// cursor of another app is.
-fn place(window: &gtk::Window) {
-    let Some((px, py)) = helper::pointer() else { return };
-    let Some(display) = gdk::Display::default() else { return };
-    let monitors = display.monitors();
-    let all: Vec<gdk::Rectangle> = (0..monitors.n_items())
-        .filter_map(|i| monitors.item(i)?.downcast::<gdk::Monitor>().ok())
-        .map(|m| m.geometry())
-        .collect();
-    let inside = |g: &&gdk::Rectangle| px >= g.x() && px < g.x() + g.width() && py >= g.y() && py < g.y() + g.height();
-    let Some(g) = all.iter().find(inside).or(all.first()) else { return };
-    let (x, y) = spot((px, py), (g.x(), g.y(), g.width(), g.height()));
-    helper::place(window, x, y);
-}
-
-/// Where the panel's corner goes for a mouse at `at` on a monitor (x, y, w, h): at the mouse, 8 from the edges.
-fn spot(at: (i32, i32), monitor: (i32, i32, i32, i32)) -> (i32, i32) {
-    let (mx, my, mw, mh) = monitor;
-    let fit = |v: i32, from: i32, room: i32, size: i32| v.min(from + room - size - 8).max(from + 8);
-    (fit(at.0, mx, mw, WIDTH), fit(at.1, my, mh, HEIGHT))
-}
-
-fn ensure() -> gtk::Window {
-    if let Some(w) = PANEL.with(|p| p.borrow().as_ref().map(|p| p.window.clone())) {
-        return w;
-    }
-    crate::ui::style::add(CSS);
-    let window =
-        gtk::Window::builder().decorated(false).resizable(false).default_width(WIDTH).default_height(HEIGHT).build();
-    window.add_css_class("capio-clips");
-    helper::tag(&window, "clipboard");
-    window.set_hide_on_close(true);
-
-    let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    panel.add_css_class("cl-panel");
-    panel.set_size_request(WIDTH, HEIGHT);
-    let search = gtk::SearchEntry::builder().placeholder_text("Search the clipboard").build();
-    search.set_key_capture_widget(Some(&window));
-    search.add_css_class("cl-search");
-    panel.append(&search);
-    let (tabs, first_tab) = tabs();
-    panel.append(&tabs);
-
-    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Browse).activate_on_single_click(true).build();
-    let scroller =
-        gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).child(&list).build();
-    let empty = gtk::Label::builder().wrap(true).justify(gtk::Justification::Center).build();
-    empty.add_css_class("cl-empty");
-    let pages = gtk::Stack::new();
-    pages.add_named(&scroller, Some("list"));
-    pages.add_named(&empty, Some("empty"));
-    panel.append(&pages);
-
-    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    footer.add_css_class("cl-footer");
-    let summary = gtk::Label::builder().xalign(0.0).hexpand(true).build();
-    let keys = gtk::Label::new(None);
-    footer.append(&summary);
-    footer.append(&keys);
-    panel.append(&footer);
-    window.set_child(Some(&panel));
-
-    search.connect_search_changed(|_| refresh());
-    list.connect_row_activated(|_, row| pick(row.index()));
-    let controller = gtk::EventControllerKey::new();
-    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-    controller.connect_key_pressed(|_, key, _, mods| on_key(key, mods));
-    window.add_controller(controller);
-    // Closes when another window takes the keyboard.
-    window.connect_is_active_notify(|w| {
-        if !w.is_active() && w.is_visible() {
-            close();
-        }
-    });
-    let again = || {
-        if PANEL.with(|p| p.borrow().as_ref().is_some_and(|p| p.window.is_visible())) {
-            refresh();
-        }
-    };
-    clips::connect_changed(again);
-
-    PANEL.with(|p| {
-        *p.borrow_mut() = Some(Panel {
-            window: window.clone(),
-            search,
-            list,
-            scroller,
-            pages,
-            empty,
-            summary,
-            keys,
-            first_tab,
-            filter: ClipFilter::All,
-            shown: Vec::new(),
-        })
-    });
-    window
-}
-
-fn tabs() -> (gtk::Box, gtk::ToggleButton) {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    bar.add_css_class("linked");
-    bar.add_css_class("cl-tabs");
-    bar.set_homogeneous(true);
-    let mut first: Option<gtk::ToggleButton> = None;
-    for (filter, title) in ClipFilter::ALL {
-        let b = gtk::ToggleButton::with_label(title);
-        b.set_focusable(false);
-        match &first {
-            Some(f) => b.set_group(Some(f)),
-            None => {
-                b.set_active(true);
-                first = Some(b.clone());
-            }
-        }
-        b.connect_toggled(move |b| {
-            if b.is_active() {
-                let changed = PANEL.with(|p| p.borrow_mut().as_mut().map(|p| std::mem::replace(&mut p.filter, filter) != filter));
-                if changed == Some(true) {
-                    refresh();
+impl Panel {
+    fn new() -> Rc<Panel> {
+        pane::at_quit(|| drop(PANEL.take()));
+        let rows: String = (0..DIGITS)
+            .map(|i| {
+                let spring = "cubic-bezier(0.3, 1.4, 0.5, 1)";
+                format!(".capio-glass.shown .clip-row.in-{i} {{ animation: clip-in 400ms {spring} {}ms backwards; }}\n", 90 + 26 * i)
+            })
+            .collect();
+        // First: GTK lets the sheet that was loaded last win, also from a more exact rule.
+        pane_parts::load();
+        style::add(&format!("{CSS}{}{}{rows}", clip_row::CSS, clip_preview::CSS));
+        let panel = Rc::new_cyclic(|me: &Weak<Panel>| {
+            let (find, search) = field("Search what you copied", 22);
+            find.add_css_class("clip-find");
+            let tab = me.clone();
+            let tabs = Tabs::new(&ClipFilter::ALL, true, move |f| {
+                if let Some(p) = tab.upgrade() {
+                    p.change(|s| s.filter = Some(f));
                 }
-            }
-        });
-        bar.append(&b);
-    }
-    (bar, first.expect("five tabs"))
-}
-
-fn on_key(key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
-    let digit = key.to_unicode().and_then(|c| c.to_digit(10)).filter(|d| (1..=9).contains(d));
-    match key {
-        gdk::Key::Escape => close(),
-        gdk::Key::Up => step(-1),
-        gdk::Key::Down => step(1),
-        gdk::Key::Return | gdk::Key::KP_Enter => pick(selected()),
-        _ if mods.contains(gdk::ModifierType::CONTROL_MASK) && digit.is_some() => pick(digit.unwrap_or(1) as i32 - 1),
-        _ => return glib::Propagation::Proceed,
-    }
-    glib::Propagation::Stop
-}
-
-fn selected() -> i32 {
-    PANEL.with(|p| p.borrow().as_ref().and_then(|p| p.list.selected_row()).map(|r| r.index()).unwrap_or(-1))
-}
-
-/// Moves the selection a row up or down and keeps it in view.
-fn step(by: i32) {
-    PANEL.with(|p| {
-        let p = p.borrow();
-        let Some(p) = p.as_ref().filter(|p| !p.shown.is_empty()) else { return };
-        let Some(row) = p.list.row_at_index((selected() + by).clamp(0, p.shown.len() as i32 - 1)) else { return };
-        p.list.select_row(Some(&row));
-        if let Some(b) = row.compute_bounds(&p.list) {
-            p.scroller.vadjustment().clamp_page(f64::from(b.y()), f64::from(b.y() + b.height()));
-        }
-    });
-}
-
-/// Row `index` was chosen: the list goes, the clip goes on the clipboard and into the app underneath.
-fn pick(index: i32) {
-    let clip = PANEL.with(|p| p.borrow().as_ref().and_then(|p| p.shown.get(usize::try_from(index).ok()?).cloned()));
-    let Some(clip) = clip else { return };
-    close();
-    clips::paste(&clip);
-}
-
-fn refresh() {
-    PANEL.with(|p| {
-        let mut p = p.borrow_mut();
-        let Some(p) = p.as_mut() else { return };
-        let prefs = prefs::get();
-        let query = p.search.text().to_string();
-        let (shown, total) =
-            clips::with(|c| (c.shown(p.filter, &query).into_iter().cloned().collect::<Vec<_>>(), c.items.len()));
-        while let Some(row) = p.list.row_at_index(0) {
-            p.list.remove(&row);
-        }
-        for (i, clip) in shown.iter().enumerate() {
-            p.list.append(&row(i, clip));
-        }
-        if let Some(first) = p.list.row_at_index(0) {
-            p.list.select_row(Some(&first));
-        }
-        p.scroller.vadjustment().set_value(0.0);
-        p.empty.set_text(if total == 0 {
-            "Nothing copied yet.\nCopy something and it shows up here."
-        } else {
-            "No clips found."
-        });
-        p.pages.set_visible_child_name(if shown.is_empty() { "empty" } else { "list" });
-        p.summary.set_text(&summary(total, prefs.clip_days));
-        p.keys.set_text(if prefs.clip_paste { "Enter paste" } else { "Enter copy" });
-        p.shown = shown;
-    });
-}
-
-/// "42 items · 30 days", as in the footer.
-fn summary(total: usize, days: u32) -> String {
-    let items = if total == 1 { "1 item".to_string() } else { format!("{total} items") };
-    match days {
-        0 => items,
-        1 => format!("{items} · 1 day"),
-        n => format!("{items} · {n} days"),
-    }
-}
-
-/// One line of the text for the row: line breaks and runs of spaces become one space.
-fn preview(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    flat.chars().take(PREVIEW_CHARS).collect()
-}
-
-fn row(index: usize, clip: &Clip) -> gtk::Widget {
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let num = gtk::Label::new(Some(&if index < 9 { (index + 1).to_string() } else { String::new() }));
-    num.add_css_class("cl-num");
-    num.set_valign(gtk::Align::Center);
-    num.set_opacity(if index < 9 { 1.0 } else { 0.0 });
-    line.append(&num);
-
-    let words = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    words.set_hexpand(true);
-    words.set_valign(gtk::Align::Center);
-    let title = match clip.kind {
-        ClipKind::Text => preview(&clip.text),
-        ClipKind::Image => format!("Image, {}", clip.text),
-    };
-    let title = gtk::Label::builder()
-        .label(title)
-        .xalign(0.0)
-        .wrap(true)
-        .wrap_mode(gtk::pango::WrapMode::WordChar)
-        .lines(2)
-        .ellipsize(gtk::pango::EllipsizeMode::End)
-        .max_width_chars(30)
-        .build();
-    title.add_css_class("cl-title");
-    if clip.is_link() {
-        title.add_css_class("cl-link");
-    }
-    words.append(&title);
-    let when = naming::when(clip.date);
-    let sub = if clip.app.is_empty() { when } else { format!("{} · {when}", clip.app) };
-    let sub = gtk::Label::builder().label(sub).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
-    sub.add_css_class("cl-sub");
-    words.append(&sub);
-    line.append(&words);
-
-    if clip.kind == ClipKind::Image {
-        // An Image, not a Picture: a Picture grows to the size of what it shows.
-        let thumb = gtk::Image::new();
-        thumb.set_pixel_size(THUMB);
-        thumb.set_valign(gtk::Align::Center);
-        load_thumb(clip, &thumb);
-        line.append(&thumb);
-    }
-
-    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    actions.add_css_class("cl-actions");
-    actions.set_valign(gtk::Align::Center);
-    let id: Uuid = clip.id;
-    let pin = small_button("view-pin-symbolic", if clip.pinned { "Unpin" } else { "Pin: keep it on top, never cleaned up" });
-    if clip.pinned {
-        pin.add_css_class("on");
-        // A pinned clip shows its pin all the time.
-        actions.set_opacity(1.0);
-    }
-    pin.connect_clicked(move |_| clips::toggle_pin(id));
-    let delete = small_button("user-trash-symbolic", "Remove from the list");
-    delete.connect_clicked(move |_| clips::remove(id));
-    actions.append(&pin);
-    actions.append(&delete);
-    line.append(&actions);
-    line.upcast()
-}
-
-fn small_button(icon: &str, tip: &str) -> gtk::Button {
-    let b = gtk::Button::builder().icon_name(icon).tooltip_text(tip).has_frame(false).build();
-    b.set_focusable(false);
-    b
-}
-
-/// The picture, made small on another thread, once per file.
-fn load_thumb(clip: &Clip, into: &gtk::Image) {
-    if let Some(texture) = THUMBS.with(|t| t.borrow().get(&clip.image).cloned()) {
-        into.set_paintable(Some(&texture));
-        return;
-    }
-    let (name, path) = (clip.image.clone(), clips::image_path(clip));
-    let target = into.downgrade();
-    glib::spawn_future_local(async move {
-        let small = gio::spawn_blocking(move || {
-            image::open(&path).ok().map(|i| i.thumbnail(THUMB as u32 * 3, THUMB as u32 * 3).to_rgba8())
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(img) = small {
-            let shown = target.upgrade();
-            let (w, h) = img.dimensions();
-            let bytes = glib::Bytes::from_owned(img.into_raw());
-            let texture = gdk::MemoryTexture::new(w as i32, h as i32, gdk::MemoryFormat::R8g8b8a8, &bytes, w as usize * 4);
-            if let Some(shown) = shown {
-                shown.set_paintable(Some(&texture));
-            }
-            THUMBS.with(|t| {
-                let mut t = t.borrow_mut();
-                // ponytail: emptied when it grows past the longest list Settings allows, not per removed clip.
-                if t.len() > 256 {
-                    t.clear();
-                }
-                t.insert(name, texture.upcast());
             });
+            let fixed = gtk::Fixed::new();
+            let glow = Glider::new(&fixed, "clip-glow");
+            let scroller =
+                gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vscrollbar_policy(gtk::PolicyType::External).build();
+            scroller.set_child(Some(&glow.root));
+            scroller.add_css_class("clip-list");
+            let none = gtk::Label::builder().wrap(true).justify(gtk::Justification::Center).css_classes(["clip-none", "dim"]).build();
+            let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            card.add_css_class("clip-card");
+            card.set_overflow(gtk::Overflow::Hidden);
+            let (summary, buttons) = (label("", "clip-foot dim"), Buttons::new(me));
+            summary.set_hexpand(true);
+            let sheet = sheet(&find, &tabs.glider.root, &scroller, &none, &card, &summary, &buttons.all);
+            Panel {
+                pane: Pane::new("clipboard", &sheet),
+                search,
+                tabs,
+                scroller,
+                glow,
+                fixed,
+                none,
+                card,
+                room: Cell::default(),
+                summary,
+                buttons,
+                state: RefCell::default(),
+                live: RefCell::default(),
+                large: RefCell::default(),
+                pointer: Cell::new(None),
+                lands: Cell::new(true),
+                held: Cell::new(None),
+            }
+        });
+        panel.connect();
+        panel
+    }
+
+    fn connect(self: &Rc<Self>) {
+        let me = Rc::downgrade(self);
+        self.pane.connect_closed(with(&me, |p| p.clear()));
+        clips::connect_changed(with(&me, |p| {
+            if p.pane.is_open() {
+                p.refresh();
+            }
+        }));
+        let changed = with(&me, |p| {
+            let q = p.search.text().to_string();
+            p.change(|s| s.query = q);
+        });
+        self.search.connect_changed(move |_| changed());
+        let scrolled = with(&me, |p| p.sync());
+        self.scroller.vadjustment().connect_value_changed(move |_| scrolled());
+        // Not in the middle of GTK giving everything its place.
+        let sized = Rc::new(with(&me, |p| p.sync()));
+        self.scroller.vadjustment().connect_page_size_notify(move |_| {
+            let sized = sized.clone();
+            glib::idle_add_local_once(move || sized());
+        });
+        // Closes when another window takes the keyboard.
+        self.pane.connect_left(with(&me, |p| p.pane.close()));
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let on = me.clone();
+        keys.connect_key_pressed(move |_, key, _, mods| {
+            let Some(p) = on.upgrade() else { return glib::Propagation::Proceed };
+            let is_repeat = p.held.replace(Some(key)) == Some(key);
+            // An open menu gets its own keys: Esc closes the menu, not the pane.
+            if !menu_is_open() && p.key(key, mods, is_repeat) { glib::Propagation::Stop } else { glib::Propagation::Proceed }
+        });
+        keys.connect_key_released(move |_, _, _, _| {
+            if let Some(p) = me.upgrade() {
+                p.held.set(None);
+            }
+        });
+        self.pane.window.add_controller(keys);
+    }
+
+    /// On the screen with the mouse, a little above its middle.
+    fn open(self: &Rc<Self>) {
+        const BAR: f64 = 32.0;
+        let Some(geo) = helper::pointer().and_then(desk::at).or_else(toast::monitor_geometry) else { return };
+        let (x, y, w, h) = (f64::from(geo.x()), f64::from(geo.y()), f64::from(geo.width()), f64::from(geo.height()));
+        let area = helper::work_area(geo.x() + geo.width() / 2, geo.y() + geo.height() / 2);
+        let spot = frame(&area.unwrap_or(Rect::new(x, y + BAR, w, h - BAR)));
+        let to = Rect::new(ROOM, ROOM, spot.w, spot.h);
+        let from = Rect::new(to.mid_x() - PILL.0 / 2.0, to.mid_y() - PILL.1 / 2.0, PILL.0, PILL.1);
+        self.room.set(Size::new(spot.w - BESIDE, spot.h - ABOVE - BELOW));
+        self.pointer.set(None);
+        self.held.set(None);
+        self.refresh();
+        let size = ((spot.w + 2.0 * ROOM) as i32, (spot.h + 2.0 * ROOM) as i32);
+        self.pane.open(((spot.x - ROOM) as i32, (spot.y - ROOM) as i32), size, from, to);
+        self.search.grab_focus();
+        self.lands.set(false);
+    }
+
+    /// Out of sight: the next time starts clean, and nothing that was copied stays in the window.
+    fn clear(self: &Rc<Self>) {
+        self.state.replace(State::default());
+        self.search.set_text("");
+        for (_, row) in self.live.borrow_mut().drain() {
+            self.fixed.remove(&row.root);
         }
-    });
+        self.large.replace(None);
+        clip_preview::show(&self.card, None, self.room.get());
+        self.glow.follow(|| None);
+        self.lands.set(true);
+    }
+
+    // ---- what is shown ----
+
+    fn change(self: &Rc<Self>, f: impl FnOnce(&mut State)) {
+        f(&mut self.state.borrow_mut());
+        if self.pane.is_open() {
+            self.state.borrow_mut().picked = 0;
+            self.state.borrow_mut().shown.clear();
+            self.scroller.vadjustment().set_value(0.0);
+            self.refresh();
+        }
+    }
+
+    /// The picked one stays picked when it moves (pinned, or something new is copied); the row stays picked when it goes.
+    fn refresh(self: &Rc<Self>) {
+        let mut s = self.state.borrow_mut();
+        let filter = s.filter.unwrap_or(ClipFilter::All);
+        let was = s.shown.get(s.picked).map(|c| c.id);
+        let (shown, total) = clips::with(|c| (c.shown(filter, &s.query).into_iter().cloned().collect::<Vec<_>>(), c.items.len()));
+        s.picked = shown.iter().position(|c| Some(c.id) == was).unwrap_or(s.picked.min(shown.len().saturating_sub(1)));
+        (s.shown, s.total) = (shown, total);
+        self.none.set_text(&empty_text(&s.query));
+        self.none.set_visible(s.shown.is_empty());
+        self.scroller.set_visible(!s.shown.is_empty());
+        self.fixed.set_size_request(-1, (s.shown.len() as f64 * PITCH - (PITCH - HIGH) + 2.0 * EDGE) as i32);
+        self.scroller.vadjustment().set_upper(s.shown.len() as f64 * PITCH + 2.0 * EDGE);
+        self.summary.set_text(&footer(total, prefs::get().clip_days));
+        drop(s);
+        self.tabs.show(filter);
+        self.show_picked();
+    }
+
+    /// The glow, the preview and the buttons follow what is picked.
+    fn show_picked(self: &Rc<Self>) {
+        let s = self.state.borrow();
+        let clip = s.shown.get(s.picked).cloned();
+        let glow = clip.as_ref().map(|_| Rect::new(EDGE, EDGE + s.picked as f64 * PITCH, f64::from(LIST) - 2.0 * EDGE, HIGH));
+        drop(s);
+        self.glow.follow(move || glow);
+        if *self.large.borrow() != clip {
+            clip_preview::show(&self.card, clip.as_ref(), self.room.get());
+            self.large.replace(clip.clone());
+        }
+        self.buttons.show(clip.as_ref());
+        self.sync();
+    }
+
+    /// The rows in sight, and only those.
+    fn sync(self: &Rc<Self>) {
+        let s = self.state.borrow();
+        let bar = self.scroller.vadjustment();
+        let (top, high) = (bar.value(), bar.page_size().max(PITCH * DIGITS as f64));
+        let first = ((top / PITCH) as usize).saturating_sub(1).min(s.shown.len());
+        let last = (((top + high) / PITCH) as usize + 2).min(s.shown.len());
+        let seen = &s.shown[first..last];
+        let mut live = self.live.borrow_mut();
+        live.retain(|_, row| {
+            let stays = seen.contains(&row.clip);
+            if !stays {
+                self.fixed.remove(&row.root);
+            }
+            stays
+        });
+        for (i, clip) in seen.iter().enumerate().map(|(i, c)| (first + i, c)) {
+            let y = EDGE + i as f64 * PITCH;
+            let row = live.entry(clip.id).or_insert_with(|| {
+                let row = self.row(clip);
+                if self.lands.get() && i < DIGITS {
+                    row.root.add_css_class(&format!("in-{i}"));
+                }
+                self.fixed.put(&row.root, EDGE, y);
+                row
+            });
+            self.fixed.move_(&row.root, EDGE, y);
+            row.show(i == s.picked, Some(i + 1).filter(|n| s.query.is_empty() && *n <= DIGITS));
+        }
+    }
+
+    fn row(self: &Rc<Self>, clip: &Clip) -> Row {
+        let (row, id) = (Row::new(clip), clip.id);
+        row.root.set_size_request(LIST - 2 * EDGE as i32, HIGH as i32);
+        let motion = gtk::EventControllerMotion::new();
+        let point = {
+            let me = Rc::downgrade(self);
+            move |c: &gtk::EventControllerMotion| {
+                let Some((p, at)) = me.upgrade().zip(c.current_event().and_then(|e| e.position())) else { return };
+                if p.pointer.replace(Some(at)).is_some_and(|was| was != at) {
+                    p.pick(p.state.borrow().shown.iter().position(|c| c.id == id));
+                }
+            }
+        };
+        let p = point.clone();
+        motion.connect_enter(move |c, _, _| p(c));
+        motion.connect_motion(move |c, _, _| point(c));
+        row.root.add_controller(motion);
+        let (click, me) = (gtk::GestureClick::new(), Rc::downgrade(self));
+        click.connect_released(move |_, _, _, _| {
+            if let Some(p) = me.upgrade() {
+                p.take(p.clip(id));
+            }
+        });
+        row.root.add_controller(click);
+        let (click, me) = (gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build(), Rc::downgrade(self));
+        click.connect_pressed(move |_, _, x, y| {
+            if let Some(p) = me.upgrade() {
+                p.menu(id, (x, y));
+            }
+        });
+        row.root.add_controller(click);
+        row
+    }
+
+    fn menu(self: &Rc<Self>, id: Uuid, at: (f64, f64)) {
+        let Some(clip) = self.clip(id) else { return };
+        let live = self.live.borrow();
+        let Some(row) = live.get(&id) else { return };
+        let does = |f: fn(&Rc<Panel>, Uuid)| {
+            let me = Rc::downgrade(self);
+            Some(Box::new(move || {
+                if let Some(p) = me.upgrade() {
+                    f(&p, id);
+                }
+            }) as Box<dyn Fn()>)
+        };
+        let pastes = prefs::get().clip_paste;
+        let take = does(|p, id| p.take(p.clip(id)));
+        let plain = does(|p, id| p.take(p.clip(id))).filter(|_| clip.kind == ClipKind::Text);
+        let first = vec![
+            (if pastes { "Paste" } else { "Copy" }, take),
+            (if pastes { "Paste as Plain Text" } else { "Copy as Plain Text" }, plain),
+        ];
+        let second = vec![
+            (if clip.pinned { "Unpin" } else { "Pin" }, does(|_, id| clips::toggle_pin(id))),
+            ("Delete", does(|_, id| clips::remove(id))),
+        ];
+        menu(&row.root, at, vec![first, second]);
+    }
+}
+
+impl Buttons {
+    fn new(me: &Weak<Panel>) -> Buttons {
+        let words = |text: &gtk::Label, key: &str| {
+            let face = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            face.append(text);
+            face.append(&gtk::Label::builder().label(key).css_classes(["key"]).build());
+            gtk::Button::builder().child(&face).focus_on_click(false).build()
+        };
+        let pin = round(Glyph::Pin, 19, "Pin", "");
+        let delete = round(Glyph::Trash, 19, "Delete  Ctrl Backspace", "");
+        let (plain_text, go_text) = (gtk::Label::new(None), gtk::Label::new(None));
+        let (plain, go) = (words(&plain_text, "\u{21E7}\u{23CE}"), words(&go_text, "\u{23CE}"));
+        ["capio-btn", "words"].iter().for_each(|c| plain.add_css_class(c));
+        go.add_css_class("capio-go");
+        let on = |b: &gtk::Button, f: fn(&Rc<Panel>)| {
+            let f = with(me, f);
+            b.connect_clicked(move |_| f());
+        };
+        on(&pin, |p| p.pin_picked());
+        on(&delete, |p| {
+            if let Some(c) = p.picked() {
+                clips::remove(c.id);
+            }
+        });
+        // The list only keeps text without fonts and colours here, so both paste the same.
+        on(&plain, |p| p.take(p.picked()));
+        on(&go, |p| p.take(p.picked()));
+        let all = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        [&pin, &delete, &plain, &go].iter().for_each(|b| all.append(*b));
+        Buttons { all, pin, plain, plain_text, go, go_text }
+    }
+
+    fn show(&self, clip: Option<&Clip>) {
+        let pastes = prefs::get().clip_paste;
+        self.all.set_sensitive(clip.is_some());
+        let is_pinned = clip.is_some_and(|c| c.pinned);
+        say(&self.pin, if is_pinned { "Unpin  Ctrl P" } else { "Keep, pinned on top  Ctrl P" });
+        if is_pinned { self.pin.add_css_class("soft-on") } else { self.pin.remove_css_class("soft-on") }
+        self.plain.set_sensitive(clip.is_some_and(|c| c.kind == ClipKind::Text));
+        self.plain_text.set_text(if pastes { "Paste as plain text" } else { "Copy as plain text" });
+        self.plain.set_tooltip_text(Some("Without fonts and colours"));
+        self.go_text.set_text(if pastes { "Paste" } else { "Copy" });
+        self.go.set_tooltip_text(Some(if pastes { "Paste where you were" } else { "Put it on the clipboard" }));
+    }
+}
+
+/// Search on top, the list and the preview next to each other, the buttons below.
+fn sheet(
+    find: &gtk::Box,
+    tabs: &gtk::Overlay,
+    list: &gtk::ScrolledWindow,
+    none: &gtk::Label,
+    card: &gtk::Box,
+    summary: &gtk::Label,
+    buttons: &gtk::Box,
+) -> gtk::Box {
+    let margins = |w: &gtk::Widget, (top, end, bottom, start)| {
+        w.set_margin_top(top);
+        w.set_margin_end(end);
+        w.set_margin_bottom(bottom);
+        w.set_margin_start(start);
+    };
+    let left = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    left.set_size_request(LIST, -1);
+    tabs.set_halign(gtk::Align::Start);
+    tabs.set_margin_start(6);
+    left.append(tabs);
+    let rows = Edges::list(list);
+    rows.set_vexpand(true);
+    let under = gtk::Overlay::builder().child(&rows).build();
+    none.set_can_target(false);
+    under.add_overlay(none);
+    left.append(&under);
+    card.set_hexpand(true);
+    card.set_margin_bottom(16);
+    let middle = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    middle.set_vexpand(true);
+    middle.append(&left);
+    middle.append(card);
+    let foot = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    foot.append(summary);
+    foot.append(buttons);
+    let sheet = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    margins(find.upcast_ref(), (16, 16, 12, 16));
+    margins(middle.upcast_ref(), (0, 16, 0, 10));
+    margins(foot.upcast_ref(), (0, 16, 12, 18));
+    [find, &middle, &foot].iter().for_each(|b| sheet.append(*b));
+    sheet
+}
+
+fn empty_text(query: &str) -> String {
+    match query.trim() {
+        "" => "Nothing here yet".into(),
+        q => format!("Nothing you copied contains \u{201C}{q}\u{201D}"),
+    }
 }
 
 #[cfg(test)]
@@ -417,19 +481,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_panel_stays_on_the_monitor() {
-        let monitor = (1920, 0, 1920, 1080);
-        assert_eq!(spot((2500, 300), monitor), (2500, 300), "at the mouse when there is room");
-        assert_eq!(spot((3830, 1070), monitor), (1920 + 1920 - WIDTH - 8, 1080 - HEIGHT - 8), "pushed in at the corner");
-        assert_eq!(spot((1921, 1), monitor), (1928, 8));
-    }
-
-    #[test]
-    fn footer_and_preview_words() {
-        assert_eq!(summary(42, 30), "42 items · 30 days");
-        assert_eq!(summary(1, 1), "1 item · 1 day");
-        assert_eq!(summary(0, 0), "0 items");
-        assert_eq!(preview("Hi Mara,\n\n  the invoice\tis attached."), "Hi Mara, the invoice is attached.");
-        assert_eq!(preview(&"é".repeat(500)).chars().count(), PREVIEW_CHARS);
+    fn an_empty_list_says_why() {
+        assert_eq!(empty_text(" "), "Nothing here yet");
+        assert_eq!(empty_text(" iban "), "Nothing you copied contains \u{201C}iban\u{201D}");
     }
 }

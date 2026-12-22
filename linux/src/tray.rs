@@ -40,6 +40,7 @@ impl ksni::Tray for Tray {
             item("Select an Area", "area"),
             item("Quick Screenshot", "quick"),
             item("Window Screenshot", "window"),
+            item("Full Page", "full-page"),
             item("Record Screencast", "screencast"),
             item("Record GIF", "gif"),
             ksni::MenuItem::Separator,

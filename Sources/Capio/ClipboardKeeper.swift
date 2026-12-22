@@ -13,7 +13,8 @@ final class ClipboardKeeper {
     private lazy var store = ClipStore(indexURL: Prefs.clipboardURL)
     private var timer: Timer?
     private var lastChange = NSPasteboard.general.changeCount
-    private var panel: ClipboardPanel?
+    /// The list while it is open.
+    private(set) var panel: ClipboardPanel?
     /// The app that had the keyboard when the list opened: the paste goes there.
     private var target: NSRunningApplication?
     /// Small pictures for the rows, by file name.
@@ -68,8 +69,8 @@ final class ClipboardKeeper {
         commit { try store.trim(keep: Prefs.clipKeep, days: Prefs.clipDays) }
     }
 
-    func clear() {
-        commit { try store.clear() }
+    func clear(pinned: Bool = true) {
+        commit { try store.clear(pinned: pinned) }
         pictures.removeAllObjects()
     }
 
@@ -86,11 +87,11 @@ final class ClipboardKeeper {
         let pb = NSPasteboard.general
         guard pb.changeCount != lastChange else { return }
         lastChange = pb.changeCount
-        let app = lastChange == Clipboard.ownChange ? "Capio" : NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
-        remember(pb, app: app)
+        let front = NSWorkspace.shared.frontmostApplication
+        if lastChange == Clipboard.ownChange { remember(pb, app: "Capio", id: nil) } else { remember(pb, app: front?.localizedName ?? "", id: front?.bundleIdentifier) }
     }
 
-    private func remember(_ pb: NSPasteboard, app: String) {
+    private func remember(_ pb: NSPasteboard, app: String, id appID: String?) {
         let types = pb.types ?? []
         let copied = pb.string(forType: .string).map { ClipRules.digest(Data($0.utf8)) }
         if Prefs.clipSkipSecrets, ClipRules.isSecret(types: types.map(\.rawValue)) {
@@ -107,11 +108,11 @@ final class ClipboardKeeper {
             let rich = [(NSPasteboard.PasteboardType.rtf, "rtf"), (.html, "html")].lazy
                 .compactMap { type, ext in pb.data(forType: type).map { (name: "\(id).\(ext)", type: type.rawValue, data: $0) } }
                 .first { $0.data.count <= ClipRules.maxBytes }
-            guard let made = ClipRules.textItem(id: id, text, rich: rich.map { ($0.name, $0.type) }, app: app, date: Date()) else { return }
+            guard let made = ClipRules.textItem(id: id, text, rich: rich.map { ($0.name, $0.type) }, app: app, appID: appID, date: Date()) else { return }
             add(made.item, files: made.files.merging(rich.map { [$0.name: $0.data] } ?? [:]) { own, _ in own })
         } else if let png = pb.data(forType: .png) ?? Self.png(fromTIFF: pb.data(forType: .tiff)),
                   png.count <= ClipRules.maxBytes, let size = Self.pixelSize(png) {
-            add(ClipItem(id: id, kind: .image, image: "\(id).png", app: app, date: Date(), pixelWidth: size.width,
+            add(ClipItem(id: id, kind: .image, image: "\(id).png", app: app, appID: appID, date: Date(), pixelWidth: size.width,
                          pixelHeight: size.height, bytes: png.count, digest: ClipRules.digest(png)),
                 files: ["\(id).png": png])
         }
@@ -150,8 +151,14 @@ final class ClipboardKeeper {
         guard timer != nil else { return }
         trim()
         target = NSWorkspace.shared.frontmostApplication
-        let model = ClipPanelModel(items: store.items, days: Prefs.clipDays)
+        let model = ClipPanelModel(items: store.items, days: Prefs.clipDays, pastes: Prefs.clipPaste)
         model.picture = { [weak self] in self?.picture(for: $0) }
+        model.preview = { [weak self] item in
+            guard let url = item.image.flatMap({ self?.store.url(for: $0) }) else { return nil }
+            // Not kept in memory: what is deleted from the history is gone.
+            return await Thumbnails.picture(url, longSide: 900)
+        }
+        model.text = { [weak self] in self?.store.text(of: $0) ?? $0.text }
         model.onPick = { [weak self] item, plain in self?.pick(item, plain: plain) }
         model.onPin = { [weak self] item in
             guard let self else { return }
@@ -161,7 +168,7 @@ final class ClipboardKeeper {
         model.onClose = { [weak self] in self?.closePanel() }
         let panel = ClipboardPanel(model: model)
         self.panel = panel
-        panel.show(at: NSEvent.mouseLocation)
+        panel.show()
     }
 
     func closePanel() {

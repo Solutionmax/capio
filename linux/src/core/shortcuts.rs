@@ -48,10 +48,14 @@ impl Shortcut {
 
     /// "Ctrl Super 2", in the order Ubuntu writes them: Ctrl, Alt, Shift, Super, then the key.
     pub fn display(&self) -> String {
+        self.parts().join(" ")
+    }
+
+    /// The same keys one by one, for a picture of each: "Super", "Page Up".
+    pub fn parts(&self) -> Vec<String> {
         let marks = [(CONTROL, "Ctrl"), (ALT, "Alt"), (SHIFT, "Shift"), (SUPER, "Super")];
-        let mut parts: Vec<String> = marks.iter().filter(|(m, _)| self.mods & m != 0).map(|(_, s)| s.to_string()).collect();
-        parts.push(key_label(&self.key));
-        parts.join(" ")
+        let held = marks.iter().filter(|(m, _)| self.mods & m != 0).map(|(_, s)| s.to_string());
+        held.chain([key_label(&self.key)]).collect()
     }
 
     /// Same keys, whatever the case of a letter.
@@ -79,12 +83,12 @@ fn normal_key(key: &str) -> String {
     }
 }
 
-/// What a key is called on screen: "2", "A", "Space", "F5", "Page Up", "←".
 /// " Super is the Windows key." after a sentence that names Super: on Ubuntu few people know that name.
 pub fn super_hint(keys: &str) -> &'static str {
     if keys.contains("Super") { " Super is the Windows key." } else { "" }
 }
 
+/// What a key is called on screen: "2", "A", "Space", "F5", "Page Up", "←".
 pub fn key_label(name: &str) -> String {
     let named = match name {
         "space" => "Space",
@@ -133,16 +137,19 @@ pub enum ShortcutAction {
     Gif,
     /// The clipboard list; only grabbed while "Remember the clipboard" is on.
     Clipboard,
+    /// 1.0: a page longer than the screen, scrolled and put together.
+    FullPage,
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 6] = [
+    pub const ALL: [ShortcutAction; 7] = [
         ShortcutAction::Area,
         ShortcutAction::Quick,
         ShortcutAction::Window,
         ShortcutAction::Screencast,
         ShortcutAction::Gif,
         ShortcutAction::Clipboard,
+        ShortcutAction::FullPage,
     ];
 
     /// The action name in Settings and for the helper.
@@ -154,31 +161,34 @@ impl ShortcutAction {
             ShortcutAction::Screencast => "screencast",
             ShortcutAction::Gif => "gif",
             ShortcutAction::Clipboard => "clipboard",
+            ShortcutAction::FullPage => "full-page",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
-            ShortcutAction::Area => "Select an area",
+            ShortcutAction::Area => "Screenshot",
             ShortcutAction::Quick => "Quick screenshot",
             ShortcutAction::Window => "Window screenshot",
-            ShortcutAction::Screencast => "Screencast",
-            ShortcutAction::Gif => "GIF",
-            ShortcutAction::Clipboard => "Clipboard history",
+            ShortcutAction::Screencast => "Record video",
+            ShortcutAction::Gif => "Record GIF",
+            ShortcutAction::Clipboard => "Clipboard",
+            ShortcutAction::FullPage => "Full page",
         }
     }
 
     pub fn hint(self) -> &'static str {
         match self {
-            ShortcutAction::Area => "Then pick photo, video or GIF",
+            ShortcutAction::Area => "Drag an area or click a window",
             ShortcutAction::Quick => "Drag, let go, done",
             ShortcutAction::Window => "The window under the mouse, at once",
             ShortcutAction::Screencast | ShortcutAction::Gif => "Again to stop",
-            ShortcutAction::Clipboard => "The list at the mouse, while Remember the clipboard is on",
+            ShortcutAction::Clipboard => "While Remember what you copy is on",
+            ShortcutAction::FullPage => "The page scrolls by itself",
         }
     }
 
-    /// Alt Super 1 to 5 and Alt Super V, from `prefs::DEFAULT_SHORTCUTS`.
+    /// Alt Super 1 to 6 and Alt Super V, from `prefs::DEFAULT_SHORTCUTS`.
     pub fn standard(self) -> Shortcut {
         let accel = crate::prefs::DEFAULT_SHORTCUTS.iter().find(|(a, _)| *a == self.name()).map(|(_, k)| *k).unwrap_or("");
         Shortcut::parse(accel).unwrap_or_else(|| Shortcut::new(0, ""))
@@ -192,7 +202,7 @@ impl ShortcutAction {
 /// The user's choice per action. An action without an entry has no shortcut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutSet {
-    keys: [Option<Shortcut>; 6],
+    keys: [Option<Shortcut>; 7],
 }
 
 impl ShortcutSet {
@@ -203,7 +213,7 @@ impl ShortcutSet {
     /// From Settings: "" means none. A missing or unreadable entry means the standard keys, unless another action
     /// already took them.
     pub fn from_stored(stored: &BTreeMap<String, String>) -> Self {
-        let mut keys: [Option<Shortcut>; 6] = Default::default();
+        let mut keys: [Option<Shortcut>; 7] = Default::default();
         let mut fallback = Vec::new();
         for action in ShortcutAction::ALL {
             match stored.get(action.name()).map(String::as_str) {
@@ -278,6 +288,7 @@ mod tests {
         assert!(Shortcut::parse("<Bogus>2").is_none() && Shortcut::parse("").is_none() && Shortcut::parse("<Control>").is_none());
         assert_eq!(Shortcut::parse("<Control>comma").map(|s| s.display()).as_deref(), Some("Ctrl ,"));
         assert_eq!(Shortcut::parse("<Super>Page_Up").map(|s| s.display()).as_deref(), Some("Super Page Up"));
+        assert_eq!(Shortcut::parse("<Super>Page_Up").map(|s| s.parts()), Some(vec!["Super".into(), "Page Up".into()]));
         assert_eq!(key_label("space"), "Space");
         assert_eq!(key_label("F5"), "F5");
         assert_eq!(key_label("Left"), "←");
@@ -293,9 +304,16 @@ mod tests {
         assert_eq!(ShortcutSet::from_stored(&std.stored()), std);
         assert_eq!(std.get(ShortcutAction::Area), Some(&two));
         let all: Vec<String> = ShortcutAction::ALL.iter().map(|a| a.standard().accelerator()).collect();
-        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), 6, "six different standard keys");
+        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), 7, "seven different standard keys");
         assert_eq!(std.owner(&two, ShortcutAction::Quick), Some(ShortcutAction::Area), "double shortcut is found");
         assert_eq!(std.owner(&two, ShortcutAction::Area), None, "not against itself");
+    }
+
+    #[test]
+    fn full_page_does_not_take_a_key_someone_already_uses() {
+        let six = BTreeMap::from([("area".to_string(), "<Alt><Super>6".to_string())]);
+        let set = ShortcutSet::from_stored(&six);
+        assert!(set.get(ShortcutAction::FullPage).is_none() && set.get(ShortcutAction::Area).is_some());
     }
 
     #[test]

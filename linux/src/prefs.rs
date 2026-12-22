@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -59,6 +60,19 @@ pub struct Prefs {
     pub clip_paste: bool,
     /// Leave out what a password manager copies.
     pub clip_skip_secrets: bool,
+    /// 1.0, see `core::look`: "indigo", "coral", "green", "blue"; "auto", "light", "dark"; "normal", "light", "dark".
+    pub accent: String,
+    pub look: String,
+    pub dim: String,
+    /// The colour of every drawing tool ("arrow": "#5B5CF0") and the last ones the user mixed.
+    pub inks: BTreeMap<String, String>,
+    pub own_inks: Vec<String>,
+    /// The webcam bubble: "circle", "soft" or "tall"; its height (0: the middle size); mirrored as in a mirror.
+    pub cam_shape: String,
+    pub cam_size: f64,
+    pub cam_mirror: bool,
+    /// "Show the new capture": the card at the top right after a capture. Notices without a picture always show.
+    pub show_card: bool,
 }
 
 impl Default for Prefs {
@@ -95,6 +109,15 @@ impl Default for Prefs {
             clip_days: 30,
             clip_paste: true,
             clip_skip_secrets: true,
+            accent: "indigo".into(),
+            look: "auto".into(),
+            dim: "normal".into(),
+            inks: BTreeMap::new(),
+            own_inks: Vec::new(),
+            cam_shape: "circle".into(),
+            cam_size: 0.0,
+            cam_mirror: true,
+            show_card: true,
         }
     }
 }
@@ -207,14 +230,28 @@ pub fn clips_dir() -> PathBuf {
     data_dir().join("clipboard")
 }
 
-pub const DEFAULT_SHORTCUTS: [(&str, &str); 6] = [
+pub const DEFAULT_SHORTCUTS: [(&str, &str); 7] = [
     ("window", "<Alt><Super>1"),
     ("area", "<Alt><Super>2"),
     ("quick", "<Alt><Super>3"),
     ("screencast", "<Alt><Super>4"),
     ("gif", "<Alt><Super>5"),
     ("clipboard", "<Alt><Super>v"),
+    ("full-page", "<Alt><Super>6"),
 ];
+
+/// The colour of every drawing tool.
+pub fn inks() -> crate::core::look::ToolInks {
+    let p = get();
+    crate::core::look::ToolInks::new(&p.inks, &p.own_inks, crate::core::annotation::Palette::stored(p.draw_color))
+}
+
+pub fn set_inks(inks: &crate::core::look::ToolInks) {
+    set(|p| {
+        p.inks = inks.stored();
+        p.own_inks = inks.stored_own();
+    });
+}
 
 /// The accelerator for an action: the user's choice, else the default. Empty means none.
 pub fn shortcut(action: &str) -> String {
@@ -228,13 +265,17 @@ pub fn shortcut(action: &str) -> String {
 
 const SECRET_ATTRS: [&str; 4] = ["service", "net.solutionmax.capio", "account", "amfora-api-key"];
 
-thread_local! {
-    static KEY_CACHE: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+/// For every thread: a locked keyring waits for a password, so Settings asks it off the main thread.
+static KEY_CACHE: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+fn key_cache() -> std::sync::MutexGuard<'static, Option<Option<String>>> {
+    KEY_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The Amfora API key, or None. Read once, then cached.
 pub fn api_key() -> Option<String> {
-    if let Some(k) = KEY_CACHE.with(|c| c.borrow().clone()) {
+    let cached = key_cache().clone();
+    if let Some(k) = cached {
         return k;
     }
     let key = Command::new("secret-tool")
@@ -248,7 +289,7 @@ pub fn api_key() -> Option<String> {
         .filter(|k| !k.is_empty());
     // Only a found key is kept: the keyring can be locked at start, or the key stored later.
     if key.is_some() {
-        KEY_CACHE.with(|c| *c.borrow_mut() = Some(key.clone()));
+        *key_cache() = Some(key.clone());
     }
     key
 }
@@ -266,14 +307,15 @@ pub fn save_api_key(key: &str) -> bool {
     let wrote = child.stdin.take().map(|mut s| s.write_all(key.as_bytes()).is_ok()).unwrap_or(false);
     let ok = wrote && child.wait().map(|s| s.success()).unwrap_or(false);
     if ok {
-        KEY_CACHE.with(|c| *c.borrow_mut() = Some(Some(key.to_string())));
+        *key_cache() = Some(Some(key.to_string()));
     }
     ok
 }
 
 pub fn delete_api_key() {
+    // First, so nothing is uploaded with it while the keyring takes its time.
+    *key_cache() = Some(None);
     let _ = Command::new("secret-tool").arg("clear").args(SECRET_ATTRS).status();
-    KEY_CACHE.with(|c| *c.borrow_mut() = Some(None));
 }
 
 // ---- Open at login ----
@@ -312,11 +354,12 @@ mod tests {
         assert!(p.click_rings && p.window_shadow && p.auto_check);
         assert_eq!(p.countdown, 3);
         assert_eq!(p.image_format, "png");
+        assert!(p.show_card && p.cam_mirror, "what 1.0 added starts at its default after an update");
     }
 
     #[test]
     fn default_shortcuts_mirror_the_mac() {
-        assert_eq!(DEFAULT_SHORTCUTS.len(), 6);
+        assert_eq!(DEFAULT_SHORTCUTS.len(), 7);
         assert!(DEFAULT_SHORTCUTS.iter().all(|(_, k)| k.starts_with("<Alt><Super>")));
     }
 }

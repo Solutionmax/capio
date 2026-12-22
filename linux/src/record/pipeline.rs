@@ -108,7 +108,7 @@ struct Clocked {
 pub struct Recorder {
     pipeline: gst::Pipeline,
     clocked: Arc<Mutex<Clocked>>,
-    /// Encoded bytes on their way into the file: mp4mux only writes the file at the end (faststart).
+    /// Encoded bytes on their way into the file: mp4mux writes them once a second.
     bytes: Arc<AtomicU64>,
     /// Where each source's data enters the pipeline; Stop ends every branch here.
     entries: Vec<gst::Pad>,
@@ -189,7 +189,10 @@ impl Recorder {
         let clocked = Arc::new(Mutex::new(Clocked::default()));
         let bytes = Arc::new(AtomicU64::new(0));
         let mux = make("mp4mux")?;
-        mux.set_property_from_str("faststart", "true");
+        // Written in parts of a second, each with its own index: a recording that is cut off (a crash, no more power) still
+        // opens. At the end it becomes a normal video, and `trimmer::tidy` puts the index at the front.
+        mux.set_property("fragment-duration", 1000u32);
+        mux.set_property_from_str("fragment-mode", "first-moov-then-finalise");
         let sink = make("filesink")?;
         sink.set_property("location", cfg.output.to_string_lossy().to_string());
         pipeline.add_many([&mux, &sink]).map_err(|e| e.to_string())?;
@@ -224,7 +227,7 @@ impl Recorder {
         }
     }
 
-    /// The size so far: the encoded picture and sound (the file itself is written at the end).
+    /// The size so far: the encoded picture and sound (the file itself grows once a second).
     pub fn bytes_written(&self) -> i64 {
         self.bytes.load(Ordering::Relaxed) as i64
     }

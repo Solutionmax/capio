@@ -23,17 +23,7 @@ check(SelectionMath.resize(sel, handle: .right, to: CGPoint(x: 350, y: 999), in:
 check(SelectionMath.resize(sel, handle: .left, to: CGPoint(x: 400, y: 0), in: screen) == CGRect(x: 300, y: 100, width: 100, height: 100), "dragging past the other edge flips")
 check(SelectionMath.move(sel, by: CGVector(dx: 2000, dy: -500), in: screen) == CGRect(x: 800, y: 0, width: 200, height: 100), "move stays on screen")
 check(SelectionMath.pixelRect(CGRect(x: 10.3, y: 5.6, width: 100.4, height: 50.2), scale: 2) == CGRect(x: 21, y: 11, width: 200, height: 101), "pixel rect rounds edges, not sizes")
-check(SelectionMath.barOrigin(selection: sel, barSize: CGSize(width: 300, height: 44), bounds: screen).y == 216, "bar goes under the selection")
-check(SelectionMath.barOrigin(selection: CGRect(x: 0, y: 500, width: 1000, height: 100), barSize: CGSize(width: 300, height: 44), bounds: screen).y == 440, "bar goes above when there is no room below")
-check(SelectionMath.barOrigin(selection: screen, barSize: CGSize(width: 300, height: 44), bounds: screen).y == 540, "bar goes inside for a full screen selection")
-check(BarLayout.slots(width: 600) == [0, 160, 370, 424, 476, 552], "bar: size left, wide Screenshot, small video and GIF, settings right")
-check(BarLayout.slots(width: 1000)[1] == 346, "the capture group is centred under a wide selection")
-check(BarLayout.width(for: CGRect(x: 0, y: 0, width: 120, height: 80), in: screen) == BarLayout.minWidth, "bar keeps a minimum width under a small selection")
-check(BarLayout.width(for: sel.insetBy(dx: -200, dy: 0), in: screen) == 600, "bar is as wide as the selection")
-check(BarLayout.width(for: screen, in: screen) == screen.width - 28, "bar stays on screen for a full screen selection")
-let narrow = BarLayout.slots(width: BarLayout.minWidth)
-check(narrow[0] + BarLayout.label < narrow[1] && narrow[4] + BarLayout.ghost <= narrow[5], "nothing overlaps at the minimum width")
-check(Palette.indigo.luminance < 0.5 && Palette.red.luminance < 0.5 && Palette.yellow.luminance > 0.5 && Palette.green.luminance > 0.5, "text halo: light under indigo and red, dark under yellow and green")
+check(!Palette.indigo.isPale && !Palette.red.isPale && !Palette.green.isPale && Palette.yellow.isPale, "a mark has white around it, only under a pale colour it is dark")
 
 // MARK: toast under the menu bar
 let macBook = CGRect(x: 0, y: 0, width: 1512, height: 982)
@@ -49,36 +39,16 @@ let other = CGRect(x: 1512, y: 200, width: 1920, height: 1080)
 let onOther = ToastPlacement.frame(size: toastSize, screen: other, visible: CGRect(x: 1512, y: 200, width: 1920, height: 1055), safeTop: 0, menuBar: 24)
 check(onOther.maxY - ToastPlacement.cardInset == 1280 - 25 - 12 && onOther.maxX == 3430, "a second screen uses its own top and right edge")
 
-let stripSize = CGSize(width: 430, height: 40)
-// The buttons and the drawing tools never cover each other, wherever the selection is (MacBook screen from above, real sizes).
-let barHeight = BarLayout.prime + 2 * BarLayout.pad
-let realStrip = CGSize(width: 430, height: 40)
-var clashes: [CGRect] = []
-for y in stride(from: 0, through: 960, by: 20) { for h in [20, 60, 120, 300, 600, 982] where CGFloat(y + h) <= macBook.maxY {
-    for x in [0, 300, 900] { for w in [40, 400, 1512] where CGFloat(x + w) <= macBook.maxX {
-        let s = CGRect(x: x, y: y, width: w, height: h)
-        let barW = BarLayout.width(for: s, in: macBook) + 2 * BarLayout.pad
-        let t = SelectionMath.tools(selection: s, barSize: CGSize(width: barW, height: barHeight), stripSize: realStrip, bounds: macBook)
-        let bar = CGRect(origin: t.bar, size: CGSize(width: barW, height: barHeight))
-        let strip = CGRect(origin: t.strip, size: realStrip)
-        if bar.intersects(strip) || !macBook.contains(bar) || !macBook.contains(strip) { clashes.append(s) }
-    } }
-} }
-if let c = clashes.first { print("clash example: \(c), \(clashes.count) in total") }
-check(clashes.isEmpty, "buttons and drawing tools never overlap and stay on screen")
-check(SelectionMath.stripOrigin(selection: CGRect(x: 244, y: 166, width: 524, height: 274), stripSize: stripSize, bounds: screen) == CGPoint(x: 244, y: 116), "tool strip sits above the left edge")
-check(SelectionMath.stripOrigin(selection: CGRect(x: 330, y: 230, width: 300, height: 140), stripSize: stripSize, bounds: screen) == CGPoint(x: 265, y: 180), "tool strip is centred on a narrow selection")
-check(SelectionMath.stripOrigin(selection: CGRect(x: 0, y: 20, width: 1000, height: 500), stripSize: stripSize, bounds: screen) == CGPoint(x: 8, y: 30), "tool strip moves inside without room above")
-check(SelectionMath.stripOrigin(selection: CGRect(x: 900, y: 300, width: 100, height: 100), stripSize: stripSize, bounds: screen).x == 562, "tool strip stays on screen")
 
 // MARK: annotations
-check(Tool.forKey("O") == .obfuscate && Tool.forKey("x") == nil, "letter shortcuts")
+check(Tool.forKey("O") == .obfuscate && Tool.forKey("b") == .obfuscate && Tool.forKey("x") == nil, "letter shortcuts, blur also under the letter it had before 1.0")
 check(!Annotation(tool: .arrow, color: Palette.indigo, points: [.zero, CGPoint(x: 3, y: 3)]).isMeaningful, "a click is no arrow")
 check(Annotation(tool: .arrow, color: Palette.indigo, points: [.zero, CGPoint(x: 30, y: 0)]).isMeaningful, "a drag is an arrow")
 check(!Annotation(tool: .text, color: Palette.indigo, points: [.zero], text: "  ").isMeaningful, "blank text is dropped")
 let arrow = AnnotationRenderer.arrowPath(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 110, y: 10))
-check(arrow.contains(CGPoint(x: 108, y: 10)) && !arrow.contains(CGPoint(x: 115, y: 10)), "arrow tip ends at the target")
-check(arrow.contains(CGPoint(x: 90, y: 16)) && !arrow.contains(CGPoint(x: 50, y: 18)), "head is wide, shaft is thin")
+check(abs(arrow.boundingBox.maxX - 110) < 0.01 && arrow.boundingBox.minX == 10, "arrow tip ends at the target")
+check(abs(arrow.boundingBox.height - 2 * 22 * sin(0.56)) < 0.01, "the head grows with the length, up to a point")
+check(abs(AnnotationRenderer.arrowPath(from: .zero, to: CGPoint(x: 900, y: 0)).boundingBox.height - 2 * 24 * sin(0.56)) < 0.01, "a long arrow has no huge head")
 
 func pixel(_ ctx: CGContext, _ x: Int, _ yFromTop: Int) -> (UInt8, UInt8, UInt8, UInt8) {
     let p = ctx.data!.assumingMemoryBound(to: UInt8.self)
@@ -101,13 +71,15 @@ check(edge.0 > 200 && edge.1 < 90, "rectangle edge is red at the top left origin
 check(pixel(ctx, 35, 25) == (255, 255, 255, 255), "rectangle is not filled")
 let hl = pixel(ctx, 150, 75)
 check(hl.0 > 230 && hl.2 < 200, "highlight tints yellow (got \(hl))")
-let ring = pixel(ctx, 150, 13)
+let ring = pixel(ctx, 150, 10)
 check(ring.0 > 200 && ring.1 > 200, "number has a white ring (got \(ring))")
 let dot = pixel(ctx, 142, 25)
 check(dot.2 > 200 && dot.0 < 140, "number disc is indigo (got \(dot))")
 let digitWhite = (-5...5).contains { dx in (-5...5).contains { dy in let q = pixel(ctx, 150 + dx, 25 + dy); return q.0 > 230 && q.1 > 230 && q.2 > 230 } }
 check(digitWhite, "number shows a white digit inside the disc")
 check(AnnotationRenderer.textBounds("This amount is wrong", at: CGPoint(x: 5, y: 5)).width > 150, "text has a measurable width")
+let textTag = AnnotationRenderer.tagRect("New price", at: CGPoint(x: 50, y: 40))
+check(textTag.contains(AnnotationRenderer.textBounds("New price", at: CGPoint(x: 50, y: 40))) && textTag.minX == 39 && textTag.height == 32, "text sits in the middle of its tag")
 
 // MARK: history
 let dir = FileManager.default.temporaryDirectory.appendingPathComponent("capio-selftest-\(UUID().uuidString)")
@@ -288,8 +260,8 @@ check(Shortcut.label(keyCode: 49, characters: " ") == "Space" && Shortcut.label(
 check(Shortcut.label(keyCode: 117, characters: "\u{F728}") == "⌦" && Shortcut.label(keyCode: 116, characters: "\u{F72C}") == "Page Up", "keys without a character have a name")
 check(Shortcut.label(keyCode: 200, characters: "\u{F72C}") == "" && !Shortcut(keyCode: 200, modifiers: ctrlCmd, label: "").isValid, "a key without a name is no shortcut")
 check(Shortcut.carbon(cocoaFlags: (1 << 20) | (1 << 18)) == ctrlCmd && Shortcut.carbon(cocoaFlags: (1 << 16) | (1 << 19)) == Shortcut.option, "Cocoa flags to Carbon, caps lock ignored")
-check(Set(ShortcutAction.allCases.map(\.id)).count == 6 && Set(ShortcutAction.allCases.map { $0.standard.keyCode }).count == 6, "six actions, six different standard keys")
-check(ShortcutAction.captures.map(\.id) == [1, 2, 3, 4, 5] && !ShortcutAction.captures.contains(.clipboard) && ShortcutAction.clipboard.standard.display == "⇧⌘V",
+check(Set(ShortcutAction.allCases.map(\.id)).count == ShortcutAction.allCases.count && Set(ShortcutAction.allCases.map { $0.standard.keyCode }).count == ShortcutAction.allCases.count, "every action has standard keys of its own")
+check(ShortcutAction.captures.map(\.id) == [1, 2, 3, 7, 4, 5] && !ShortcutAction.captures.contains(.clipboard) && ShortcutAction.clipboard.standard.display == "⇧⌘V",
       "the capture actions keep their numbers; the clipboard list is ⇧⌘V and not in the menu")
 let std = ShortcutSet.standard
 check(ShortcutSet(stored: [:]) == std && ShortcutSet(stored: std.stored) == std && std[.area] == two, "no preferences means the standard keys")
@@ -705,13 +677,8 @@ do {
     check(clip("first line\n\n   second line  \n").title == "first line second line" && shot.title == "Image, 1240 × 680", "clipboard: a row shows the text on one line, or the picture's size")
     var utc = Calendar(identifier: .gregorian)
     utc.timeZone = TimeZone(identifier: "UTC")!
-    check(clip("x").detail(now: now, calendar: utc) == "Mail · 14:40" && shot.detail(now: now, calendar: utc) == "Capio · 149 KB · 14:39", "clipboard: app and time, with the size for a picture")
-    check(ClipRules.footer(count: 42, days: 30) == "42 items · 30 days" && ClipRules.footer(count: 1, days: 1) == "1 item · 1 day" && ClipRules.footer(count: 3, days: 0) == "3 items", "clipboard: the footer")
-
-    let visible = CGRect(x: 0, y: 0, width: 1440, height: 875), size = CGSize(width: 356, height: 456)
-    check(ClipRules.origin(mouse: CGPoint(x: 400, y: 700), size: size, visible: visible) == CGPoint(x: 400, y: 244), "clipboard: the list hangs from the mouse")
-    check(ClipRules.origin(mouse: CGPoint(x: 1400, y: 100), size: size, visible: visible) == CGPoint(x: 1084, y: 0), "clipboard: near the right and bottom edge the list stays on screen")
-    check(ClipRules.origin(mouse: CGPoint(x: -50, y: 2000), size: size, visible: visible) == CGPoint(x: 0, y: 419), "clipboard: a mouse off this screen still gives a place on it")
+    check(clip("x").place(now: now, calendar: utc) == "Mail, 14:40" && shot.place(now: now.addingTimeInterval(86_400), calendar: utc) == "Capio, Yesterday", "clipboard: app and time, the day once it is another one")
+    check(ClipRules.footer(count: 42, days: 30) == "42 items, kept for 30 days" && ClipRules.footer(count: 1, days: 1) == "1 item, kept for 1 day" && ClipRules.footer(count: 3, days: 0) == "3 items, kept for ever", "clipboard: the footer")
 
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("capio-selftest-clip-\(UUID().uuidString)")
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -765,6 +732,12 @@ do {
         try store.clear()
         let left = (try? FileManager.default.contentsOfDirectory(atPath: store.folder.path)) ?? ["?"]
         check(store.items.isEmpty && ClipStore(indexURL: index).items.isEmpty && left.isEmpty, "clipboard: Clear History takes everything, pinned too, and leaves an empty folder")
+        try store.add(shot, files: ["a.png": Data([1, 2, 3])], keep: 20, days: 0, now: now)
+        try Data("{".utf8).write(to: index)
+        let broken = ClipStore(indexURL: index), picture = store.url(for: "a.png").path
+        let survives = broken.items.isEmpty && ClipStore(indexURL: index).items.isEmpty && FileManager.default.fileExists(atPath: picture)
+        try broken.clear()
+        check(survives && !FileManager.default.fileExists(atPath: picture), "clipboard: an index that cannot be read costs no pictures, until Clear History")
         let secret = (digest: "abc", at: now)
         check(ClipRules.isSecretEcho("abc", of: secret, now: now.addingTimeInterval(1)) && !ClipRules.isSecretEcho("abc", of: secret, now: now.addingTimeInterval(ClipRules.secretEcho + 0.1))
               && !ClipRules.isSecretEcho("other", of: secret, now: now) && !ClipRules.isSecretEcho(nil, of: secret, now: now) && !ClipRules.isSecretEcho("abc", of: nil, now: now),
@@ -774,4 +747,428 @@ do {
     }
 }
 
-print("capio-selftest with 0.9.5: \(checks) checks passed")
+// MARK: 1.0.0 look, colours per tool, full page
+do {
+    check(RGBA(hexText: "#5b5cf0") == Palette.indigo && RGBA(hexText: "fff")?.hexText == "#FFFFFF" && RGBA(hexText: "#12345") == nil && RGBA(hexText: "zzzzzz") == nil,
+          "hex: with and without #, short form, nothing else")
+    for (name, c) in Palette.all {
+        let p = c.hsb
+        check(RGBA(h: p.h, s: p.s, b: p.b).hexText == c.hexText, "hue and back: \(name)")
+    }
+    check(RGBA(hex: 0x808080).hsb.s == 0, "a grey has no saturation")
+    // White text on every accent, and the light one on dark glass: readable (WCAG 4.5).
+    func linear(_ v: CGFloat) -> CGFloat { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+    func lum(_ c: RGBA) -> CGFloat { 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b) }
+    func contrast(_ a: RGBA, _ b: RGBA) -> CGFloat { (max(lum(a), lum(b)) + 0.05) / (min(lum(a), lum(b)) + 0.05) }
+    for a in AccentChoice.allCases {
+        check(contrast(a.base, RGBA(hex: 0xFFFFFF)) >= 4.5, "white on \(a.title) reads: \(contrast(a.base, RGBA(hex: 0xFFFFFF)))")
+        check(contrast(a.track, RGBA(hex: 0xFFFFFF)) >= 4.5 && contrast(a.lit, RGBA(hex: 0x1B232B)) >= 4.5, "\(a.title): track under white, light on dark glass")
+    }
+    check(AccentChoice(stored: nil) == .indigo && AccentChoice(stored: "yellow") == .indigo && LookChoice(stored: nil) == .auto && DimChoice(stored: "x") == .normal, "unknown look choices fall back")
+
+    let fresh = ToolInks()
+    check(ToolInks.tools.allSatisfy { fresh[$0] == ($0 == .highlight ? Palette.yellow : Palette.indigo) }, "every tool starts indigo, the marker yellow")
+    check(ToolInks(legacy: Palette.red)[.text] == Palette.red && ToolInks(legacy: Palette.red)[.highlight] == Palette.red, "the drawing colour from before 1.0 stays")
+    let mixed = RGBA(hex: 0x0EA5B7)
+    let inks = fresh.setting(mixed, for: .text).remembering(mixed)
+    check(inks[.text] == mixed && inks[.arrow] == Palette.indigo && inks.own == [mixed], "one tool changes, the others stay")
+    check(ToolInks(stored: inks.stored, own: inks.storedOwn) == inks, "colours survive a restart")
+    check(inks.remembering(mixed).own.count == 1 && inks.remembering(Palette.red).own == [mixed], "own colours: no doubles, none of the five")
+    check([1, 2, 3, 4].reduce(fresh) { $0.remembering(RGBA(hex: UInt32($1))) }.own.map(\.hexText) == ["#000004", "#000003", "#000002"], "own colours: the last three")
+    check(ToolInks.tools.allSatisfy { inks.settingAll(Palette.green)[$0] == Palette.green }, "use for all tools")
+    check(fresh.setting(mixed, for: .obfuscate) == fresh, "blur has no colour")
+
+    check(ShortcutSet(stored: [:])[.fullPage]?.label == "6" && ShortcutAction.clipboard.id == 6 && ShortcutAction.fullPage.id == 7, "full page is ⌃⌘6, the other numbers stay")
+    let taken = ShortcutSet(stored: ["area": ShortcutAction.fullPage.standard.stored])
+    check(taken[.fullPage] == nil && taken[.area]?.label == "6", "someone who already uses ⌃⌘6 keeps it")
+
+    let old = Data(#"{"id":"7C4E5A0E-58A5-4B3B-8E9B-0F0A5D0C1B2A","fileName":"a.png","kind":"screenshot","createdAt":0,"bytes":1,"pixelWidth":10,"pixelHeight":30}"#.utf8)
+    let read = try? JSONDecoder().decode(CaptureRecord.self, from: old)
+    check(read != nil && read?.app == nil && read?.isLong == true, "a capture from 0.9 has no app and still reads")
+    let named = CaptureRecord(fileName: "a", kind: .gif, createdAt: Date(), bytes: 1, pixelWidth: 1, pixelHeight: 1, app: "Safari", appID: "com.apple.Safari")
+    check(named.with(ocrText: "x").uploaded(link: "l", fileId: "f", shareId: "s").trimmed(bytes: 2, duration: 1).withoutUpload().app == "Safari", "the app stays with a capture")
+}
+
+/// A page with lines of "text", empty bands and a picture, drawn the same every time.
+func testPage(width: Int, height: Int) -> CGImage {
+    let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    var seed: UInt64 = 42
+    func next(_ n: Int) -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int(seed >> 33) % n }
+    var y = 20
+    while y < height - 30 {
+        if next(9) == 0 { y += 90 + next(140); continue } // an empty band
+        ctx.setFillColor(CGColor(gray: CGFloat(next(60)) / 100, alpha: 1))
+        var x = 30
+        while x < width - 90 { let w = 14 + next(70); ctx.fill(CGRect(x: x, y: height - y - 11, width: w, height: 11)); x += w + 8 }
+        y += 24
+    }
+    return ctx.makeImage()!
+}
+/// What the screen shows at `offset`: the page, under a bar that stays at the top and over one that stays at the bottom.
+func testView(_ page: CGImage, offset: Int, height: Int, head: Int = 0, foot: Int = 0, spot: Int = 0) -> CGImage {
+    let ctx = CGContext(data: nil, width: page.width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    ctx.draw(page.cropping(to: CGRect(x: 0, y: offset, width: page.width, height: height))!, in: CGRect(x: 0, y: 0, width: page.width, height: height))
+    for (y, h, g) in [(height - head, head, 0.25), (0, foot, 0.4)] where h > 0 {
+        ctx.setFillColor(CGColor(gray: g, alpha: 1)); ctx.fill(CGRect(x: 0, y: y, width: page.width, height: h))
+        ctx.setFillColor(CGColor(gray: 0.95, alpha: 1)); ctx.fill(CGRect(x: 40, y: y + h / 3, width: 120, height: h / 3))
+    }
+    if spot > 0 { ctx.setFillColor(CGColor(gray: CGFloat(spot % 10) / 10, alpha: 1)); ctx.fill(CGRect(x: 200, y: height / 2, width: 60, height: 40)) }
+    return ctx.makeImage()!
+}
+func grey(_ i: CGImage) -> [UInt8] {
+    var px = [UInt8](repeating: 0, count: i.width * i.height)
+    px.withUnsafeMutableBytes { p in
+        CGContext(data: p.baseAddress, width: i.width, height: i.height, bitsPerComponent: 8, bytesPerRow: i.width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+            .draw(i, in: CGRect(x: 0, y: 0, width: i.width, height: i.height))
+    }
+    return px
+}
+do {
+    let page = testPage(width: 640, height: 3000), view = 700
+    for (name, head, foot, spot) in [("plain", 0, 0, false), ("bars at the top and the bottom", 60, 44, false), ("something moves in the page", 0, 0, true)] {
+        let s = PageStitcher()
+        var offset = 0, n = 0
+        check(s.add(testView(page, offset: 0, height: view, head: head, foot: foot, spot: spot ? 3 : 0)) == .first, "full page, \(name): first part")
+        while offset < 3000 - view {
+            let by = min([310, 277, 355, 123][n % 4], 3000 - view - offset)
+            offset += by; n += 1
+            let step = s.add(testView(page, offset: offset, height: view, head: head, foot: foot, spot: spot ? 3 + n : 0), expected: 320)
+            check(step == .added(by), "full page, \(name): part \(n) moved \(by), measured \(step)")
+        }
+        check(s.add(testView(page, offset: offset, height: view, head: head, foot: foot, spot: spot ? 9 : 0), expected: 320) == .still, "full page, \(name): the end does not move")
+        check(s.height == 3000 && s.parts == n + 1, "full page, \(name): as long as the page, got \(s.height)")
+        guard let out = s.picture() else { check(false, "full page: a picture"); break }
+        check(out.width == 640 && out.height == 3000, "full page, \(name): size of the picture")
+        if !spot {
+            let got = grey(out), want = grey(page)
+            let from = head * 640, to = (3000 - foot) * 640
+            let wrong = (from..<to).filter { abs(Int(got[$0]) - Int(want[$0])) > 3 }.count
+            check(wrong == 0, "full page, \(name): every pixel of the page is there, \(wrong) are not")
+        }
+        check(s.picture(maxPixelWidth: 160)?.height == 750 && s.picture(maxPixelWidth: 480)?.height == 2250, "full page: a small one for the preview")
+    }
+    // A list: every line looks like the next one, only its small number tells them apart. No line is lost or there twice.
+    let list: CGImage = {
+        let ctx = CGContext(data: nil, width: 640, height: 3600, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 640, height: 3600))
+        let digits = [0x7B6F, 0x2C97, 0x73E7, 0x72CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF]
+        for line in 0..<90 {
+            let top = 3600 - line * 40
+            ctx.setFillColor(CGColor(gray: 0.89, alpha: 1)); ctx.fill(CGRect(x: 10, y: top - 36, width: 560, height: 32))
+            ctx.setFillColor(CGColor(gray: 0.15, alpha: 1)); ctx.fill(CGRect(x: 24, y: top - 25, width: 90, height: 11))
+            for (place, digit) in [line / 10, line % 10].enumerated() {
+                for dot in 0..<15 where digits[digit] >> (14 - dot) & 1 == 1 {
+                    ctx.fill(CGRect(x: 120 + place * 12 + dot % 3 * 3, y: top - 16 - dot / 3 * 3, width: 3, height: 3))
+                }
+            }
+        }
+        return ctx.makeImage()!
+    }()
+    for (name, head, foot) in [("a list", 0, 0), ("a list between bars", 60, 44)] {
+        for (asked, isExact) in [(300, true), (320, true), (337, true), (240, false), (93, false)] {
+            let s = PageStitcher()
+            _ = s.add(testView(list, offset: 0, height: view, head: head, foot: foot))
+            var offset = 0
+            while offset < 3600 - view {
+                let by = min(asked, 3600 - view - offset)
+                offset += by
+                let step = s.add(testView(list, offset: offset, height: view, head: head, foot: foot), expected: isExact ? asked : nil, isExact: isExact)
+                check(step == .added(by), "full page, \(name), \(asked): at \(offset) moved \(by), measured \(step)")
+            }
+            check(s.height == 3600, "full page, \(name), \(asked): height \(s.height) of 3600")
+        }
+    }
+    // The end of a list comes long before the distance that was asked for, or somebody scrolls nearly out of reach.
+    for (from, by, asked) in [(3600 - 1440 - 100, 100, 720), (0, 1300, 1300), (0, 60, 900)] {
+        let s = PageStitcher()
+        _ = s.add(testView(list, offset: from, height: 1440))
+        let step = s.add(testView(list, offset: from + by, height: 1440), expected: asked, isExact: true)
+        check(step == .added(by), "full page, a list: asked \(asked), moved \(by), measured \(step)")
+    }
+    // The menu of a manual or a mailbox: it stands still next to the page, and one line in it lights up as the page goes by.
+    let menu = testPage(width: 640, height: view).cropping(to: CGRect(x: 30, y: 0, width: 330, height: view))!
+    for (name, page) in [("a page", page), ("a list", list)] {
+        for (asked, isExact, lights) in [(350, true, false), (320, true, true), (337, true, true), (240, false, false)] {
+            func part(_ offset: Int, spins: Bool = false) -> CGImage {
+                let ctx = CGContext(data: nil, width: 640, height: view, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+                ctx.draw(testView(page, offset: offset, height: view), in: CGRect(x: 0, y: 0, width: 640, height: view))
+                ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: 240, y: 0, width: 360, height: view))
+                ctx.draw(menu, in: CGRect(x: 260, y: 0, width: 330, height: view))
+                ctx.setFillColor(CGColor(gray: 0.78, alpha: 1))
+                if lights { ctx.fill(CGRect(x: 260, y: view - offset / 90 * 20 - 14, width: 300, height: 14)) }
+                if spins { ctx.fill(CGRect(x: 300, y: 330, width: 12, height: 12)) }
+                return ctx.makeImage()!
+            }
+            let s = PageStitcher(), end = page.height - view
+            _ = s.add(part(0))
+            var offset = 0
+            while offset < end {
+                let by = min(asked, end - offset)
+                offset += by
+                let step = s.add(part(offset), expected: isExact ? asked : nil, isExact: isExact)
+                check(step == .added(by), "full page, \(name) next to a menu, \(asked): at \(offset) moved \(by), measured \(step)")
+            }
+            let step = s.add(part(offset, spins: true), expected: isExact ? asked : nil, isExact: isExact)
+            check(step == .still && s.height == page.height, "full page, \(name) next to a menu, \(asked): the end, \(step), height \(s.height)")
+        }
+    }
+    // The field at the bottom of a chat with a caret in it, over a list that moves by whole lines: the bar is there once.
+    do {
+        let s = PageStitcher(), foot = 80
+        func part(_ n: Int) -> CGImage {
+            let ctx = CGContext(data: nil, width: 640, height: 800, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            ctx.draw(testView(list, offset: n * 400, height: 800, foot: foot), in: CGRect(x: 0, y: 0, width: 640, height: 800))
+            ctx.setFillColor(CGColor(gray: n % 2 == 0 ? 0.4 : 0.98, alpha: 1)); ctx.fill(CGRect(x: 200, y: 20, width: 2, height: 16))
+            return ctx.makeImage()!
+        }
+        _ = s.add(part(0))
+        for n in 1...7 { let step = s.add(part(n), expected: 400, isExact: true); check(step == .added(400), "full page, a caret in the bar: part \(n), \(step)") }
+        let got = grey(s.picture()!), want = grey(list)
+        let wrong = (0..<(3600 - foot)).filter { y in (0..<640).contains { abs(Int(got[y * 640 + $0]) - Int(want[y * 640 + $0])) > 3 } }
+        check(s.height == 3600 && wrong.isEmpty, "full page, a caret in the bar: \(wrong.count) rows are not the page, \(wrong.prefix(3))")
+    }
+    // A page with a part of almost three screens where there is nothing to see: only the asked distance tells how long it is.
+    let gappy: CGImage = {
+        let ctx = CGContext(data: nil, width: 640, height: 4200, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+        ctx.draw(testPage(width: 640, height: 4200), in: CGRect(x: 0, y: 0, width: 640, height: 4200))
+        ctx.setFillColor(CGColor(gray: 1, alpha: 1)); ctx.fill(CGRect(x: 0, y: 4200 - 2850, width: 640, height: 1950))
+        return ctx.makeImage()!
+    }()
+    for (name, head, foot) in [("an empty part", 0, 0), ("an empty part between bars", 60, 44)] {
+        let s = PageStitcher()
+        var offset = 0, empties = 0
+        _ = s.add(testView(gappy, offset: 0, height: view, head: head, foot: foot))
+        while offset < 4200 - view {
+            let by = min(300, 4200 - view - offset)
+            offset += by
+            let step = s.add(testView(gappy, offset: offset, height: view, head: head, foot: foot), expected: 300, isExact: true)
+            if step == .empty { empties += 1 } else if case .added = step {} else { check(false, "full page, \(name): part at \(offset) is \(step)") }
+        }
+        check(empties >= 3 && s.height == 4200, "full page, \(name): \(empties) empty steps, height \(s.height) of 4200")
+        let got = grey(s.picture()!), want = grey(gappy), from = head * 640, to = (4200 - foot) * 640
+        check((from..<to).filter { abs(Int(got[$0]) - Int(want[$0])) > 3 }.isEmpty, "full page, \(name): every pixel is there")
+        check(s.add(testView(gappy, offset: offset, height: view, head: head, foot: foot), expected: 300, isExact: true) == .still, "full page, \(name): the end does not move")
+    }
+    // Scrolled by hand: the trackpad says about how far, a few pixels before or after the picture shows it.
+    do {
+        let s = PageStitcher()
+        _ = s.add(testView(gappy, offset: 0, height: view, head: 60))
+        for (n, offset) in stride(from: 100, through: 3500, by: 100).enumerated() {
+            let step = s.add(testView(gappy, offset: offset, height: view, head: 60), expected: 100 + [0, 3, -3][n % 3], isExact: true)
+            check(step != .lost && step != .still, "full page by hand: part at \(offset) is \(step)")
+        }
+        let got = grey(s.picture()!), want = grey(gappy), after = 1340 * 640
+        check(abs(s.height - 4200) <= 6 && zip(got.suffix(after), want.suffix(after)).allSatisfy { abs(Int($0) - Int($1)) <= 3 }, "full page by hand: height \(s.height), all of the page after the empty part")
+        // Nothing says how far: the empty part gets shorter, what comes up after it is there.
+        let t = PageStitcher()
+        _ = t.add(testView(gappy, offset: 1500, height: view))
+        let step = t.add(testView(gappy, offset: 2300, height: view)), end = grey(t.picture()!), last = 140 * 640
+        check(step != .lost && zip(end.suffix(last), grey(testView(gappy, offset: 2300, height: view)).suffix(last)).allSatisfy { abs(Int($0) - Int($1)) <= 3 }, "full page by hand: the page goes on after an empty part, \(step)")
+    }
+    // Round corners of the window at the bottom of every part: not in the middle of the picture.
+    do {
+        func cornered(_ offset: Int) -> CGImage {
+            let ctx = CGContext(data: nil, width: 640, height: view, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            ctx.addPath(CGPath(roundedRect: CGRect(x: 0, y: 0, width: 640, height: view + 60), cornerWidth: 24, cornerHeight: 24, transform: nil)); ctx.clip()
+            ctx.draw(testView(gappy, offset: offset, height: view, head: 60), in: CGRect(x: 0, y: 0, width: 640, height: view))
+            return ctx.makeImage()!
+        }
+        let s = PageStitcher(margin: 30)
+        _ = s.add(cornered(0))
+        for offset in stride(from: 350, through: 3500, by: 350) { check(![.lost, .still].contains(s.add(cornered(offset), expected: 350, isExact: true)), "full page, round corners: part at \(offset)") }
+        let got = grey(s.picture()!), want = grey(gappy)
+        check(s.height == 4200 && (60 * 640..<4170 * 640).allSatisfy { abs(Int(got[$0]) - Int(want[$0])) <= 3 }, "full page: round corners only at the very end")
+    }
+    // The scroll bar that comes up while the page moves: in every part but the first, and gone again at the very end.
+    for (name, source, foot) in [("a page", page, 0), ("a page with an empty part", gappy, 0), ("a bar at the bottom", page, 44)] {
+        func scrolled(_ offset: Int) -> CGImage {
+            let ctx = CGContext(data: nil, width: 640, height: view, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            ctx.draw(testView(source, offset: offset, height: view, foot: foot), in: CGRect(x: 0, y: 0, width: 640, height: view))
+            let high = view * view / source.height, y = (view - high) * offset / (source.height - view)
+            ctx.setFillColor(CGColor(gray: 0, alpha: 0.5))
+            ctx.addPath(CGPath(roundedRect: CGRect(x: 630, y: view - y - high, width: 7, height: high), cornerWidth: 3.5, cornerHeight: 3.5, transform: nil)); ctx.fillPath()
+            return ctx.makeImage()!
+        }
+        let s = PageStitcher(), end = source.height - view
+        _ = s.add(testView(source, offset: 0, height: view, foot: foot))
+        var offset = 0
+        while offset < end { let by = min(300, end - offset); offset += by; _ = s.add(scrolled(offset), expected: 300, isExact: true) }
+        check(s.add(testView(source, offset: end, height: view, foot: foot)) == .still, "scroll bar, \(name): the end once more")
+        check(s.still >= foot && s.still < foot + 24, "scroll bar, \(name): \(s.still) rows stand still")
+        let got = grey(s.picture()!), want = grey(source), rows = source.height - foot
+        let wrong = (0..<rows).filter { y in (600..<640).contains { abs(Int(got[y * 640 + $0]) - Int(want[y * 640 + $0])) > 3 } }
+        let small = s.picture(maxPixelWidth: 160).map(grey)
+        check(s.picture(isLast: true).map(grey) == got && s.picture(maxPixelWidth: 160).map(grey) == small, "full page, \(name): the last picture is the same one, and a small one can still be made")
+        check(s.height == source.height && wrong.isEmpty, "scroll bar, \(name): \(wrong.count) rows still have it, \(wrong.prefix(4))")
+    }
+    let here = testView(page, offset: 400, height: view), there = testView(page, offset: 650, height: view)
+    check(PageStitcher.distance(from: here, to: there) == 250 && PageStitcher.distance(from: there, to: here) == -250 && PageStitcher.distance(from: here, to: here) == 0, "full page: how far back to where the page was")
+    check(PageStitcher.isQuiet(here, here) && !PageStitcher.isQuiet(here, testView(page, offset: 401, height: view)), "full page: one line further is not quiet")
+    let jump = PageStitcher()
+    _ = jump.add(testView(page, offset: 0, height: view))
+    check(jump.add(testView(page, offset: 1500, height: view)) == .lost && jump.height == view, "full page: no overlap is no part")
+    check(jump.add(testView(page, offset: 300, height: view)) == .added(300), "full page: back in reach goes on")
+    let blank = CGContext(data: nil, width: 640, height: view, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    blank.setFillColor(CGColor(gray: 1, alpha: 1)); blank.fill(CGRect(x: 0, y: 0, width: 640, height: view))
+    blank.setFillColor(CGColor(gray: 0.1, alpha: 1)); blank.fill(CGRect(x: 60, y: view - 40, width: 200, height: 20))
+    let empty = PageStitcher()
+    _ = empty.add(blank.makeImage()!)
+    blank.setFillColor(CGColor(gray: 1, alpha: 1)); blank.fill(CGRect(x: 0, y: 0, width: 640, height: view))
+    blank.setFillColor(CGColor(gray: 0.1, alpha: 1)); blank.fill(CGRect(x: 300, y: 60, width: 200, height: 20))
+    check(empty.add(blank.makeImage()!, expected: 320) == .lost, "full page: an overlap with nothing in it is not guessed at")
+    let short = PageStitcher(maxHeight: 900)
+    _ = short.add(testView(page, offset: 0, height: view))
+    check(short.add(testView(page, offset: 300, height: view)) == .full, "full page: stops at the longest picture")
+}
+
+// MARK: 1.0 bar
+let glide = (0..<120).reduce(Spring(0).going(to: 100, response: 0.3, damping: 0.8)) { s, _ in s.stepped(1.0 / 120) }
+check(glide.isAtRest && abs(glide.value - 100) < 0.1, "a spring arrives, got \(glide.value)")
+let coarse = (0..<6).reduce(Spring(0).going(to: 100, response: 0.3, damping: 0.8)) { s, _ in s.stepped(1.0 / 60) }
+let fine = (0..<24).reduce(Spring(0).going(to: 100, response: 0.3, damping: 0.8)) { s, _ in s.stepped(1.0 / 240) }
+check(abs(coarse.value - fine.value) < 0.001, "a spring is at the same place at any frame rate")
+let turned = coarse.going(to: 0)
+check(turned.value == coarse.value && turned.velocity == coarse.velocity && turned.target == 0, "a spring turns round without a jump")
+let boxAt = SpringRect(sel, radius: 10).going(to: screen, radius: 0)
+check(boxAt.rect == sel && boxAt.target == screen && !boxAt.isAtRest, "an edge starts where it is")
+check((0..<240).reduce(boxAt) { s, _ in s.stepped(1.0 / 120) }.rect == screen, "an edge ends where it goes")
+
+let under = BarPlace.frame(selection: sel, width: 300, in: screen)
+check(under == CGRect(x: 50, y: 218, width: 300, height: 56), "the bar goes under the selection, centred, got \(under)")
+check(BarPlace.frame(selection: CGRect(x: 0, y: 500, width: 1000, height: 100), width: 300, in: screen).maxY == 482, "the bar goes above without room below")
+check(BarPlace.frame(selection: screen, width: 300, in: screen).maxY == 582, "the bar goes inside a selection that fills the screen")
+check(BarPlace.spot(selection: CGRect(x: 0, y: 90, width: 1000, height: 510), in: screen, top: 38) == .inside, "never up there where the notch is")
+let row = BarPlace.pods(widths: [380, 416, 104])
+check(row.map(\.mid) == [-268, 138, 406] && row.map(\.width) == [380, 416, 104], "groups side by side around the middle, got \(row.map(\.mid))")
+check(BarPlace.pods(widths: [104])[0].mid == 0 && BarPlace.pods(widths: []).isEmpty, "one group is in the middle")
+var lost: [String] = []
+let tagSize = CGSize(width: 150, height: 28)
+for y in stride(from: 0, through: 960, by: 20) { for h in [20, 60, 120, 300, 600, 982] where CGFloat(y + h) <= macBook.maxY {
+    for x in [0, 300, 900, 1470] { for w in [40, 400, 1512] where CGFloat(x + w) <= macBook.maxX {
+        let s = CGRect(x: x, y: y, width: w, height: h)
+        let bar = BarPlace.frame(selection: s, width: 930, in: macBook, top: 38)
+        let tag = CGRect(origin: BarPlace.tag(size: tagSize, selection: s, in: macBook, top: 38).origin, size: tagSize)
+        if !macBook.contains(bar) || !macBook.contains(tag) || bar.intersects(tag) { lost.append("\(s): bar \(bar) tag \(tag)") }
+    } }
+} }
+check(lost.isEmpty, "bar and size stay on the screen and apart, \(lost.count) do not: \(lost.first ?? "")")
+check(SelectionMath.handle(at: CGPoint(x: 150, y: 97), on: sel) == .top && SelectionMath.handle(at: CGPoint(x: 150, y: 97), on: sel, edges: false) == nil, "the whole edge is a grip, not while drawing")
+check(SelectionMath.handle(at: CGPoint(x: 150, y: 80), on: sel) == nil && SelectionMath.handle(at: CGPoint(x: 400, y: 100), on: sel) == nil, "beside the edge is no grip")
+
+let page = CGRect(x: 100, y: 50, width: 1000, height: 700), pageScreen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+let around = { (area: CGRect, picked: Bool) in PageFrame.around(area, picked: picked, windows: [page], in: pageScreen) }
+check(around(CGRect(x: 300, y: 200, width: 200, height: 100), false) == page, "full page takes the window around a small area")
+check(around(CGRect(x: 300, y: 120, width: 780, height: 620), false) == CGRect(x: 300, y: 120, width: 780, height: 620), "full page keeps an area that is most of its window")
+check(around(page, true) == page && around(pageScreen, true) == page, "full page keeps a picked window, a picked screen becomes the window in it")
+check(around(CGRect(x: 1200, y: 800, width: 100, height: 60), false) == CGRect(x: 1200, y: 800, width: 100, height: 60), "full page without a window keeps the area")
+
+let teal = RGBA(hex: 0x0EA5B7)
+let once = ToolInks().setting(teal, for: .pen).remembering(teal).remembering(RGBA(hex: 0x112233), instead: teal)
+check(once.own.map(\.hexText) == ["#112233"], "a colour that is still being mixed is one colour in the row")
+check(once.remembering(teal).remembering(RGBA(hex: 0x112233)).own.map(\.hexText) == [teal.hexText, "#112233"], "picking an own colour again keeps the row as it is")
+
+let stage = CGRect(x: 1000, y: -300, width: 800, height: 500)
+for shape in CamShape.allCases { for size in CamPlace.sizes { for area in [stage, CGRect(x: 0, y: 0, width: 90, height: 60)] {
+    let box = CamPlace.box(shape, size: size, in: area.size)
+    for right in [true, false] { for top in [true, false] {
+        let f = CamPlace.frame(box.size, in: area, corner: CamPlace.Corner(isRight: right, isTop: top))
+        check(area.contains(f) && CamPlace.corner(of: f, velocity: .zero, in: area) == CamPlace.Corner(isRight: right, isTop: top), "webcam \(shape) \(size) stays in its corner of \(area)")
+    } }
+} } }
+let cam = CGRect(x: 1020, y: -280, width: 164, height: 164)
+check(CamPlace.corner(of: cam, velocity: CGVector(dx: 3000, dy: 0), in: stage) == CamPlace.Corner(isRight: true, isTop: false), "a thrown webcam goes on to the side it was thrown at")
+check(CamPlace.clamp(cam.offsetBy(dx: -500, dy: 900), in: stage) == CGRect(x: 1000, y: 36, width: 164, height: 164), "a dragged webcam stays in the area")
+check(CamPlace.size(stored: 0) == 164 && CamPlace.size(stored: 200) == 216 && CamPlace.next(after: 216, bigger: true) == 216 && CamPlace.next(after: 164, bigger: false) == 124, "webcam sizes")
+check(CamShape(stored: nil) == .circle && CamShape(stored: "tall") == .tall && CamShape(stored: "x") == .circle, "webcam shapes")
+
+// MARK: 1.0 panes
+
+do {
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(identifier: "UTC")!
+    let day: TimeInterval = 86_400
+    // Tuesday 22 December 2026, 12:00.
+    let now = utc.date(from: DateComponents(year: 2026, month: 12, day: 22, hour: 12))!
+    func made(_ ago: TimeInterval, _ w: Int, _ h: Int, bytes: Int64 = 10, app: String? = nil) -> CaptureRecord {
+        CaptureRecord(fileName: "a.png", kind: .screenshot, createdAt: now.addingTimeInterval(-ago), bytes: bytes, pixelWidth: w, pixelHeight: h, app: app)
+    }
+    let titles = [0, 1, 2, 6, 7, 400].map { ShelfPlan.dayTitle(now.addingTimeInterval(-$0 * day), now: now, calendar: utc) }
+    check(titles == ["Today", "Yesterday", "Sunday", "Wednesday", "Tue 15 Dec", "17 Nov 2025"], "overview: names of days, got \(titles)")
+    check(ShelfPlan.dayTitle(now.addingTimeInterval(-13 * 3_600), now: now, calendar: utc) == "Yesterday", "overview: yesterday starts at midnight, not after 24 hours")
+    check(ShelfPlan.width(of: made(0, 1600, 900)) == 348 && ShelfPlan.width(of: made(0, 390, 2000)) == 140 && ShelfPlan.width(of: made(0, 3000, 300)) == 396
+          && ShelfPlan.width(of: made(0, 0, 0)) == 262, "overview: a card is as wide as its picture asks, within reason")
+
+    let list = [made(60, 800, 400, bytes: 5), made(120, 800, 400, bytes: 900), made(day, 800, 400, bytes: 70)]
+    let plan = ShelfPlan(list, now: now, calendar: utc)
+    check(plan.cards.map(\.x) == [18, 424, 848] && plan.days.map(\.title) == ["Today", "Yesterday"] && plan.days.map(\.minX) == [18, 848], "overview: cards in a row, more room between days, got \(plan.cards.map(\.x))")
+    check(plan.width == 848 + 392 + 14 + 4 && ShelfPlan([], now: now).width == 0, "overview: how wide the row is")
+    let large = ShelfPlan(list, order: .size, now: now, calendar: utc)
+    check(large.cards.map(\.record.bytes) == [900, 70, 5] && large.days.map(\.title) == ["Largest first"], "overview: by size there are no days")
+    let today = plan.days[0]
+    check(today.place(offset: 0, textWidth: 40) == 21 && today.place(offset: 300, textWidth: 40) == 321 && today.place(offset: 5_000, textWidth: 40) == today.maxX - 37, "overview: a day stays in sight with its cards")
+
+    let many = ShelfPlan((0..<1_000).map { made(Double($0) * 60, 800, 400) }, now: now, calendar: utc)
+    let seen = many.visible(offset: 40_000, span: 1_420)
+    check(seen.count < 9 && many.cards[seen].contains { $0.x > 40_000 && $0.maxX < 41_420 }, "overview: only the cards in sight are drawn, got \(seen.count) of 1000")
+    check(many.visible(offset: 0, span: 1_420).lowerBound == 0 && ShelfPlan([]).visible(offset: 0, span: 1_420).isEmpty, "overview: the first cards, and none")
+    let to = many.offset(showing: 10, from: 0, span: 1_420)
+    check(many.cards[10].x >= to && many.cards[10].maxX <= to + 1_420 && many.offset(showing: 1, from: 0, span: 1_420) == 0, "overview: the row follows the arrow keys and stays when it can")
+    check(HistoryStore.filter([made(0, 1, 1, app: "Safari"), made(0, 1, 1)], kind: nil, query: "safa").count == 1, "overview: the search looks at the app too")
+    check(FoundWords.matches(["Café", "menu", "Orange", "cake,"], query: "cafe  CAKE") == [0, 3] && FoundWords.matches(["a"], query: " ").isEmpty, "overview: which words are marked")
+
+    let big = CGSize(width: 1440, height: 900)
+    check(LookPlace.frame(picture: CGSize(width: 520, height: 392), isLong: false, in: big) == CGRect(x: 330, y: 91, width: 780, height: 588), "large view: a small picture one and a half times as large")
+    let full = LookPlace.frame(picture: CGSize(width: 2880, height: 1800), isLong: false, in: big)
+    check(full.height == 650 && full.width == 1040 && full.maxY + 18 + 56 <= 900, "large view: a whole screen fits with its buttons, got \(full)")
+    check(LookPlace.frame(picture: CGSize(width: 800, height: 6_000), isLong: true, in: big) == CGRect(x: 320, y: 48, width: 800, height: 700), "large view: a long picture keeps its width")
+
+    func clip(_ s: String) -> ClipItem { ClipItem(kind: .text, text: s, app: "Mail", date: now, bytes: s.utf8.count, digest: s) }
+    let css = ".buy {\n  background: #12323A;\n  border-radius: 24px;\n  color: #fff;\n}"
+    for code in [css, "swift build -c release && ./snapshot.sh", "let x = compute(4)", "git commit -m \"x\"", "$ ls", "if (a == b) {\n  go();\n}", "SELECT * FROM users WHERE id = 3;"] {
+        check(clip(code).look == .code, "clipboard: this is code: \(code)")
+    }
+    for text in ["Hi Mara, the invoice for November is attached.", "Calle de la Luna 14, 03001 Alicante", "INV 2043 · Casa Lumen · € 467.50", "Let me know (if you can); thanks", "Import the file, then call me.",
+                 "Kind regards,\nAna\nVelo Norte", "well known fact - and so on", "123456"] {
+        check(clip(text).look == .text, "clipboard: this is text: \(text)")
+    }
+    check(clip(" #e4572e ").look == .color(RGBA(hex: 0xE4572E)) && clip("rgb(228, 87, 46)").look == .color(RGBA(hex: 0xE4572E)) && clip("rgb(300, 0, 0)").look == .text
+          && clip("#hello").look == .text, "clipboard: a colour on its own")
+    check(ClipRules.codes(of: RGBA(hex: 0xE4572E)) == ("rgb 228 87 46", "hsl 14 77 54") && ClipRules.codes(of: RGBA(hex: 0xFFFFFF)).hsl == "hsl 0 0 100", "clipboard: the codes of a colour, got \(ClipRules.codes(of: RGBA(hex: 0xE4572E)))")
+    check(clip("https://www.velonorte.test/costa-3/").headline == "velonorte.test/costa-3" && clip("https://velonorte.test").look == .link, "clipboard: an address without what is always the same")
+    let spans = ClipRules.spans(in: css + " /* 12px */ // no\n\"4 #fff\"")
+    check(spans.map { "\($0.kind)" } == ["number", "number", "number", "comment", "comment", "string"], "clipboard: colours in code, got \(spans.map(\.kind))")
+    let visible = CGRect(x: 0, y: 70, width: 1440, height: 798), pane = ClipRules.frame(in: visible)
+    check(pane.size == CGSize(width: 780, height: 548) && pane.midX == 720 && visible.contains(pane), "clipboard: the list in the middle, got \(pane)")
+    let small = CGRect(x: 0, y: 70, width: 700, height: 400)
+    check(small.contains(ClipRules.frame(in: small)), "clipboard: smaller on a small screen, got \(ClipRules.frame(in: small))")
+    let old = try? JSONDecoder().decode(ClipItem.self, from: Data(#"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","kind":"text","text":"x","app":"Mail","date":0,"pinned":false,"pixelWidth":0,"pixelHeight":0,"bytes":1,"digest":"x"}"#.utf8))
+    check(old?.app == "Mail" && old?.appID == nil, "clipboard: a history from before 1.0 is read")
+}
+
+// MARK: 1.0 settings and update
+
+let feedNotes = UpdateNote.all(["New: clipboard history. Capio remembers the text and pictures you copy.", "Ubuntu: a screenshot now always reaches the clipboard, ready to paste.",
+                                "GIFs longer than a minute no longer stutter at the end.", String(repeating: "long ", count: 40), "Fixed. Again.", ""])
+check(feedNotes[0].title == "Clipboard history" && feedNotes[0].text == "Capio remembers the text and pictures you copy", "note: name and story")
+check(feedNotes[1].title == nil && feedNotes[1].text == "Ubuntu: a screenshot now always reaches the clipboard, ready to paste", "note: one long sentence has no name")
+check(feedNotes[2].title == "GIFs longer than a minute no longer stutter at the end" && feedNotes[2].text.isEmpty, "note: one short sentence is the name")
+check(feedNotes[3].title == nil && feedNotes[4].title == "Fixed" && feedNotes[4].text == "Again" && feedNotes[5].text.isEmpty, "note: very long, very short, empty")
+check(feedNotes.map(\.topic) == [.clipboard, .clipboard, .recording, .other, .other, .other], "note: topics \(feedNotes.map(\.topic))")
+check(UpdateNote.all(["Copy a link", "Paste a link", "Paste"]).map(\.topic) == [.clipboard, .sharing, .clipboard], "note: another picture when the words allow it")
+check(UpdateInfo.short("1.0.0") == "1.0" && UpdateInfo.short("0.9.6") == "0.9.6" && UpdateInfo.short("1.0.0-beta.1") == "1.0.0-beta.1" && UpdateInfo.short("1.0") == "1.0", "short version")
+check(UpdateInfo.megabytes(24_300_000) == "24 MB" && UpdateInfo.megabytes(2_100_000) == "2.1 MB" && UpdateInfo.megabytes(1_260_000, like: 2_100_000) == "1.3" && UpdateInfo.megabytes(11_000_000, like: 24_000_000) == "11", "megabytes")
+do {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent("capio-clear-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = ClipStore(indexURL: dir.appendingPathComponent("clipboard.json"))
+    for (s, pinned) in [("one", false), ("two", true)] {
+        try store.add(ClipItem(kind: .text, text: s, app: "", date: Date(), pinned: pinned, bytes: 3, digest: s), keep: 50, days: 0)
+    }
+    try store.clear(pinned: false)
+    check(store.items.map(\.text) == ["two"], "clear the history, keep pinned")
+    try store.clear()
+    check(store.items.isEmpty, "clear everything")
+}
+
+print("capio-selftest with 1.0: \(checks) checks passed")

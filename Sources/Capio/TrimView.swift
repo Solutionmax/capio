@@ -3,144 +3,121 @@ import AVFoundation
 import CapioCore
 import SwiftUI
 
-/// The Trim Video window's content: preview, play row, filmstrip with the yellow handles, the numbers, the buttons.
+/// The Trim Video window: a large picture, the strip under it and the numbers.
 struct TrimView: View {
     @ObservedObject var model: TrimModel
-    let keepWhole: () -> Void
+    /// Its link keeps the old video.
+    var hasLink = false
+    let close: () -> Void
+    let delete: () -> Void
     let save: () -> Void
 
-    /// The labels around the numbers; the numbers themselves are in the primary colour.
-    static let label = Color.primary.opacity(0.72)
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            preview
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.top, 24)
-            playRow.padding(.top, 18)
-            Filmstrip(model: model)
-                .frame(height: TrimModel.stripHeight)
-                .padding(.top, 12)
-            times.padding(.top, 9)
-            footer.padding(.top, 12).padding(.bottom, 14).padding(.trailing, -24)
+        VStack(spacing: 0) {
+            preview.frame(maxWidth: .infinity, maxHeight: .infinity).padding(.top, 22)
+            TrimPods(model: model, stripWidth: 520, hasKeys: true, delete: delete, save: save).padding(.top, 20)
+            times.padding(.top, 14)
+            Text(hasLink ? "This video has a link. The link keeps the old video; make a new one after saving." : " ")
+                .font(.system(size: 12)).foregroundStyle(.secondary).padding(.top, 6).padding(.bottom, 16)
         }
-        .padding(.horizontal, 40)
-        .frame(minWidth: 640, minHeight: 440)
+        .padding(.horizontal, 32)
+        .frame(minWidth: 910, minHeight: 460)
         .background(Color(nsColor: .windowBackgroundColor))
+        .background { Button("Keep the whole video", action: close).keyboardShortcut(.cancelAction).opacity(0).accessibilityHidden(true) }
     }
 
     private var preview: some View {
         ZStack {
             Color.black.opacity(0.06)
-            if let still = model.still {
-                Image(nsImage: still).resizable().aspectRatio(contentMode: .fit)
-            }
-            if model.showsPlayer {
-                PlayerLayerView(player: model.player)
-            }
+            if let still = model.still { Image(nsImage: still).resizable().aspectRatio(contentMode: .fit) }
+            if model.showsPlayer { PlayerLayerView(player: model.player) }
         }
         .aspectRatio(model.aspect, contentMode: .fit)
-        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).stroke(Color.black.opacity(0.25), lineWidth: 0.5))
-        .onTapGesture { model.togglePlay() }
-    }
-
-    private var playRow: some View {
-        HStack(spacing: 12) {
-            Button { model.togglePlay() } label: {
-                Image(systemName: model.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 12, weight: .bold)).foregroundStyle(Color(white: 0.11))
-                    .frame(width: 30, height: 30)
-                    .background(Color.white, in: Circle())
-                    .overlay(Circle().stroke(Color.black.opacity(0.25), lineWidth: 0.5))
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.space, modifiers: [])
-            .help(model.isPlaying ? "Pause (Space)" : "Play (Space)")
-            .accessibilityLabel(model.isPlaying ? "Pause" : "Play")
-            (Text(CaptureNaming.duration(model.playhead)).foregroundStyle(.primary)
-                + Text(" of \(CaptureNaming.duration(model.duration))").foregroundStyle(.secondary))
-                .font(.system(size: 13, weight: .semibold, design: .monospaced))
-        }
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.black.opacity(0.25), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.22), radius: 18, y: 10)
+        .onTapGesture { model.pressPlay() }
     }
 
     private var times: some View {
         let parts = TrimMath.lengthParts(model.range, bytes: model.bytes, duration: model.duration)
-        return HStack(spacing: 8) {
-            Text("Start ") + value(CaptureNaming.duration(model.range.start))
-            Spacer(minLength: 8)
-            Text("Length ") + value(parts.length) + Text(" · ") + value(parts.size) + Text(" (was \(parts.was))")
-            Spacer(minLength: 8)
-            Text("End ") + value(CaptureNaming.duration(model.range.end))
+        return HStack(spacing: 22) {
+            Text("From ") + value(CaptureNaming.duration(model.range.start)) + Text(" to ") + value(CaptureNaming.duration(model.range.end))
+            Text("Length ") + value(parts.length) + Text(" of \(CaptureNaming.duration(model.duration))")
+            Text("About ") + value(parts.size) + Text(", was \(parts.was)")
         }
-        .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
-        .foregroundStyle(Self.label)
-        .lineLimit(1)
+        .font(.rounded(12.5, .medium)).foregroundStyle(.secondary).lineLimit(1)
     }
 
-    private func value(_ s: String) -> Text { Text(s).foregroundStyle(.primary) }
+    private func value(_ s: String) -> Text { Text(s).foregroundStyle(.primary).fontWeight(.semibold) }
+}
 
-    private var footer: some View {
-        HStack(spacing: 10) {
-            if model.record.link != nil {
-                Label("This video has a link. The link keeps the old video; create a new link after saving.", systemImage: "link")
-                    .font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
+/// Play, the film strip and the time | delete | Save.
+struct TrimPods: View {
+    @ObservedObject var model: TrimModel
+    var stripWidth: CGFloat = 430
+    /// In a window the buttons have their keys themselves; the panel after a recording listens for them.
+    var hasKeys = false
+    let delete: () -> Void
+    let save: () -> Void
+
+    var body: some View {
+        HStack(spacing: BarPlace.podGap) {
+            Pod {
+                play
+                Filmstrip(model: model).frame(width: stripWidth, height: TrimModel.stripHeight).padding(.leading, 10)
+                Text(CaptureNaming.duration(model.range.length)).font(.rounded(17)).contentTransition(.numericText())
+                    .frame(minWidth: 44).padding(.leading, 20).padding(.trailing, 8)
+                    .accessibilityLabel("Length \(CaptureNaming.duration(model.range.length))")
             }
-            Spacer(minLength: 10)
-            if model.isSaving { ProgressView().controlSize(.small) }
-            Button("Keep Whole Video", action: keepWhole)
-                .buttonStyle(WindowButtonStyle())
-                .keyboardShortcut(.cancelAction)
-                .help("Keep everything (Esc)")
-            Button("Save", action: save)
-                .buttonStyle(WindowButtonStyle(primary: true))
-                .keyboardShortcut(.defaultAction)
-                .help("Save the trimmed video (Return)")
+            Pod { GlassButton(symbol: "trash", tip: "Delete", action: delete) }
+            GoButton(title: model.isSaving ? "Saving" : "Save", key: model.isSaving ? nil : "⏎", height: BarPlace.height, action: save)
+                .keyboardShortcut(hasKeys ? .defaultAction : nil).tip("Keep what is between the grips (Return)")
         }
+        .fixedSize()
         .disabled(model.isSaving)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var play: some View {
+        GlassButton(symbol: model.isPlaying ? "pause.fill" : "play.fill", tip: model.isPlaying ? "Pause (Space)" : "Play (Space)") { model.pressPlay() }
+            .keyboardShortcut(hasKeys ? KeyboardShortcut(.space, modifiers: []) : nil)
     }
 }
 
-/// The strip of frames: grey outside the part that stays, yellow handles at its ends, a white playhead.
-/// Press and drag on a handle to move it, anywhere else to look at that moment.
+/// The strip of frames with the sound under it: darker outside the part that stays, a grip in the accent at each end of it, a white
+/// playhead. Press and drag on a grip to move it, anywhere else to look at that moment.
 struct Filmstrip: View {
     @ObservedObject var model: TrimModel
     @State private var grab: TrimModel.Grab?
 
-    static let yellow = Color(red: 1, green: 0xC9 / 255, blue: 0x3C / 255)
-    static let shade = Color(red: 30 / 255, green: 30 / 255, blue: 36 / 255).opacity(0.55)
-    /// Width of the yellow handle on either side, and of the top and bottom edge.
-    static let handle: CGFloat = 14
-    static let edge: CGFloat = 3
+    /// Width of a grip, and of the edge above and under the part that stays.
+    static let grip: CGFloat = 12, edge: CGFloat = 3
+    private static let shade = Color(red: 14 / 255, green: 20 / 255, blue: 27 / 255).opacity(0.74)
 
     var body: some View {
         GeometryReader { geo in
             let w = geo.size.width, h = geo.size.height
             let sx = x(model.range.start, w), ex = x(model.range.end, w)
-            // A very short part still gets room for both handles.
-            let frameWidth = max(ex - sx, 2 * Self.handle)
-            let frameX = min(max((sx + ex) / 2 - frameWidth / 2, 0), max(w - frameWidth, 0))
             ZStack(alignment: .topLeading) {
                 ZStack(alignment: .topLeading) {
                     thumbnails(width: w, height: h)
+                    sound(width: w).frame(width: w, height: h, alignment: .bottom)
                     Self.shade.frame(width: max(sx, 0), height: h)
                     Self.shade.frame(width: max(w - ex, 0), height: h).offset(x: ex)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                KeepFrame()
-                    .fill(Self.yellow, style: FillStyle(eoFill: true))
-                    .overlay(alignment: .leading) { grip.padding(.leading, (Self.handle - 3) / 2) }
-                    .overlay(alignment: .trailing) { grip.padding(.trailing, (Self.handle - 3) / 2) }
-                    .frame(width: frameWidth, height: h)
-                    .offset(x: frameX)
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.white)
-                    .frame(width: 3, height: h + 8)
-                    .shadow(color: .black.opacity(0.45), radius: 0.5)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                KeepFrame().fill(Theme.accentColor, style: FillStyle(eoFill: true))
+                    .overlay(alignment: .leading) { line.padding(.leading, (Self.grip - 3) / 2) }
+                    .overlay(alignment: .trailing) { line.padding(.trailing, (Self.grip - 3) / 2) }
+                    .frame(width: ex - sx + 18, height: h + 2 * Self.edge)
+                    .offset(x: sx - 9, y: -Self.edge)
+                RoundedRectangle(cornerRadius: 1.5).fill(.white)
+                    .frame(width: 3, height: h + 8).shadow(color: .black.opacity(0.7), radius: 3)
                     .offset(x: x(model.playhead, w) - 1.5, y: -4)
             }
-            .contentShape(Rectangle())
+            // The grips stick out a little at both ends.
+            .contentShape(Rectangle().inset(by: -10))
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { g in
                     let held = grab ?? model.grab(atX: g.startLocation.x, width: w)
@@ -148,15 +125,23 @@ struct Filmstrip: View {
                     model.drag(held, toX: g.location.x, width: w)
                 }
                 .onEnded { _ in grab = nil })
-            .accessibilityElement()
-            .accessibilityLabel("Filmstrip")
-            .accessibilityValue("Start \(CaptureNaming.duration(model.range.start)), end \(CaptureNaming.duration(model.range.end))")
         }
+        .accessibilityElement(children: .contain)
+        .overlay { HStack { slider("Start", start: true); Spacer(); slider("End", start: false) } }
     }
 
-    private var grip: some View {
-        RoundedRectangle(cornerRadius: 1.5).fill(Color(red: 0x6B / 255, green: 0x4E / 255, blue: 0)).frame(width: 3, height: 16)
+    /// The grips for VoiceOver.
+    private func slider(_ name: String, start: Bool) -> some View {
+        Color.clear.frame(width: 1).allowsHitTesting(false)
+            .accessibilityElement().accessibilityLabel(name)
+            .accessibilityValue(CaptureNaming.duration(start ? model.range.start : model.range.end))
+            .accessibilityAdjustableAction { way in
+                model.look(at: (start ? model.range.start : model.range.end) + (way == .increment ? 0.5 : -0.5))
+                model.cutHere(start: start)
+            }
     }
+
+    private var line: some View { RoundedRectangle(cornerRadius: 1.5).fill(.white).frame(width: 3, height: 16) }
 
     private func x(_ t: Double, _ width: CGFloat) -> CGFloat {
         CGFloat(TrimMath.x(of: t, width: Double(width), duration: model.duration))
@@ -168,20 +153,33 @@ struct Filmstrip: View {
             ForEach(frames.indices, id: \.self) { i in
                 Image(nsImage: frames[i]).resizable().aspectRatio(contentMode: .fill)
                     .frame(width: w / CGFloat(max(frames.count, 1)), height: h).clipped()
-                    .overlay(alignment: .trailing) { Color.black.opacity(0.12).frame(width: 1) }
             }
         }
         .frame(width: w, height: h, alignment: .leading)
-        .background(Color(red: 0xC9 / 255, green: 0xCE / 255, blue: 0xD8 / 255))
+        .background(Color(white: 0.13))
+    }
+
+    @ViewBuilder private func sound(width w: CGFloat) -> some View {
+        if !model.wave.isEmpty {
+            Canvas { ctx, size in
+                let step = size.width / CGFloat(model.wave.count)
+                for (i, v) in model.wave.enumerated() {
+                    let h = 2 * (1.2 + 7 * CGFloat(v)), r = CGRect(x: (CGFloat(i) + 0.5) * step - 1, y: size.height / 2 + 1 - h / 2, width: 2, height: h)
+                    ctx.fill(Path(roundedRect: r, cornerRadius: 1), with: .color(.white.opacity(0.92)))
+                }
+            }
+            .frame(width: w, height: 22)
+            .background(LinearGradient(colors: [.clear, Color(red: 8 / 255, green: 20 / 255, blue: 28 / 255).opacity(0.72)], startPoint: .top, endPoint: .bottom))
+        }
     }
 }
 
-/// The yellow frame around the part that stays: thick sides (the handles), thin top and bottom.
+/// The frame around the part that stays: thick sides (the grips), thin top and bottom.
 struct KeepFrame: Shape {
     func path(in r: CGRect) -> Path {
-        var p = Path(roundedRect: r, cornerRadius: 7, style: .continuous)
-        p.addRect(CGRect(x: r.minX + Filmstrip.handle, y: r.minY + Filmstrip.edge,
-                         width: max(r.width - 2 * Filmstrip.handle, 0), height: max(r.height - 2 * Filmstrip.edge, 0)))
+        var p = Path(roundedRect: r, cornerRadius: 13, style: .continuous)
+        p.addRoundedRect(in: CGRect(x: r.minX + Filmstrip.grip, y: r.minY + Filmstrip.edge, width: max(r.width - 2 * Filmstrip.grip, 0),
+                                    height: max(r.height - 2 * Filmstrip.edge, 0)), cornerSize: CGSize(width: 4, height: 4))
         return p
     }
 }

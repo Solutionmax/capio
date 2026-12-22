@@ -35,7 +35,7 @@ Homepage: https://github.com/Solutionmax/capio
 Section: graphics
 Priority: optional
 Installed-Size: $size
-Depends: libgtk-4-1 (>= 4.14), libgstreamer1.0-0 (>= 1.24), libgstreamer-plugins-base1.0-0, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, pipewire, xdg-desktop-portal, xdg-desktop-portal-gnome | xdg-desktop-portal-backend, libsecret-tools, tesseract-ocr, tesseract-ocr-eng, pulseaudio-utils, ffmpeg, sound-theme-freedesktop, libgtk-4-media-gstreamer | libgtk-4-1 (>= 4.18), pkexec, openssl, libc6 (>= 2.39)
+Depends: libgtk-4-1 (>= 4.14), libgstreamer1.0-0 (>= 1.24), libgstreamer-plugins-base1.0-0, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-ugly, gstreamer1.0-libav, pipewire, xdg-desktop-portal, xdg-desktop-portal-gnome | xdg-desktop-portal-backend, libsecret-tools, tesseract-ocr, tesseract-ocr-eng, pulseaudio-utils, ffmpeg, sound-theme-freedesktop, pkexec, openssl, libc6 (>= 2.39)
 Recommends: tesseract-ocr-nld, gnome-shell (>= 46), gnome-shell-extension-appindicator
 Description: Screenshots, screencasts and GIFs, with links through your own Amfora
  Capio takes screenshots, screencasts and GIFs, lets you draw on them, keeps them

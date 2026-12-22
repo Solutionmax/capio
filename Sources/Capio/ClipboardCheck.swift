@@ -115,15 +115,16 @@ enum ClipboardCheck {
         let front = { NSWorkspace.shared.frontmostApplication?.localizedName ?? "none" }
         let (frontBefore, activeBefore) = (front(), NSApp.isActive)
         keeper.togglePanel()
-        guard let panel = NSApp.windows.compactMap({ $0 as? ClipboardPanel }).first else { throw Failure(errorDescription: "the list did not open") }
+        guard let list = keeper.panel else { throw Failure(errorDescription: "the list did not open") }
+        let panel = list.window
         try expect(await until(panel.isVisible && panel.isKeyWindow), "the list opens and has the keyboard")
-        let visible = (NSScreen.screens.first { $0.frame.intersects(panel.frame) } ?? NSScreen.main)?.visibleFrame ?? .zero
-        try expect(visible.contains(panel.frame), "the list is on the screen: \(panel.frame) in \(visible)")
+        let visible = (NSScreen.screens.first { $0.frame.intersects(list.pane) } ?? NSScreen.main)?.visibleFrame ?? .zero
+        try expect(visible.contains(list.pane), "the list is on the screen: \(list.pane) in \(visible)")
         try? await Task.sleep(nanoseconds: 300_000_000)
         lines.append("app in front before the list: \(frontBefore) (Capio active: \(activeBefore)); while it is open: \(front()) (Capio active: \(NSApp.isActive))")
         lines.append("the keyboard is in: \(panel.firstResponder.map { String(describing: Swift.type(of: $0)) } ?? "nothing")")
         press(panel, "c", code: 8)
-        try expect(await until(panel.model.query == "c"), "typing goes to the search field (\"\(panel.model.query)\")")
+        try expect(await until(list.model.query == "c"), "typing goes to the search field (\"\(list.model.query)\")")
         pb.clearContents()
         press(panel, "\r", code: 36)
         try expect(await until(pb.string(forType: .string) == text), "Return puts the selected text back on the clipboard")

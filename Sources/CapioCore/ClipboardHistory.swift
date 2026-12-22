@@ -17,8 +17,9 @@ public struct ClipItem: Codable, Equatable, Identifiable, Sendable {
     /// File name and pasteboard type of the formatted version (RTF or HTML) of a text, when the app gave one.
     public let rich: String?
     public let richType: String?
-    /// The app the copy came from.
+    /// The app the copy came from, and since 1.0 its bundle identifier, for its icon.
     public let app: String
+    public let appID: String?
     public let date: Date
     public let pinned: Bool
     public let pixelWidth: Int
@@ -28,14 +29,14 @@ public struct ClipItem: Codable, Equatable, Identifiable, Sendable {
     public let digest: String
 
     public init(id: UUID = UUID(), kind: Kind, text: String = "", body: String? = nil, image: String? = nil, rich: String? = nil, richType: String? = nil,
-                app: String, date: Date, pinned: Bool = false, pixelWidth: Int = 0, pixelHeight: Int = 0, bytes: Int, digest: String) {
+                app: String, appID: String? = nil, date: Date, pinned: Bool = false, pixelWidth: Int = 0, pixelHeight: Int = 0, bytes: Int, digest: String) {
         self.id = id; self.kind = kind; self.text = text; self.body = body; self.image = image; self.rich = rich; self.richType = richType
-        self.app = app; self.date = date; self.pinned = pinned; self.pixelWidth = pixelWidth; self.pixelHeight = pixelHeight
+        self.app = app; self.appID = appID; self.date = date; self.pinned = pinned; self.pixelWidth = pixelWidth; self.pixelHeight = pixelHeight
         self.bytes = bytes; self.digest = digest
     }
 
-    func with(date: Date? = nil, pinned: Bool? = nil) -> ClipItem {
-        ClipItem(id: id, kind: kind, text: text, body: body, image: image, rich: rich, richType: richType, app: app,
+    public func with(date: Date? = nil, pinned: Bool? = nil) -> ClipItem {
+        ClipItem(id: id, kind: kind, text: text, body: body, image: image, rich: rich, richType: richType, app: app, appID: appID,
                  date: date ?? self.date, pinned: pinned ?? self.pinned, pixelWidth: pixelWidth, pixelHeight: pixelHeight,
                  bytes: bytes, digest: digest)
     }
@@ -57,23 +58,6 @@ public struct ClipItem: Codable, Equatable, Identifiable, Sendable {
         if kind == .image { return "Image, \(pixelWidth) × \(pixelHeight)" }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
             .split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
-    }
-
-    /// One formatter for every row: making one costs far more than using it.
-    private static let clock: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_GB")
-        f.dateFormat = "HH:mm"
-        return f
-    }()
-
-    /// "Mail · 21:14", with the size for a picture.
-    public func detail(now: Date = Date(), calendar: Calendar = .current) -> String {
-        let f = Self.clock
-        f.calendar = calendar
-        f.timeZone = calendar.timeZone
-        let when = calendar.isDate(date, inSameDayAs: now) ? f.string(from: date) : CaptureNaming.when(date, now: now, calendar: calendar)
-        return ([app] + (kind == .image ? [CaptureNaming.size(Int64(bytes))] : []) + [when]).filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
 
@@ -125,14 +109,14 @@ public enum ClipRules {
     }
 
     /// A copied text as an item, with the files that go next to it. Nil for an empty text or one over the limit.
-    public static func textItem(id: UUID = UUID(), _ text: String, rich: (name: String, type: String)? = nil, app: String, date: Date)
+    public static func textItem(id: UUID = UUID(), _ text: String, rich: (name: String, type: String)? = nil, app: String, appID: String? = nil, date: Date)
         -> (item: ClipItem, files: [String: Data])? {
         let data = Data(text.utf8)
         guard data.count <= maxTextBytes, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let long = text.count > previewLength
         let body = long ? "\(id).txt" : nil
         let shown = long ? String(text.drop(while: \.isWhitespace).prefix(previewLength)) : text
-        let item = ClipItem(id: id, kind: .text, text: shown, body: body, rich: rich?.name, richType: rich?.type, app: app, date: date,
+        let item = ClipItem(id: id, kind: .text, text: shown, body: body, rich: rich?.name, richType: rich?.type, app: app, appID: appID, date: date,
                             bytes: data.count, digest: digest(data))
         return (item, body.map { [$0: data] } ?? [:])
     }
@@ -179,18 +163,9 @@ public enum ClipRules {
         }
     }
 
-    /// "42 items · 30 days" under the list.
+    /// "42 items, kept for 30 days" under the list.
     public static func footer(count: Int, days: Int) -> String {
-        let items = count == 1 ? "1 item" : "\(count) items"
-        return days == 0 ? items : "\(items) · \(days == 1 ? "1 day" : "\(days) days")"
-    }
-
-    /// Where the list opens: its top left corner at the mouse, moved so all of it stays on the screen.
-    /// Cocoa coordinates (y up); returns the window's origin (bottom left).
-    public static func origin(mouse: CGPoint, size: CGSize, visible: CGRect) -> CGPoint {
-        let x = min(max(mouse.x, visible.minX), max(visible.maxX - size.width, visible.minX))
-        let y = min(max(mouse.y - size.height, visible.minY), max(visible.maxY - size.height, visible.minY))
-        return CGPoint(x: x, y: y)
+        "\(count == 1 ? "1 item" : "\(count) items"), kept for \(days == 0 ? "ever" : days == 1 ? "1 day" : "\(days) days")"
     }
 }
 
@@ -211,8 +186,12 @@ public final class ClipStore {
         folder = indexURL.deletingLastPathComponent().appendingPathComponent("clipboard", isDirectory: true)
         let file = (try? Data(contentsOf: indexURL)).flatMap { try? HistoryStore.decoder.decode(ClipFile.self, from: $0) }
         items = ClipRules.ordered(file?.items ?? [])
-        sweep(keeping: Set(items.flatMap(\.files)))
+        // An index that is there but cannot be read is set aside, and what it names stays until Clear History.
+        if file == nil { try? FileManager.default.moveItem(at: indexURL, to: aside) }
+        if !FileManager.default.fileExists(atPath: aside.path) { sweep(keeping: Set(items.flatMap(\.files))) }
     }
+
+    private var aside: URL { indexURL.deletingPathExtension().appendingPathExtension("unreadable.json") }
 
     public func url(for name: String) -> URL { folder.appendingPathComponent(name) }
 
@@ -247,14 +226,15 @@ public final class ClipStore {
 
     public func remove(id: UUID) throws { try commit(items.filter { $0.id != id }) }
 
-    /// Clear History: everything goes, pinned items too, and whatever else is in the folder.
-    public func clear() throws {
-        try commit([])
-        sweep(keeping: [])
+    /// Clear History: everything goes, and whatever else is in the folder. Without `pinned` the pinned items stay.
+    public func clear(pinned: Bool = true) throws {
+        let kept = pinned ? [] : items.filter(\.pinned)
+        try commit(kept)
+        try? FileManager.default.removeItem(at: aside)
+        sweep(keeping: Set(kept.flatMap(\.files)))
     }
 
-    /// Removes the files in the clipboard folder that no item names: left by a crash between two writes, or by an
-    /// index that could not be read.
+    /// Removes the files in the clipboard folder that no item names: left by a crash between two writes.
     private func sweep(keeping kept: Set<String>) {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         for name in names where !kept.contains(name) { try? FileManager.default.removeItem(at: url(for: name)) }

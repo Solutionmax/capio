@@ -183,6 +183,11 @@ pub fn sound_app_name(id: &str) -> String {
     sink_inputs().into_iter().find(|i| i.app_id == id).map(|i| i.app_name).unwrap_or_else(|| id.to_string())
 }
 
+/// Whether there is something to record of this app.
+pub fn app_is_there(id: &str) -> bool {
+    sink_inputs().iter().any(|i| i.app_id == id) || is_running(id)
+}
+
 /// Whether a program with this name runs now (it may be quiet, with no stream yet).
 fn is_running(program: &str) -> bool {
     let Ok(dir) = std::fs::read_dir("/proc") else { return false };
@@ -301,17 +306,8 @@ pub struct Meter {
 }
 
 impl Meter {
-    pub fn mic(choice: &MicChoice) -> Option<Meter> {
-        let device = mic_source(choice)?;
-        Meter::of(device.as_deref())
-    }
-
-    /// What the computer plays (all apps).
-    pub fn computer() -> Option<Meter> {
-        Meter::of(Some(&computer_source()))
-    }
-
-    fn of(device: Option<&str>) -> Option<Meter> {
+    /// Of the microphone called `device`, or the default one.
+    pub fn of(device: Option<&str>) -> Option<Meter> {
         let pipeline = gst::Pipeline::new();
         let src = gst::ElementFactory::make("pulsesrc").build().ok()?;
         if let Some(device) = device {

@@ -3,8 +3,8 @@ import AVFoundation
 import CapioCore
 import SwiftUI
 
-/// 0.8.0 editing in the snapshot run: sizes in the overview and the notices, the Trim Video window with a real
-/// generated video and a real trim through the Save path, and the Edit Image window driven by keys and the mouse.
+/// 0.8.0 editing in the snapshot run: sizes in the notices, the Trim Video window with a real generated video and a
+/// real trim through the Save path.
 @MainActor
 extension Snapshot {
     static func editing(into dir: URL, exported: CGImage, scale: CGFloat) async throws {
@@ -22,41 +22,34 @@ extension Snapshot {
         try store.add(castRecord)
         let library = Library()
 
-        let noop: (CaptureRecord) -> Void = { _ in }
-        let actions = HistoryActions(open: noop, reveal: noop, copyFile: noop, copyLink: noop, openLink: noop, upload: noop,
-                                     pin: noop, copyText: noop, delete: noop, deleteUpload: noop, openFolder: {}, settings: {})
-        try save(try await render(HistoryView(library: library, actions: actions), settle: 1.5), dir, "15-history-sizes")
-        try save(try await render(HistoryView(library: library, actions: actions, filter: .kind(.screencast)), settle: 1.5), dir, "15-history-screencasts")
-
         try await editingToasts(into: dir, video: cast)
         try await trimWindows(castRecord, library: library, into: dir)
         try await realTrim(castRecord, library: library, into: dir)
-        try await editImage(library: library, into: dir)
     }
 
     /// The saved notices with size and length, and the upload with its percentage, at the mockup's numbers.
     static func editingToasts(into dir: URL, video: URL) async throws {
         let thumb = await Thumbnails.load(video, kind: .screencast)
         let cast = CaptureRecord(fileName: "Capio demo.mp4", kind: .screencast, createdAt: Date(), bytes: 196_000_000,
-                                 pixelWidth: 1, pixelHeight: 1, duration: 747)
-        let shot = CaptureRecord(fileName: "Capio demo.png", kind: .screenshot, createdAt: Date(), bytes: 1_200_000, pixelWidth: 1, pixelHeight: 1)
+                                 pixelWidth: 1440, pixelHeight: 900, duration: 747)
+        let shot = CaptureRecord(fileName: "Capio demo.png", kind: .screenshot, createdAt: Date(), bytes: 1_200_000, pixelWidth: 1600, pixelHeight: 4000)
         Toast.shared.demo(.saved("Screencast saved", CaptureNaming.savedDetail(cast)), thumbnail: thumb, record: cast)
-        try save(try await render(ToastView(model: Toast.shared)), dir, "18-toast-saved-screencast")
+        try save(try await render(ToastView(model: Toast.shared)), dir, "18-card-screencast")
         Toast.shared.demo(.saved("Screenshot saved", CaptureNaming.savedDetail(shot)), thumbnail: thumb, record: shot)
-        try save(try await render(ToastView(model: Toast.shared)), dir, "18-toast-saved-screenshot")
+        try save(try await render(ToastView(model: Toast.shared)), dir, "18-card-full-page")
         Toast.shared.demo(.uploading(.screencast, 0.64), thumbnail: thumb, record: cast)
-        try save(try await render(ToastView(model: Toast.shared)), dir, "18-toast-uploading-size")
+        try save(try await render(ToastView(model: Toast.shared)), dir, "18-card-uploading")
         let linked = cast.uploaded(link: "https://files.example.net/e/cmi7k2f9q0001", fileId: "f", shareId: "s")
         let notice = TrimMath.notice(linked)
         Toast.shared.demo(.trimmedLink(notice.title, notice.detail), thumbnail: thumb, record: linked)
-        try save(try await render(ToastView(model: Toast.shared)), dir, "18-toast-trimmed-link")
+        try save(try await render(ToastView(model: Toast.shared)), dir, "18-card-trimmed")
     }
 
     /// The window as it opens from the overview (and once more for a video that has a link), on a known range.
     static func trimWindows(_ record: CaptureRecord, library: Library, into dir: URL) async throws {
         let linked = record.uploaded(link: "https://files.example.net/e/cmi7k2f9q0001", fileId: "f", shareId: "s")
         for (name, r) in [("16-trim", record), ("16-trim-link", linked)] {
-            let c = TrimController(record: r, library: library, afterRecording: false)
+            let c = TrimController(record: r, library: library)
             c.model.showsPlayer = false
             await c.model.load()
             await c.model.demo(range: TrimRange(start: 1, end: 11), playhead: 4)
@@ -75,7 +68,7 @@ extension Snapshot {
     static func realTrim(_ record: CaptureRecord, library: Library, into dir: URL) async throws {
         let url = library.url(for: record)
         let before = fileSize(url)
-        let c = TrimController(record: record, library: library, afterRecording: false)
+        let c = TrimController(record: record, library: library)
         c.model.showsPlayer = false
         c.model.player.isMuted = true // the Space check below plays for a moment
         await c.model.load()
@@ -149,100 +142,12 @@ extension Snapshot {
         guard wrong.isEmpty else { throw SnapshotError("trim: " + wrong.joined(separator: "; ")) }
     }
 
-    /// Keys and a real drag on the canvas, then the window with drawings, then the export at full size.
-    static func editImage(library: Library, into dir: URL) async throws {
-        guard let record = library.records.first(where: { $0.kind == .screenshot && library.exists($0) }),
-              let (image, scale) = EditImageWindow.load(library.url(for: record)) else { throw SnapshotError("no screenshot to edit") }
-        let original = try Data(contentsOf: library.url(for: record))
-        let c = EditImageController(record: record, image: image, scale: scale, library: library)
-        c.window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
-        NSApp.activate()
-        c.window.makeKeyAndOrderFront(nil)
-        let canvas = c.canvas
-        func key(_ chars: String, _ code: UInt16, _ flags: NSEvent.ModifierFlags = []) throws {
-            guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: c.window.windowNumber,
-                                           context: nil, characters: chars, charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code)
-            else { throw SnapshotError("no key event") }
-            canvas.keyDown(with: e)
-        }
-        func mouse(_ type: NSEvent.EventType, _ p: CGPoint) throws -> NSEvent {
-            guard let e = NSEvent.mouseEvent(with: type, location: canvas.convert(p, to: nil), modifierFlags: [], timestamp: 0,
-                                             windowNumber: c.window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
-            else { throw SnapshotError("no mouse event") }
-            return e
-        }
-        var wrong: [String] = []
-        try key("r", 15)
-        try key("3", 20)
-        if canvas.tool != .rectangle || canvas.color != Palette.yellow { wrong.append("keys r and 3 gave \(canvas.tool) \(canvas.color)") }
-        let r = canvas.pictureRect
-        let a = CGPoint(x: r.minX + 40, y: r.minY + 40), b = CGPoint(x: r.minX + 220, y: r.minY + 120)
-        canvas.mouseDown(with: try mouse(.leftMouseDown, a))
-        canvas.mouseDragged(with: try mouse(.leftMouseDragged, b))
-        canvas.mouseUp(with: try mouse(.leftMouseUp, b))
-        if canvas.annotations.count != 1 || canvas.annotations.first?.tool != .rectangle { wrong.append("a drag did not draw a rectangle") }
-        if !c.saveEnabled { wrong.append("Save as New stayed off after a drawing") }
-        try key("z", 6, .command)
-        if !canvas.annotations.isEmpty || c.saveEnabled { wrong.append("⌘Z did not take the drawing back") }
-
-        canvas.pick(color: Palette.indigo)
-        canvas.demo(annotations: [
-            Annotation(tool: .arrow, color: Palette.indigo, points: [CGPoint(x: 250, y: 150), CGPoint(x: 420, y: 100)]),
-            Annotation(tool: .text, color: Palette.indigo, points: [CGPoint(x: 110, y: 150)], text: "Check this total"),
-            Annotation(tool: .rectangle, color: Palette.red, points: [CGPoint(x: 424, y: 70), CGPoint(x: 560, y: 110)]),
-            Annotation(tool: .number, color: Palette.indigo, points: [CGPoint(x: 424, y: 70)], number: 1),
-        ], tool: .arrow)
-        try await Task.sleep(nanoseconds: 500_000_000)
-        guard let chrome = c.window.contentView?.superview, let shot = try cache(chrome).cgImage else { throw SnapshotError("edit window has no frame view") }
-        try save(shot, dir, "17-edit-image")
-        guard let out = canvas.export() else { throw SnapshotError("edit export gave nothing") }
-        try save(out, dir, "17-edit-export")
-        if out.width != image.width || out.height != image.height { wrong.append("export is \(out.width)x\(out.height), picture \(image.width)x\(image.height)") }
-        if Exporter.png(out, scale: scale) == Exporter.png(image, scale: scale) { wrong.append("export has no drawings") }
-        if (try? Data(contentsOf: library.url(for: record))) != original { wrong.append("the original file changed") }
-        let asked = try await discardChecks(c, library: library, record: record, image: image, scale: scale, into: dir)
-        let lines = [asked, "picture \(image.width)x\(image.height) at \(scale)x, window \(c.window.frame.size), export \(out.width)x\(out.height)",
-                     "keys, drag, ⌘Z: \(wrong.isEmpty ? "ok" : wrong.joined(separator: "; "))"]
-        try (lines.joined(separator: "\n") + "\n").write(to: dir.appendingPathComponent("17-edit-image.txt"), atomically: true, encoding: .utf8)
-        guard wrong.isEmpty else { throw SnapshotError("edit image: " + wrong.joined(separator: "; ")) }
-    }
-
-    /// With drawings, Esc and the close button ask "Discard your drawings?": Keep Editing keeps them, Discard closes.
-    /// Without drawings Cancel closes at once.
-    static func discardChecks(_ c: EditImageController, library: Library, record: CaptureRecord, image: CGImage, scale: CGFloat,
-                              into dir: URL) async throws -> String {
-        func sheet() async throws -> NSWindow? {
-            try await Task.sleep(nanoseconds: 600_000_000)
-            return c.window.attachedSheet
-        }
-        let count = c.canvas.annotations.count
-        c.cancel()
-        guard let ask = try await sheet() else { throw SnapshotError("edit image: Esc with drawings did not ask") }
-        if let frame = ask.contentView?.superview, let picture = try cache(frame).cgImage { try save(picture, dir, "17-edit-discard") }
-        c.window.endSheet(ask, returnCode: .alertFirstButtonReturn)
-        try await Task.sleep(nanoseconds: 400_000_000)
-        guard c.window.isVisible, c.canvas.annotations.count == count else { throw SnapshotError("edit image: Keep Editing lost the window or drawings") }
-        c.window.performClose(nil)
-        guard let again = try await sheet() else { throw SnapshotError("edit image: the close button with drawings did not ask") }
-        c.window.endSheet(again, returnCode: .alertSecondButtonReturn)
-        try await Task.sleep(nanoseconds: 400_000_000)
-        guard !c.window.isVisible else { throw SnapshotError("edit image: Discard did not close the window") }
-
-        let empty = EditImageController(record: record, image: image, scale: scale, library: library)
-        empty.window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
-        empty.window.orderFront(nil)
-        empty.cancel()
-        try await Task.sleep(nanoseconds: 300_000_000)
-        guard !empty.window.isVisible, empty.window.attachedSheet == nil else { throw SnapshotError("edit image: Cancel without drawings did not close at once") }
-        return "discard: Esc and close button ask, Keep Editing keeps \(count) drawings, Discard closes, nothing drawn closes at once"
-    }
-
     // MARK: helpers
 
     /// A screencast like a real one: H.264 at 30 frames a second with a key frame every 2 s, AAC sound,
     /// the invoice with a moving dot, and "Frame 075" painted in so a cut can be checked frame by frame.
-    static func writeTestVideo(to url: URL, over picture: CGImage, seconds: Int) async throws -> (width: Int, height: Int, seconds: Double) {
-        let (w, h, fps, rate) = (960, 540, 30, 48_000)
+    static func writeTestVideo(to url: URL, over picture: CGImage, seconds: Int, isPlain: Bool = false) async throws -> (width: Int, height: Int, seconds: Double) {
+        let (w, h, fps, rate) = (isPlain ? picture.width / 2 * 2 : 960, isPlain ? picture.height / 2 * 2 : 540, 30, 48_000)
         try? FileManager.default.removeItem(at: url)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let videoIn = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -271,14 +176,14 @@ extension Snapshot {
             let videoReady = videoLeft && videoIn.isReadyForMoreMediaData, audioReady = audioLeft && audioIn.isReadyForMoreMediaData
             if videoReady, videoBehind || !audioReady {
                 guard let pool = adaptor.pixelBufferPool else { throw SnapshotError("test video: no pixel buffer pool") }
-                let buffer = try paint(frame: frame, of: picture, width: w, height: h, pool: pool)
+                let buffer = try paint(frame: frame, of: picture, width: w, height: h, pool: pool, isPlain: isPlain)
                 adaptor.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: CMTimeScale(fps)))
                 frame += 1
                 // Finished as soon as it is complete: the writer holds the other track back while it expects more here.
                 if frame == frames { videoIn.markAsFinished() }
             } else if audioReady {
                 let n = min(chunk, samples - sample)
-                audioIn.append(try tone(from: sample, count: n, rate: rate, format: format))
+                audioIn.append(try tone(from: sample, count: n, rate: rate, format: format, isPlain: isPlain))
                 sample += n
                 if sample == samples { audioIn.markAsFinished() }
             } else {
@@ -299,7 +204,7 @@ extension Snapshot {
     }
 
     /// One frame: light desk, the picture, the frame number top left and a dot that moves.
-    static func paint(frame i: Int, of picture: CGImage, width w: Int, height h: Int, pool: CVPixelBufferPool) throws -> CVPixelBuffer {
+    static func paint(frame i: Int, of picture: CGImage, width w: Int, height h: Int, pool: CVPixelBufferPool, isPlain: Bool = false) throws -> CVPixelBuffer {
         var made: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &made)
         guard let pb = made else { throw SnapshotError("pixel buffer") }
@@ -309,6 +214,13 @@ extension Snapshot {
                                   bytesPerRow: CVPixelBufferGetBytesPerRow(pb), space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         else { throw SnapshotError("frame context") }
+        if isPlain {
+            // Slowly closer, so there is something to see.
+            let k = 1 + CGFloat(i) * 0.0008
+            ctx.interpolationQuality = .high
+            ctx.draw(picture, in: CGRect(x: CGFloat(w) * (1 - k) / 2, y: CGFloat(h) * (1 - k) / 2, width: CGFloat(w) * k, height: CGFloat(h) * k))
+            return pb
+        }
         ctx.setFillColor(CGColor(gray: 0.93, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
         let pw = CGFloat(w) - 80, ph = pw * CGFloat(picture.height) / CGFloat(picture.width)
@@ -337,8 +249,13 @@ extension Snapshot {
     }
 
     /// A quiet 440 Hz tone, `count` samples from `start`.
-    static func tone(from start: Int, count: Int, rate: Int, format: CMAudioFormatDescription) throws -> CMSampleBuffer {
-        let pcm = (0..<count).map { Int16(sin(Double(start + $0) * 2 * .pi * 440 / Double(rate)) * 3_000) }
+    static func tone(from start: Int, count: Int, rate: Int, format: CMAudioFormatDescription, isPlain: Bool = false) throws -> CMSampleBuffer {
+        let pcm = (0..<count).map { i -> Int16 in
+            let t = Double(start + i) / Double(rate)
+            // Plain goes up and down like somebody talking.
+            let loud = isPlain ? 400 + 14_000 * pow(abs(sin(t * 1.9) * sin(t * 7.3 + 1)), 1.6) : 3_000
+            return Int16(sin(t * 2 * .pi * 440) * loud)
+        }
         let length = count * 2
         var block: CMBlockBuffer?
         guard CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: length, blockAllocator: kCFAllocatorDefault,

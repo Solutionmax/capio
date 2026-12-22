@@ -9,7 +9,8 @@ import UniformTypeIdentifiers
 let log = Logger(subsystem: "net.solutionmax.capio", category: "app")
 
 enum Theme {
-    static let accent = NSColor(srgbRed: 0x5B / 255.0, green: 0x5C / 255.0, blue: 0xF0 / 255.0, alpha: 1)
+    /// Capio's indigo, or the colour chosen in Settings, Appearance.
+    static var accent: NSColor { ns(choice.base) }
     static var accentColor: Color { Color(nsColor: accent) }
 
     static func ns(_ c: RGBA) -> NSColor { NSColor(srgbRed: c.r, green: c.g, blue: c.b, alpha: c.a) }
@@ -174,7 +175,14 @@ enum Keychain {
 }
 
 enum Prefs {
-    static let defaults = UserDefaults.standard
+    /// A test run (CAPIO_DATA_DIR) has settings of its own, empty at every start. SwiftUI views read the same ones
+    /// through `.defaultAppStorage(Prefs.defaults)`.
+    static let defaults: UserDefaults = {
+        let suite = "net.solutionmax.capio.testrun"
+        guard dataDir != nil, let own = UserDefaults(suiteName: suite) else { return .standard }
+        own.removePersistentDomain(forName: suite)
+        return own
+    }()
     /// Shown as the example in Settings; there is no built in server, everyone names their own Amfora.
     static let serverExample = "https://files.example.net"
 
@@ -238,6 +246,21 @@ enum Prefs {
         /// Paste a picked item right away (on unless switched off), or only put it on the clipboard.
         static let clipPaste = "clipPaste"
         static let clipSkipSecrets = "clipSkipSecrets"
+        // 1.0
+        /// `AccentChoice`, `LookChoice` and `DimChoice` by name.
+        static let accent = "accent"
+        static let look = "look"
+        static let dim = "dim"
+        /// The colour per drawing tool (`ToolInks.stored`) and the colours the user mixed.
+        static let inks = "inks"
+        static let ownInks = "ownInks"
+        /// Webcam bubble: shape ("circle", "soft", "tall"), width in points, room blurred, picture mirrored.
+        static let camShape = "camShape"
+        static let camSize = "camSize"
+        static let camBlur = "camBlur"
+        static let camMirror = "camMirror"
+        /// The card with a new capture at the top right (on unless switched off).
+        static let showCard = "showCard"
     }
 
     /// Updates: look when Capio starts and once a day (on until switched off), and ask before installing (until switched on).
@@ -282,10 +305,13 @@ enum Prefs {
         get {
             if let dataDir { return dataDir.appendingPathComponent("Captures", isDirectory: true) }
             if let p = defaults.string(forKey: "folder") { return URL(fileURLWithPath: p, isDirectory: true) }
-            return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Capio", isDirectory: true)
+            return standardFolder
         }
         set { defaults.set(newValue.path, forKey: "folder") }
     }
+
+    /// Until another folder is chosen.
+    static let standardFolder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Capio", isDirectory: true)
 
     static var folderDisplay: String {
         (folder.path as NSString).abbreviatingWithTildeInPath
@@ -388,4 +414,28 @@ extension Prefs {
     static var clipDays: Int { ClipRules.days(stored: defaults.object(forKey: Key.clipDays) as? Int) }
     static var clipPaste: Bool { defaults.object(forKey: Key.clipPaste) as? Bool ?? true }
     static var clipSkipSecrets: Bool { defaults.object(forKey: Key.clipSkipSecrets) as? Bool ?? true }
+}
+
+// MARK: 1.0 look and colours per tool
+
+extension Prefs {
+    static var accentChoice: AccentChoice { AccentChoice(stored: defaults.string(forKey: Key.accent)) }
+    static var look: LookChoice { LookChoice(stored: defaults.string(forKey: Key.look)) }
+    static var dim: DimChoice { DimChoice(stored: defaults.string(forKey: Key.dim)) }
+
+    /// The colour each drawing tool has. Until one is chosen that is the drawing colour from before 1.0.
+    static var inks: ToolInks {
+        get {
+            ToolInks(stored: (defaults.dictionary(forKey: Key.inks) ?? [:]).compactMapValues { $0 as? String },
+                     own: defaults.stringArray(forKey: Key.ownInks) ?? [], legacy: drawColor)
+        }
+        set {
+            defaults.set(newValue.stored, forKey: Key.inks)
+            defaults.set(newValue.storedOwn, forKey: Key.ownInks)
+        }
+    }
+
+    static var camBlur: Bool { defaults.bool(forKey: Key.camBlur) }
+    static var camMirror: Bool { defaults.object(forKey: Key.camMirror) as? Bool ?? true }
+    static var showCard: Bool { defaults.object(forKey: Key.showCard) as? Bool ?? true }
 }

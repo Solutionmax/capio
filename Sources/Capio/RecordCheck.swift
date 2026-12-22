@@ -32,7 +32,7 @@ enum RecordCheck {
         return true
     }
 
-    static let side: CGFloat = 80
+    nonisolated static let side: CGFloat = 80
 
     static func run(into dir: URL) async throws {
         guard let screen = NSScreen.main else { throw Failure(errorDescription: "no screen") }
@@ -70,6 +70,9 @@ enum RecordCheck {
         guard wrong.isEmpty, !after.isEmpty else {
             throw Failure(errorDescription: "the picture is wrong in \(wrong.count) of \(after.count) frames: " + describe(after))
         }
+        guard Prefs.dataDir != nil else { return }
+        lines += try await flow()
+        try (lines.joined(separator: "\n") + "\n").write(to: dir.appendingPathComponent("record-check.txt"), atomically: true, encoding: .utf8)
     }
 
     struct Look {

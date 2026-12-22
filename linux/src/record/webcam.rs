@@ -1,145 +1,122 @@
-//! The round webcam bubble, on screen during the ready step and the recording (so it is in the video, like on the
-//! Mac). Live camera through GStreamer into a round picture; drag it anywhere. OWNER: record agent (C).
-use super::windows;
+//! The webcam: which cameras there are, and the live picture of one through GStreamer. What shows it on the screen is in
+//! `bubble` (so it is in the video, like on the Mac). OWNER: record agent (C).
+use crate::capture::canvas_drawing::graphene;
 use crate::core::geometry::Rect;
+use crate::ui::background;
 use gst::prelude::*;
 use gtk::prelude::*;
-use gtk::{gdk, glib};
-use std::cell::Cell;
+use gtk::{gdk, glib, graphene, gsk};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::str::FromStr;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-/// The bubble is at most this big, in logical pixels.
-const MAX_SIZE: f64 = 150.0;
-/// Room between the bubble and the area's right and bottom edge.
-const INSET: f64 = 14.0;
-
-const CSS: &str = r#"
-window.capio-webcam { background: transparent; }
-.capio-webcam-circle {
-  border-radius: 9999px;
-  border: 3px solid white;
-  background: black;
-  box-shadow: 0 4px 14px rgba(0,0,0,0.35);
-}
-.capio-webcam-note { color: white; font-size: 11px; font-weight: 600; }
-"#;
+/// How high the pictures are: twice the largest bubble.
+const PICTURE_HEIGHT: i32 = 520;
 
 /// A camera that sends nothing for this long says so in the bubble (an infrared or virtual camera stays black).
-const NO_PICTURE_AFTER: std::time::Duration = std::time::Duration::from_secs(2);
+const NO_PICTURE_AFTER: Duration = Duration::from_secs(2);
 
-/// Where the bubble goes in an area: the bottom right corner, at most 150 pixels; x, y, size.
-pub fn frame_in(area: Rect) -> (f64, f64, f64) {
-    let size = MAX_SIZE.min(area.w / 3.0).min(area.h / 2.0).max(1.0);
-    (area.x + area.w - size - INSET, area.y + area.h - size - INSET, size)
-}
-
-pub struct Bubble {
-    /// The camera's name, as in the menus.
-    pub name: String,
-    window: gtk::Window,
-    picture: gtk::Picture,
+/// A running camera. The bubble and the button in the bar draw the same last picture; the camera stops with the last one
+/// that holds it.
+pub struct Camera {
     pipeline: gst::Pipeline,
-    closed: Cell<bool>,
+    picture: RefCell<Option<gdk::Texture>>,
+    watchers: RefCell<Vec<glib::WeakRef<gtk::Widget>>>,
+    opened: Instant,
 }
 
-impl Bubble {
-    /// Opens the camera from Settings (or the first one) and shows the bubble; None without a camera.
-    pub fn open() -> Option<Bubble> {
-        let all = cameras();
-        let Some(camera) = chosen(&names(&all), &crate::prefs::get().cam_device).and_then(|i| all.get(i)) else {
-            eprintln!("capio: webcam: Ubuntu lists no camera");
-            return None;
-        };
-        let name = gst::prelude::DeviceExt::display_name(camera).to_string();
-        let (pipeline, frames) = camera_pipeline(camera)?;
-        windows::load_css(CSS);
-        let window = windows::overlay_window("webcam");
-        window.add_css_class("capio-webcam");
-        let picture = gtk::Picture::new();
-        picture.set_content_fit(gtk::ContentFit::Cover);
-        picture.set_can_shrink(true);
-        picture.add_css_class("capio-webcam-circle");
-        picture.set_overflow(gtk::Overflow::Hidden);
-        let note = gtk::Label::new(Some("No picture from this camera"));
-        note.add_css_class("capio-webcam-note");
-        note.set_wrap(true);
-        note.set_justify(gtk::Justification::Center);
-        note.set_margin_start(14);
-        note.set_margin_end(14);
-        note.set_visible(false);
-        let stack = gtk::Overlay::new();
-        stack.set_child(Some(&picture));
-        stack.add_overlay(&note);
-        window.set_child(Some(&stack));
-        windows::movable(&window);
-        // A flag, not a cancelled timer: removing a timer that already ran aborts the program.
-        let seen = std::rc::Rc::new(Cell::new(false));
-        let (late, waiting) = (note.downgrade(), seen.clone());
-        glib::timeout_add_local_once(NO_PICTURE_AFTER, move || {
-            if let Some(note) = late.upgrade().filter(|_| !waiting.get()) {
-                note.set_visible(true);
-            }
-        });
-        let target = picture.downgrade();
+impl Camera {
+    /// The camera from Settings, or the first one; None without a camera. Off the GTK thread: one takes its time to start.
+    pub async fn open() -> Option<Rc<Camera>> {
+        let name = crate::prefs::get().cam_device;
+        let (pipeline, frames) = background::spawn(move || open_chosen(&name)).recv().await.ok()?.ok()?;
+        let camera =
+            Rc::new(Camera { pipeline, picture: RefCell::new(None), watchers: RefCell::new(Vec::new()), opened: Instant::now() });
+        let me = Rc::downgrade(&camera);
         glib::spawn_future_local(async move {
             while let Ok((w, h, stride, bytes)) = frames.recv().await {
-                let Some(picture) = target.upgrade() else { break };
-                if !seen.replace(true) {
-                    note.set_visible(false);
-                }
-                let texture = gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8, &glib::Bytes::from_owned(bytes), stride);
-                picture.set_paintable(Some(&texture));
+                let Some(camera) = me.upgrade() else { break };
+                let bytes = glib::Bytes::from_owned(bytes);
+                let texture = gdk::MemoryTexture::new(w, h, gdk::MemoryFormat::R8g8b8a8, &bytes, stride);
+                camera.picture.replace(Some(texture.upcast()));
+                camera.draw_again();
             }
         });
-        if pipeline.set_state(gst::State::Playing).is_err() {
-            eprintln!("capio: webcam: {name} does not start");
-            let _ = pipeline.set_state(gst::State::Null);
-            window.destroy();
-            return None;
+        let me = Rc::downgrade(&camera);
+        glib::timeout_add_local_once(NO_PICTURE_AFTER, move || {
+            if let Some(camera) = me.upgrade() {
+                camera.draw_again();
+            }
+        });
+        Some(camera)
+    }
+
+    /// `w` is drawn again with every new picture.
+    pub fn watch(&self, w: &impl IsA<gtk::Widget>) {
+        self.watchers.borrow_mut().push(w.upcast_ref::<gtk::Widget>().downgrade());
+    }
+
+    fn draw_again(&self) {
+        self.watchers.borrow_mut().retain(|w| w.upgrade().inspect(|w| w.queue_draw()).is_some());
+    }
+
+    /// It is on, but it sends no picture.
+    pub fn is_silent(&self) -> bool {
+        self.picture.borrow().is_none() && self.opened.elapsed() >= NO_PICTURE_AFTER
+    }
+
+    /// The last picture, filling `r`.
+    pub fn draw(&self, s: &gtk::Snapshot, r: &Rect, radius: f64) {
+        s.push_rounded_clip(&gsk::RoundedRect::from_rect(graphene(r), radius as f32));
+        s.append_color(&gdk::RGBA::BLACK, &graphene(r));
+        if let Some(t) = self.picture.borrow().as_ref() {
+            let (w, h) = (f64::from(t.width()), f64::from(t.height()));
+            let scale = (r.w / w).max(r.h / h);
+            let (w, h) = (w * scale, h * scale);
+            s.save();
+            s.translate(&graphene::Point::new(r.mid_x() as f32, r.mid_y() as f32));
+            // The pictures come mirrored.
+            if !crate::prefs::get().cam_mirror {
+                s.scale(-1.0, 1.0);
+            }
+            s.append_scaled_texture(t, gsk::ScalingFilter::Trilinear, &graphene(&Rect::new(-w / 2.0, -h / 2.0, w, h)));
+            s.restore();
         }
-        Some(Bubble { name, window, picture, pipeline, closed: Cell::new(false) })
-    }
-
-    /// Puts the bubble at the bottom right inside `rect` (logical, relative to `monitor`).
-    pub fn place(&self, monitor: &gdk::Monitor, rect: Rect) {
-        let g = monitor.geometry();
-        let (x, y, size) = frame_in(rect);
-        let side = size.round() as i32;
-        self.picture.set_size_request(side, side);
-        self.window.set_default_size(side, side);
-        self.window.present();
-        crate::helper::place(&self.window, g.x() + x.round() as i32, g.y() + y.round() as i32);
-    }
-
-    /// Keeps the bubble above every other window (during the recording).
-    pub fn keep_above(&self) {
-        crate::helper::keep_above(&self.window, true);
-    }
-
-    pub fn close(&self) {
-        if self.closed.replace(true) {
-            return;
-        }
-        let _ = self.pipeline.set_state(gst::State::Null);
-        self.window.destroy();
+        s.pop();
     }
 }
 
-impl Drop for Bubble {
+impl Drop for Camera {
     fn drop(&mut self) {
-        self.close();
+        // Not on the GTK thread: on Ubuntu 24.04 the camera system can hang while a camera closes.
+        let pipeline = self.pipeline.clone();
+        background::spawn(move || pipeline.set_state(gst::State::Null).is_ok());
     }
 }
 
 /// The cameras Ubuntu knows (V4L2 or PipeWire), in its order.
 fn cameras() -> Vec<gst::Device> {
+    // The search goes on once it has found one: on Ubuntu 26.04 (PipeWire 1.6.2) Capio crashed in PipeWire's own thread
+    // when a camera ran after a search that was stopped and a recording then opened its streams.
+    static SEARCH: Mutex<Option<gst::DeviceMonitor>> = Mutex::new(None);
+    let mut search = SEARCH.lock().unwrap_or_else(|e| e.into_inner());
+    let known: Vec<_> = search.iter().flat_map(|m| m.devices()).collect();
+    if !known.is_empty() {
+        return known;
+    }
+    if let Some(old) = search.take() {
+        old.stop();
+    }
     let monitor = gst::DeviceMonitor::new();
     monitor.add_filter(Some("Video/Source"), None);
     if monitor.start().is_err() {
         return Vec::new();
     }
+    monitor.bus().set_flushing(true); // nobody reads its news
     let found = monitor.devices().into_iter().collect();
-    monitor.stop();
+    *search = Some(monitor);
     found
 }
 
@@ -160,12 +137,28 @@ pub fn camera_names() -> Vec<String> {
     seen
 }
 
+/// The camera called `stored` (or the first one) for a look at yourself in Settings: what runs it, and its pictures,
+/// mirrored. Or what to tell when there is nothing to see. Setting it to `Null` lets go of the camera. May run on any
+/// thread.
+pub(crate) fn open_chosen(stored: &str) -> Result<(gst::Pipeline, async_channel::Receiver<Frame>), &'static str> {
+    const CLOSED: &str = "This camera does not open";
+    let all = cameras();
+    let camera = chosen(&names(&all), stored).and_then(|i| all.get(i)).ok_or("There is no camera")?;
+    let (pipeline, frames) = camera_pipeline(camera).ok_or(CLOSED)?;
+    if pipeline.set_state(gst::State::Playing).is_err() {
+        let _ = pipeline.set_state(gst::State::Null);
+        return Err(CLOSED);
+    }
+    Ok((pipeline, frames))
+}
+
 /// Which camera to open: the stored one, else the first (nothing stored, or that camera is gone).
 fn chosen(names: &[String], stored: &str) -> Option<usize> {
     names.iter().position(|n| n == stored).or(if names.is_empty() { None } else { Some(0) })
 }
 
-type Frame = (i32, i32, usize, Vec<u8>);
+/// Width, height, bytes in a row, RGBA.
+pub(crate) type Frame = (i32, i32, usize, Vec<u8>);
 
 /// camera → decode (raw passes straight through, MJPEG only webcams are decoded) → mirror → RGBA at twice the
 /// bubble's size → frames over a channel to the main thread.
@@ -188,7 +181,7 @@ fn pipeline_from(src: gst::Element) -> Result<(gst::Pipeline, async_channel::Rec
     let make = |f: &str| gst::ElementFactory::make(f).build().map_err(|_| format!("GStreamer has no {f}"));
     let (decode, convert, flip, scale) = (make("decodebin")?, make("videoconvert")?, make("videoflip")?, make("videoscale")?);
     flip.set_property_from_str("method", "horizontal-flip");
-    let caps = gst::Caps::builder("video/x-raw").field("format", "RGBA").field("height", (MAX_SIZE * 2.0) as i32).build();
+    let caps = gst::Caps::builder("video/x-raw").field("format", "RGBA").field("height", PICTURE_HEIGHT).build();
     let sink = gst_app::AppSink::builder().caps(&caps).max_buffers(1).drop(true).sync(false).build();
     let sink_el: &gst::Element = sink.upcast_ref();
     pipeline.add_many([&src, &decode, &convert, &flip, &scale, sink_el]).map_err(|e| e.to_string())?;
@@ -242,7 +235,7 @@ mod tests {
             pipeline.set_state(gst::State::Playing).expect("playing");
             let frame = frames.recv_blocking().expect("a frame");
             let _ = pipeline.set_state(gst::State::Null);
-            assert_eq!(frame.1, (MAX_SIZE * 2.0) as i32, "scaled to twice the bubble");
+            assert_eq!(frame.1, PICTURE_HEIGHT, "scaled for the largest bubble");
             assert!(frame.0 > 0 && frame.3.len() >= frame.2 * frame.1 as usize, "RGBA rows");
         }
     }
@@ -254,13 +247,5 @@ mod tests {
         assert_eq!(chosen(&names, ""), Some(0));
         assert_eq!(chosen(&names, "Unplugged"), Some(0));
         assert_eq!(chosen(&[], "C922 Pro Stream Webcam"), None);
-    }
-
-    #[test]
-    fn the_bubble_sits_bottom_right_at_most_150() {
-        let big = Rect { x: 100.0, y: 50.0, w: 1200.0, h: 800.0 };
-        assert_eq!(frame_in(big), (100.0 + 1200.0 - 150.0 - 14.0, 50.0 + 800.0 - 150.0 - 14.0, 150.0));
-        let small = Rect { x: 0.0, y: 0.0, w: 300.0, h: 160.0 };
-        assert_eq!(frame_in(small).2, 80.0, "a third of the width or half the height");
     }
 }

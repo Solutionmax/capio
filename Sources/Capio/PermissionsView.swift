@@ -3,7 +3,54 @@ import ApplicationServices
 import AVFoundation
 import SwiftUI
 
-/// What macOS allows Capio, as a dot: green allowed, orange not asked yet, red not allowed.
+/// What macOS has to allow Capio, in the order of the page.
+enum Permission: CaseIterable {
+    case screen, microphone, camera, accessibility
+
+    var title: String {
+        switch self {
+        case .screen: return "Screen recording"
+        case .microphone: return "Microphone"
+        case .camera: return "Camera"
+        case .accessibility: return "Accessibility"
+        }
+    }
+
+    var note: String {
+        switch self {
+        case .screen: return "Needed to see your screen and hear the computer"
+        case .microphone: return "Only while you record"
+        case .camera: return "Only while you record, or look at yourself in Recording"
+        case .accessibility: return "To scroll a full page and to paste from the clipboard"
+        }
+    }
+
+    /// Its page in System Settings.
+    var pane: String {
+        switch self {
+        case .screen: return "Privacy_ScreenCapture"
+        case .microphone: return "Privacy_Microphone"
+        case .camera: return "Privacy_Camera"
+        case .accessibility: return "Privacy_Accessibility"
+        }
+    }
+
+    /// macOS asks for these in a window of its own, once.
+    var media: AVMediaType? { self == .microphone ? .audio : self == .camera ? .video : nil }
+
+    @MainActor var state: PermissionState {
+        switch self {
+        case .screen: return ScreenGrabber.hasPermission ? .allowed : .denied
+        case .accessibility: return AXIsProcessTrusted() ? .allowed : .denied
+        case .microphone, .camera: return PermissionState(AVCaptureDevice.authorizationStatus(for: self == .camera ? .video : .audio))
+        }
+    }
+
+    func openSystemSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
+    }
+}
+
 enum PermissionState: Equatable {
     case allowed, notAsked, denied
 
@@ -14,94 +61,69 @@ enum PermissionState: Equatable {
         default: self = .denied
         }
     }
-
-    var color: Color {
-        switch self {
-        case .allowed: return .green
-        case .notAsked: return .orange
-        case .denied: return .red
-        }
-    }
-
-    var text: String {
-        switch self {
-        case .allowed: return "Allowed"
-        case .notAsked: return "Not asked yet"
-        case .denied: return "Not allowed"
-        }
-    }
 }
 
-/// The Permissions block in Settings, General. Refreshed whenever Capio comes back to the front, so a box ticked in
-/// System Settings turns green at once.
-struct PermissionsSection: View {
-    @State private var screen = ScreenGrabber.hasPermission ? PermissionState.allowed : .denied
-    @State private var mic = PermissionState(AVCaptureDevice.authorizationStatus(for: .audio))
-    @State private var camera = PermissionState(AVCaptureDevice.authorizationStatus(for: .video))
-    @State private var accessibility = AXIsProcessTrusted() ? PermissionState.allowed : .denied
-    @AppStorage(Prefs.Key.clipOn) private var clipOn = false
-    /// Set when the screen recording pane was opened; still not allowed on return means macOS wants a restart.
-    @State private var sentToScreenPane = false
+/// Looks again whenever Capio comes back to the front, so a box ticked in System Settings shows at once.
+@MainActor
+final class PermissionsModel: ObservableObject {
+    @Published private(set) var states: [Permission: PermissionState] = [:]
+    /// The screen recording page was opened; still not allowed on return means macOS wants a restart.
+    @Published private(set) var wantsRestart = false
+    private var sentToScreen = false
+    private var front: NSObjectProtocol?
 
-    var body: some View {
-        Section("Permissions") {
-            row("Screen & System Audio Recording", state: screen, pane: "Privacy_ScreenCapture",
-                ask: nil, restart: sentToScreenPane && screen != .allowed)
-            row("Microphone", state: mic, pane: "Privacy_Microphone", ask: .audio, restart: false)
-            row("Camera", note: "Only needed for the webcam bubble", state: camera, pane: "Privacy_Camera", ask: .video, restart: false)
-            if clipOn {
-                row("Accessibility", note: "Only needed to paste from the clipboard list", state: accessibility, pane: "Privacy_Accessibility",
-                    ask: nil, restart: false)
-            }
+    init() {
+        look()
+        front = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.look() }
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
     }
 
-    private func row(_ title: String, note: String? = nil, state: PermissionState, pane: String,
-                     ask media: AVMediaType?, restart: Bool) -> some View {
-        LabeledContent {
-            HStack(spacing: 8) {
-                Circle().fill(state.color).frame(width: 9, height: 9)
-                    .overlay(Circle().stroke(state.color.opacity(0.25), lineWidth: 3))
-                    .accessibilityHidden(true)
-                Text(state.text).foregroundStyle(.secondary)
-                if restart {
-                    Button("Restart Capio") { Self.relaunch() }
-                } else if state == .notAsked, let media {
-                    Button("Ask") { Task { await AVCaptureDevice.requestAccess(for: media); refresh() } }
-                } else if state == .denied {
-                    Button("Open System Settings") { open(pane) }
-                }
-            }
-        } label: {
-            Text(title)
-            if let note { Text(note) }
-        }
-        .accessibilityElement(children: .combine)
+    deinit { if let front { NotificationCenter.default.removeObserver(front) } }
+
+    private func look() {
+        states = Dictionary(uniqueKeysWithValues: Permission.allCases.map { ($0, $0.state) })
+        wantsRestart = sentToScreen && states[.screen] != .allowed
     }
 
-    private func open(_ pane: String) {
-        if pane == "Privacy_ScreenCapture" {
+    func ask(_ p: Permission) {
+        guard let media = p.media else { return }
+        Task { await AVCaptureDevice.requestAccess(for: media); look() }
+    }
+
+    func open(_ p: Permission) {
+        if p == .screen {
             ScreenGrabber.requestPermission()
-            sentToScreenPane = true
+            sentToScreen = true
         }
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
-    }
-
-    private func refresh() {
-        screen = ScreenGrabber.hasPermission ? .allowed : .denied
-        mic = PermissionState(AVCaptureDevice.authorizationStatus(for: .audio))
-        camera = PermissionState(AVCaptureDevice.authorizationStatus(for: .video))
-        accessibility = AXIsProcessTrusted() ? .allowed : .denied
+        p.openSystemSettings()
     }
 
     /// macOS often hands out screen recording only to a fresh process: start a new Capio, then quit this one.
-    private static func relaunch() {
+    func relaunch() {
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.createsNewApplicationInstance = true
         NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: cfg) { _, error in
             if let error { log.error("restart failed: \(error.localizedDescription)"); return }
-            DispatchQueue.main.async { NSApp.terminate(nil) }
+            RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }
         }
+    }
+}
+
+struct PermissionRow: View {
+    let permission: Permission
+    @ObservedObject var model: PermissionsModel
+
+    var body: some View {
+        SettingRow(title: permission.title, note: permission.note) {
+            switch model.states[permission] ?? .notAsked {
+            case .allowed: SettingOK(text: "Allowed")
+            case .notAsked: SettingButton("Allow") { model.ask(permission) }.help("macOS asks if Capio may")
+            case .denied:
+                if permission == .screen, model.wantsRestart { SettingButton("Restart Capio") { model.relaunch() }.help("The permission works after a restart") }
+                else { SettingButton("Open System Settings") { model.open(permission) }.help("Privacy & Security, \(permission.title)") }
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 }

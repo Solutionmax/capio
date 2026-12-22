@@ -19,12 +19,14 @@ final class UpdateController: NSObject, ObservableObject, NSWindowDelegate {
     @Published private(set) var phase: Phase = .checking
     /// The line under the version in Settings.
     @Published private(set) var status = ""
+    /// The version that waits, for the menu bar icon, the overview and Settings; nil when there is none or it was skipped.
+    @Published private(set) var waiting: String?
     /// True while the user selects an area or records; nothing pops up or restarts then.
     var isBusy: () -> Bool = { false }
 
     let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development build"
     private let updater = Updater()
-    private var window: NSWindow?
+    private var window: ClearWindow?
     private var work: Task<Void, Never>?
     private var found: UpdateInfo?
     private var prepared: (info: UpdateInfo, app: URL)?
@@ -100,7 +102,11 @@ final class UpdateController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func skip() {
-        if case .available(let info) = phase { Prefs.skippedVersion = info.version }
+        if case .available(let info) = phase {
+            Prefs.skippedVersion = info.version
+            refreshStatus()
+            Toast.shared.showInfo("Version \(UpdateInfo.short(info.version)) skipped", detail: "It stays in Settings, Updates.")
+        }
         close()
     }
 
@@ -116,10 +122,15 @@ final class UpdateController: NSObject, ObservableObject, NSWindowDelegate {
 
     func relaunch() {
         guard let prepared else { return }
+        guard !isBusy() else {
+            Toast.shared.showInfo("Capio is still busy", detail: "Finish or save what you are doing, then restart. The update stays ready.")
+            return
+        }
         self.prepared = nil
         do {
             try Updater.scheduleInstall(update: prepared.app, replacing: Bundle.main.bundleURL, pid: ProcessInfo.processInfo.processIdentifier, relaunch: true)
-            NSApp.terminate(nil)
+            // Not from inside a task: whatever is still to be saved could then not run before Capio goes.
+            RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }
         } catch {
             show(.failed("The update could not be installed", error.localizedDescription))
         }
@@ -188,154 +199,44 @@ final class UpdateController: NSObject, ObservableObject, NSWindowDelegate {
     private func show(_ next: Phase) {
         phase = next
         refreshStatus()
-        let w = window ?? makeWindow()
-        window = w
-        NSApp.activate()
-        w.center()
-        w.makeKeyAndOrderFront(nil)
+        makeWindow().open()
     }
 
-    private func makeWindow() -> NSWindow {
-        let host = NSHostingController(rootView: UpdateView(model: self))
-        host.sizingOptions = [.preferredContentSize]
-        let w = NSWindow(contentViewController: host)
-        w.title = "Software Update"
-        w.styleMask = [.titled, .closable]
-        w.isReleasedWhenClosed = false
+    /// The window, not on the screen yet the first time.
+    @discardableResult
+    func makeWindow() -> ClearWindow {
+        if let window { return window }
+        let w = ClearWindow(title: "Software Update", size: CGSize(width: UpdateView.width, height: UpdateView.tallest), radius: 34, lights: false,
+                            content: UpdateView(model: self) { [weak self] in self?.window?.grow(to: $0) })
         w.delegate = self
+        window = w
+        w.contentView?.layoutSubtreeIfNeeded() // so it is born at the height of what it says
         return w
     }
 
-    /// The red button during a download is Cancel; everywhere else it is Remind Me Later.
+    /// Closing during a download is Cancel; everywhere else it is Later.
     func windowWillClose(_ notification: Notification) {
         if case .downloading = phase { work?.cancel(); work = nil }
         refreshStatus()
     }
 
     private func refreshStatus() {
-        if let prepared { status = "Capio \(prepared.info.version) is ready to install"; return }
-        if let found { status = "Capio \(found.version) is available"; return }
+        waiting = prepared?.info.version ?? found.flatMap { $0.version == Prefs.skippedVersion ? nil : $0.version }
+        if let prepared { status = "Version \(UpdateInfo.short(prepared.info.version)) is ready to install"; return }
+        if let found { status = "Version \(UpdateInfo.short(found.version)) is there"; return }
         guard updater != nil else { status = "Updates are not set up for this build"; return }
         guard let checked = Prefs.lastUpdateCheck else { status = "Not checked yet"; return }
         let time = checked.formatted(date: .omitted, time: .shortened)
         let day = Calendar.current.isDateInToday(checked) ? "today" : Calendar.current.isDateInYesterday(checked) ? "yesterday" : checked.formatted(date: .abbreviated, time: .omitted)
-        status = "Up to date · checked \(day) at \(time)"
+        status = "You have the newest version. Checked \(day) at \(time)"
     }
 
-    /// Snapshot mode: set what the window shows without a check.
-    func demo(_ next: Phase) { phase = next }
-}
-
-struct UpdateView: View {
-    @ObservedObject var model: UpdateController
-    @AppStorage(Prefs.Key.autoInstall) private var autoInstall = false
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 16) {
-            Image(nsImage: Theme.appIcon).resizable().frame(width: 56, height: 56)
-            VStack(alignment: .leading, spacing: 10) { content }
-        }
-        .padding(20)
-        .frame(width: 480, alignment: .leading)
-        .tint(Theme.accentColor)
-    }
-
-    @ViewBuilder private var content: some View {
-        switch model.phase {
-        case .checking:
-            title("Checking for updates…")
-            ProgressView().progressViewStyle(.linear)
-        case .available(let info):
-            title("A new version of Capio is available")
-            text("Capio \(info.version) is out. You have \(model.current). It takes a few seconds and Capio opens again where you were.")
-            Text("\(Self.megabytes(info.size)) · signed by SolutionMAX").font(.system(size: 11.5)).foregroundStyle(.secondary)
-            if !info.notes.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("What's new in \(info.version)").font(.system(size: 12, weight: .semibold))
-                    ForEach(info.notes, id: \.self) { note in
-                        HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Circle().fill(Theme.accentColor).frame(width: 5, height: 5).alignmentGuide(.firstTextBaseline) { $0[.bottom] + 3 }
-                            Text(note).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-            Toggle("Install updates automatically from now on", isOn: $autoInstall).toggleStyle(.checkbox).font(.system(size: 12))
-            HStack {
-                Button("Skip This Version") { model.skip() }
-                Spacer()
-                Button("Remind Me Later") { model.close() }.keyboardShortcut(.cancelAction)
-                Button("Install Update") { model.install() }.keyboardShortcut(.defaultAction)
-            }
-            .padding(.top, 4)
-        case .downloading(let info, let fraction):
-            title("Downloading Capio \(info.version)")
-            ProgressView(value: fraction).progressViewStyle(.linear)
-            HStack {
-                Text(info.size > 0 ? "\(Self.megabytes(Int(Double(info.size) * fraction))) of \(Self.megabytes(info.size))" : "\(Int(fraction * 100)) %")
-                Spacer()
-                Text(model.timeLeft(at: fraction))
-            }
-            .font(.system(size: 11.5).monospacedDigit()).foregroundStyle(.secondary)
-            HStack {
-                Spacer()
-                Button("Cancel") { model.cancelDownload() }.keyboardShortcut(.cancelAction)
-            }
-        case .ready(let info):
-            title("Capio \(info.version) is ready to install")
-            VStack(alignment: .leading, spacing: 4) {
-                Label("Downloaded", systemImage: "checkmark.circle.fill")
-                Label("Signature checked", systemImage: "checkmark.circle.fill")
-            }
-            .font(.system(size: 12)).symbolRenderingMode(.palette).foregroundStyle(Color.white, Color.green)
-            .labelStyle(TintedLabel())
-            text("Capio closes, puts the new version in place and opens again.")
-            HStack {
-                Spacer()
-                Button("Install on Quit") { model.installWhenQuitting() }.keyboardShortcut(.cancelAction)
-                Button("Install and Relaunch") { model.relaunch() }.keyboardShortcut(.defaultAction)
-            }
-            .padding(.top, 4)
-        case .upToDate:
-            title("Capio is up to date")
-            text("\(model.current) is the newest version.")
-            ok
-        case .failed(let what, let why):
-            title(what)
-            text(why)
-            ok
-        }
-    }
-
-    private var ok: some View {
-        HStack {
-            Spacer()
-            Button("OK") { model.close() }.keyboardShortcut(.defaultAction)
-        }
-    }
-
-    private func title(_ text: String) -> some View {
-        Text(text).font(.system(size: 15, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func text(_ text: String) -> some View {
-        Text(text).font(.system(size: 12.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-    }
-
-    static func megabytes(_ bytes: Int) -> String {
-        String(format: "%.1f MB", Double(bytes) / 1_000_000)
-    }
-}
-
-/// A label whose text keeps the normal colour while the icon takes the palette.
-private struct TintedLabel: LabelStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 6) {
-            configuration.icon
-            configuration.title.foregroundStyle(Color.primary)
-        }
+    /// Snapshots and scenes: set what the window and Settings show without a check.
+    func demo(_ next: Phase, waiting version: String? = nil) {
+        phase = next
+        refreshStatus()
+        guard let version else { return }
+        waiting = version
+        status = "Version \(UpdateInfo.short(version)) is ready to install"
     }
 }

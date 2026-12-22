@@ -3,108 +3,77 @@ import AVFoundation
 import CapioCore
 import SwiftUI
 
-/// 0.8.0 recording scenes: the ready bar (video and GIF), the countdown, the recording bar with the size, computer audio
-/// and the scissors, Settings with One app, and the sound mix on a made up recording.
+/// Setting up a video and a GIF in the bar, the countdown, recording, Settings with One app, and the sound mix on a made up recording.
 extension Snapshot {
     static func recordingScenes(frozen: FrozenScreen, into dir: URL) async throws {
-        let size = CGSize(width: 1440, height: 900)
-        let canvas = CanvasView(frozen: frozen)
-        let root = OverlayRoot(frozen: frozen, canvas: canvas)
-        root.frame = CGRect(origin: .zero, size: size)
-        let host = offscreenWindow(size: size)
-        host.contentView = root
+        // Nothing here may listen: the levels are made up.
+        Prefs.micChoice = .off
+        let c = choose(on: frozen), canvas = c.windows[0].canvas, bar = c.bar.model
+        defer { c.bar.hide() }
         var wrong: [String] = []
 
-        // Drawings made before choosing video stay out of sight in the ready step (they are not in a video).
-        canvas.demo(selection: selection, annotations: marks, tool: .arrow)
-        root.setLive(true)
-        canvas.setStage(.ready)
-        let video = ReadyModel(kind: .screencast, mic: .systemDefault, micName: "MacBook Pro Microphone", computerMode: .all, countdown: 3)
-        video.micLevel = 0.6
-        video.computerLevel = 0.45
-        video.camOn = true
-        video.megabytesPerMinute = Quality.recordingMegabytesPerMinute(width: Int(selection.width * 2), height: Int(selection.height * 2),
-                                                                        size: .original, fps: 30, microphone: true, computer: true)
-        let videoBar = ReadyBarView(model: video, actions: ReadyActions())
-        root.readyBar = videoBar
-        try await shoot(root, frozen: frozen, dir, "15-ready-video")
-        if canvas.tool != nil { wrong.append("the drawing tool stays on in the ready step") }
-        if !root.bar.isHidden || !root.strip.isHidden { wrong.append("round buttons or tool strip show in the ready step") }
-        if videoBar.isHidden || videoBar.frame.minY < selection.maxY { wrong.append("ready bar not under the selection: \(videoBar.frame)") }
-
-        let gif = ReadyModel(kind: .gif, mic: .off, micName: "Off", computerMode: .off, countdown: 5)
-        let gifBar = ReadyBarView(model: gif, actions: ReadyActions())
-        root.readyBar = gifBar
-        try await shoot(root, frozen: frozen, dir, "15-ready-gif")
-        if gifBar.frame.width >= videoBar.frame.width { wrong.append("GIF bar is not shorter than the video bar") }
-
-        canvas.setStage(.countdown)
-        let count = CountdownView(frame: root.bounds)
-        count.number = 3
-        count.progress = 1.0 / 3
-        root.countdownView = count
-        try await shoot(root, frozen: frozen, dir, "15-countdown")
-        if !gifBar.isHidden { wrong.append("ready bar shows during the countdown") }
-        canvas.demo(selection: CGRect(x: 0, y: 300, width: 1440, height: 600), annotations: [], tool: nil)
-        count.number = 10
-        count.progress = 0.8
-        try await shoot(root, frozen: frozen, dir, "15-countdown-low")
-        root.countdownView = nil
-
-        // An area down to the bottom: the ready bar goes above it, like the round buttons.
+        // Drawings made before choosing video stay out of sight (they are not in a video) and come back.
+        canvas.demo(selection: selection, annotations: marks)
+        bar.tools.pick(.arrow)
+        bar.pick(.screencast)
+        guard let step = c.ready else { throw SnapshotError("no ready step") }
+        step.model.mic = .systemDefault
+        step.model.micLevel = 0.6
+        step.model.computer = .all
+        try await shoot(c, dir, "15-ready-video")
+        if bar.tools.tool != nil || canvas.showsMarks { wrong.append("drawing stays on while a video is set up") }
+        let podsUnder = c.bar.pods
+        let area = c.windows[0].cocoa(selection)
+        if podsUnder.count != 3 || podsUnder.contains(where: { $0.maxY > area.minY }) { wrong.append("the bar is not under the selection: \(podsUnder)") }
+        // An area down to the bottom: the bar goes above it.
         let low = CGRect(x: 172, y: 420, width: 596, height: 470)
-        canvas.setStage(.ready)
-        root.readyBar = videoBar
-        canvas.demo(selection: low, annotations: [], tool: nil)
-        try await shoot(root, frozen: frozen, dir, "15-ready-low")
-        if videoBar.frame.maxY > low.minY { wrong.append("ready bar under a low selection is not above it: \(videoBar.frame)") }
+        canvas.demo(selection: low, annotations: [])
+        try await shoot(c, dir, "15-ready-low")
+        if c.bar.pods.contains(where: { $0.minY < c.windows[0].cocoa(low).maxY }) { wrong.append("the bar of a low selection is not above it") }
+        let video = width(of: c.bar)
 
-        // Esc: back to the round buttons over the frozen picture.
-        root.readyBar = nil
-        root.setLive(false)
-        canvas.setStage(.selecting)
-        if root.bar.isHidden || root.strip.isHidden { wrong.append("round buttons do not come back after the ready step") }
+        canvas.demo(selection: selection, annotations: marks)
+        bar.pick(.gif)
+        c.ready?.model.countdown = 5
+        try await shoot(c, dir, "15-ready-gif")
+        if width(of: c.bar) >= video { wrong.append("the bar of a GIF is not shorter than that of a video") }
+        if c.ready === step || c.ready?.kind != .gif { wrong.append("a GIF still has the sources of a video") }
+
+        c.ready?.go()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        try await shoot(c, dir, "15-countdown")
+        if bar.stage != .counting || !canvas.isLocked || c.windows[0].ignoresMouseEvents == false { wrong.append("the countdown does not let go of the screen") }
+        c.ready?.stopCountdown()
+        if bar.stage != .choosing || canvas.isLocked || c.windows[0].ignoresMouseEvents { wrong.append("Esc in the countdown does not go back to setting up") }
+        bar.pick(.capture)
+        if !canvas.showsMarks || canvas.annotations.count != marks.count || c.ready != nil { wrong.append("the drawings do not come back after setting up a video") }
 
         let rec = RecordingModel(kind: .screencast)
         rec.elapsed = 768
         rec.bytes = 201_000_000
-        rec.level = 0.6
         rec.hasComputer = true
         rec.computerLevel = 0.5
-        rec.camOn = true
-        try save(try await render(RecordingBar(model: rec, mic: {}, camera: {}, pause: {}, stop: {}, computer: {}, trim: {})), dir, "16-recording-bar")
-        let gifRec = RecordingModel(kind: .gif)
-        gifRec.elapsed = 9
-        gifRec.bytes = 3_400_000
-        try save(try await render(RecordingBar(model: gifRec, mic: {}, camera: {}, pause: {}, stop: {})), dir, "16-recording-bar-gif")
+        rec.demo(level: 0.6, wave: (0..<15).map { 0.25 + 0.6 * abs(sin(Float($0) * 0.9)) })
+        bar.recording = rec
+        bar.set(stage: .recording)
+        try await shoot(c, dir, "16-recording")
+        bar.set(mini: true)
+        try await shoot(c, dir, "16-recording-mini")
+        let gif = RecordingModel(kind: .gif)
+        gif.elapsed = 9
+        bar.set(mini: false)
+        bar.recording = gif
+        bar.set(stage: .saving)
+        try await shoot(c, dir, "16-saving")
+        bar.set(stage: .recording)
+        try await shoot(c, dir, "16-recording-gif")
 
-        try await oneAppSettings(into: dir)
         try await checkAudioMerge(into: dir)
         try await checkQuietMicrophone(into: dir)
         guard wrong.isEmpty else { throw SnapshotError("recording scenes: " + wrong.joined(separator: "; ")) }
     }
 
-    /// The overlay after SwiftUI in the ready bar has had a moment to lay out.
-    private static func shoot(_ root: OverlayRoot, frozen: FrozenScreen, _ dir: URL, _ name: String) async throws {
-        root.placeBar()
-        try await Task.sleep(nanoseconds: 300_000_000)
-        root.placeBar()
-        try save(overlay(root, frozen: frozen), dir, name)
-    }
-
-    /// Screencasts settings with One app chosen, from a defaults suite of its own so the real settings stay untouched.
-    private static func oneAppSettings(into dir: URL) async throws {
-        let suite = "net.solutionmax.capio.snapshot"
-        guard let store = UserDefaults(suiteName: suite) else { throw SnapshotError("no defaults suite") }
-        store.removePersistentDomain(forName: suite)
-        defer { store.removePersistentDomain(forName: suite) }
-        store.set(SystemAudio.app.rawValue, forKey: Prefs.Key.systemAudio)
-        store.set("com.apple.finder", forKey: Prefs.Key.systemAudioApp)
-        store.set(MicChoice.systemDefault.stored, forKey: Prefs.Key.micDevice)
-        store.set(5, forKey: Prefs.Key.countdown)
-        let image = try await render(SettingsPane(tab: .screencasts).defaultAppStorage(store), settle: 1.0)
-        try save(image, dir, "15-settings-screencasts-one-app")
-    }
+    private static func width(of bar: Bar) -> CGFloat { bar.pods.reduce(0) { $0 + $1.width } }
 
     // MARK: sound mix
 

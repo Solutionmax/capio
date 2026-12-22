@@ -4,13 +4,15 @@ use crate::core::amfora::{self, Client};
 use crate::core::history::{self, naming, CaptureKind, CaptureRecord, CaptureWork, HistoryStore};
 use crate::core::shortcuts::Shortcut;
 use crate::prefs;
-use crate::ui::{background, clipboard, thumbnails, toast};
+use crate::ui::player::Player;
+use crate::ui::{background, card, clipboard, thumbnails, toast};
 use chrono::Utc;
 use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use uuid::Uuid;
@@ -29,8 +31,11 @@ struct Lib {
 thread_local! {
     static LIB: RefCell<Lib> = RefCell::new(Lib::default());
     static WATCHERS: RefCell<Vec<Rc<dyn Fn()>>> = const { RefCell::new(Vec::new()) };
+    /// How many captures are on their way into the folder, and how many links are being taken down for a delete.
+    static SAVES: Cell<u32> = const { Cell::new(0) };
+    static DELETES: Cell<u32> = const { Cell::new(0) };
     /// The shutter sound, kept until the next one so it is not dropped while playing.
-    static SOUND: RefCell<Option<gtk::MediaFile>> = const { RefCell::new(None) };
+    static SOUND: RefCell<Option<Player>> = const { RefCell::new(None) };
 }
 
 fn with_store<T>(f: impl FnOnce(&mut HistoryStore) -> T) -> T {
@@ -59,10 +64,50 @@ fn commit(change: impl FnOnce(&mut HistoryStore) -> std::io::Result<()>) {
     notify();
 }
 
-/// "Amfora answered 500: busy." with exactly one full stop, for notices that add a sentence after it.
+/// Work that quitting waits for; over when this is dropped.
+pub struct Work(&'static std::thread::LocalKey<Cell<u32>>);
+
+impl Work {
+    fn begin(count: &'static std::thread::LocalKey<Cell<u32>>) -> Work {
+        count.set(count.get() + 1);
+        Work(count)
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
+}
+
+/// A capture that is on its way to `save_screenshot`.
+pub fn saving() -> Work {
+    Work::begin(&SAVES)
+}
+
+pub fn is_saving() -> bool {
+    SAVES.get() > 0
+}
+
+/// A link or a cut is being made.
+pub fn is_working() -> bool {
+    !with_work(|w| w.is_idle())
+}
+
+pub fn is_deleting() -> bool {
+    DELETES.get() > 0
+}
+
+/// Whether a restart now would cut something off: a save, a delete, an upload or a trim.
+pub fn is_busy() -> bool {
+    is_saving() || is_deleting() || is_working()
+}
+
+/// "Amfora answered 500: busy." with exactly one full stop, for notices that add a sentence after it. Without the number
+/// Rust adds to what Ubuntu says ("Permission denied (os error 13)").
 fn sentence(e: impl std::fmt::Display) -> String {
     let s = e.to_string();
-    let s = s.trim_end_matches('.');
+    let s = s.split(" (os error").next().unwrap_or(&s).trim_end_matches('.');
     format!("{s}.")
 }
 
@@ -141,24 +186,38 @@ fn texture(image: &image::RgbaImage) -> gdk::Texture {
 /// Saves a finished screenshot (already cropped and drawn on, full pixels; `scale` = pixels per logical point):
 /// format and size from Settings, into the folder and onto the clipboard, sound, history, toast,
 /// text recognition, and a link when "Always create an external link" is on.
-pub fn save_screenshot(image: image::RgbaImage, scale: f64) {
+/// The app a picture was taken of: its name, and the name of its desktop file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceApp {
+    pub name: String,
+    pub id: String,
+}
+
+pub fn save_screenshot(image: image::RgbaImage, scale: f64, app: Option<SourceApp>) {
     let p = prefs::get();
     let folder = prefs::folder();
     let now = Utc::now();
+    let work = saving();
     // Encoding a 5K picture takes a moment: off the GTK thread, so the screen does not stall.
-    let done = background::spawn(move || -> Result<(String, i64, image::RgbaImage), String> {
-        let (data, out) = encode(image, scale, &p.image_format, &p.image_size)?;
-        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-        let name = reserve(&folder, CaptureKind::Screenshot, Some(extension(&p.image_format)), now)
-            .map_err(|e| e.to_string())?;
-        prefs::write_atomic(&folder.join(&name), &data).map_err(|e| e.to_string())?;
-        Ok((name, data.len() as i64, out))
+    let done = background::spawn(move || {
+        let (data, out) = encode(image, scale, &p.image_format, &p.image_size).map_err(|e| (e, None))?;
+        match write_new(&folder, extension(&p.image_format), now, &data) {
+            Ok(name) => {
+                let small = card::small(&out);
+                Ok((name, data.len() as i64, out, small))
+            }
+            Err(e) => Err((e.to_string(), Some(out))),
+        }
     });
     glib::spawn_future_local(async move {
+        let _work = work;
         match done.recv().await {
-            Ok(Ok((name, bytes, out))) => {
-                let record =
-                    CaptureRecord::new(name, CaptureKind::Screenshot, now, bytes, out.width(), out.height(), None);
+            Ok(Ok((name, bytes, out, small))) => {
+                let record = CaptureRecord {
+                    app: app.as_ref().map(|a| a.name.clone()),
+                    app_id: app.map(|a| a.id),
+                    ..CaptureRecord::new(name, CaptureKind::Screenshot, now, bytes, out.width(), out.height(), None)
+                };
                 commit(|s| s.add(record.clone()));
                 let picture = texture(&out);
                 let saved = path(&record);
@@ -166,13 +225,14 @@ pub fn save_screenshot(image: image::RgbaImage, scale: f64) {
                 if prefs::get().screenshot_sound {
                     shutter();
                 }
-                after_save(&record, Some(picture));
+                after_save(&record, Some(texture(&small)));
                 recognize_text(&record);
             }
-            Ok(Err(e)) => toast::show_error(
-                "Could not save the screenshot",
-                &format!("{} Check the folder in Settings.", sentence(e)),
-            ),
+            Ok(Err((e, out))) => {
+                // The picture itself is not lost: it can still be pasted.
+                let kept = out.map(|out| clipboard::copy_texture(&texture(&out), None)).map_or("", |()| " It is on the clipboard.");
+                toast::show_error("Could not save the screenshot", &format!("{}{kept} Check the folder in Settings.", sentence(e)));
+            }
             Err(_) => toast::show_error("Could not save the screenshot", "Check the folder in Settings."),
         }
     });
@@ -182,7 +242,8 @@ fn shutter() {
     if !Path::new(SHUTTER).exists() {
         return;
     }
-    let media = gtk::MediaFile::for_filename(SHUTTER);
+    let media = Player::open(Path::new(SHUTTER));
+    media.connect_ended_notify(|m| m.close());
     media.play();
     SOUND.with(|s| *s.borrow_mut() = Some(media));
 }
@@ -207,40 +268,115 @@ fn reserve(folder: &Path, kind: CaptureKind, ext: Option<&str>, now: chrono::Dat
     }
 }
 
-/// As `save_recording`, without the notice: for Trim after recording, which calls `finish` when its window closes.
-pub fn keep_recording(temp: &Path, kind: CaptureKind, duration: f64, pixel_size: (u32, u32)) -> Option<CaptureRecord> {
-    let folder = prefs::folder();
-    let now = Utc::now();
-    let moved = (|| -> std::io::Result<CaptureRecord> {
-        std::fs::create_dir_all(&folder)?;
-        let name = reserve(&folder, kind, None, now)?;
-        let dest = folder.join(&name);
-        move_file(temp, &dest)?;
-        let bytes = std::fs::metadata(&dest).map(|m| m.len() as i64).unwrap_or(0);
-        Ok(CaptureRecord::new(name, kind, now, bytes, pixel_size.0, pixel_size.1, Some(duration)))
-    })();
-    match moved {
+/// A new screenshot file with `data`; when that fails, nothing of it stays behind.
+fn write_new(folder: &Path, ext: &str, now: chrono::DateTime<Utc>, data: &[u8]) -> std::io::Result<String> {
+    std::fs::create_dir_all(folder)?;
+    let name = reserve(folder, CaptureKind::Screenshot, Some(ext), now)?;
+    prefs::write_atomic(&folder.join(&name), data).inspect_err(|_| drop(std::fs::remove_file(folder.join(&name))))?;
+    Ok(name)
+}
+
+/// Where a recording is until it is saved. Not in /tmp: Ubuntu keeps that in memory from 25.10 on, and empties it.
+fn unfinished_dir() -> PathBuf {
+    prefs::data_dir().join("unfinished")
+}
+
+/// A place for a new recording. What stays there (Capio was stopped, the captures folder was gone) is saved at the next start.
+pub fn unfinished_file() -> PathBuf {
+    let dir = unfinished_dir();
+    let made = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+    let dir = if made.is_ok() { dir } else { std::env::temp_dir() };
+    dir.join(format!("capio-{}.mp4", Uuid::new_v4()))
+}
+
+/// What to do with what an earlier run left: the videos to save, and the rest to delete. A GIF or a cut there is always
+/// half done, the whole video is next to it; an empty video was never finished.
+fn leftovers(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.is_file());
+    files.partition(|p| {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        name.starts_with("capio-") && name.ends_with(".mp4") && std::fs::metadata(p).is_ok_and(|m| m.len() > 0)
+    })
+}
+
+/// Saves the recordings an earlier run could not.
+fn recover() {
+    let done = background::spawn(|| {
+        let (videos, rest) = leftovers(&unfinished_dir());
+        rest.iter().for_each(|p| drop(std::fs::remove_file(p)));
+        // Cut off in the middle of a recording, a video opens again after this.
+        videos.iter().filter_map(|p| crate::record::tidy(p).err()).for_each(|e| eprintln!("capio: a recording was left: {e}"));
+        videos.into_iter().filter_map(|p| crate::record::probe(&p).map(|(length, size)| (p, length, size))).collect::<Vec<_>>()
+    });
+    glib::spawn_future_local(async move {
+        for (temp, length, size) in done.recv().await.unwrap_or_default() {
+            match into_folder(&temp, CaptureKind::Screencast, length, size) {
+                Ok(record) => {
+                    commit(|s| s.add(record.clone()));
+                    thumbnails::load(&record.clone(), move |thumb| {
+                        toast::show_saved("Your last recording is back", &naming::saved_detail(&record), thumb, &record);
+                    });
+                }
+                // It waits there for the next start.
+                Err(e) => eprintln!("capio: could not save {}: {e}", temp.display()),
+            }
+        }
+    });
+}
+
+/// A recording nobody wants: to the Trash and not away for ever, in case of a slip. By way of the captures folder,
+/// for GNOME has no Trash for a temporary one, and that is where it comes back.
+pub fn throw_away(temp: &Path) {
+    let (folder, now) = (prefs::folder(), Utc::now());
+    let moved = std::fs::create_dir_all(&folder).and_then(|()| reserve(&folder, CaptureKind::Screencast, None, now)).and_then(|name| {
+        let dest = folder.join(name);
+        move_file(temp, &dest).map(|()| dest)
+    });
+    let gone = moved.map_err(|e| e.to_string()).and_then(|dest| {
+        let trashed = gio::File::for_path(&dest).trash(None::<&gio::Cancellable>);
+        trashed.or_else(|_| std::fs::remove_file(&dest)).map_err(|e| e.to_string())
+    });
+    if let Err(e) = gone {
+        eprintln!("capio: could not move the recording to the Trash: {e}");
+        // Not a video any more for the next start: it would come back.
+        let _ = std::fs::rename(temp, temp.with_extension("discarded"));
+    }
+}
+
+/// As `save_recording`, without the notice.
+fn keep_recording(temp: &Path, kind: CaptureKind, duration: f64, pixel_size: (u32, u32)) -> Option<CaptureRecord> {
+    match into_folder(temp, kind, duration, pixel_size) {
         Ok(record) => {
             commit(|s| s.add(record.clone()));
             clipboard::copy_file(&path(&record));
             Some(record)
         }
         Err(e) => {
-            toast::show_error(
-                "Could not save the recording",
-                &format!("{} It is still at {}.", sentence(e), temp.display()),
-            );
+            eprintln!("capio: recording kept at {}: {e}", temp.display());
+            let text = format!("{} Capio keeps it and tries again at its next start.", sentence(e));
+            toast::show_error("Could not save the recording", &text);
             None
         }
     }
 }
 
-/// A rename, or a copy when the temporary file sits on another drive.
+fn into_folder(temp: &Path, kind: CaptureKind, duration: f64, pixel_size: (u32, u32)) -> std::io::Result<CaptureRecord> {
+    let (folder, now) = (prefs::folder(), Utc::now());
+    std::fs::create_dir_all(&folder)?;
+    let name = reserve(&folder, kind, None, now)?;
+    let dest = folder.join(&name);
+    move_file(temp, &dest)?;
+    let bytes = std::fs::metadata(&dest).map(|m| m.len() as i64).unwrap_or(0);
+    Ok(CaptureRecord::new(name, kind, now, bytes, pixel_size.0, pixel_size.1, Some(duration)))
+}
+
+/// A rename, or a copy when the temporary file sits on another drive. `to` is there already, empty (`reserve`): a copy
+/// that fails takes it along.
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if std::fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    std::fs::copy(from, to)?;
+    std::fs::copy(from, to).inspect_err(|_| drop(std::fs::remove_file(to)))?;
     std::fs::remove_file(from)
 }
 
@@ -318,6 +454,11 @@ pub fn connect_changed(f: impl Fn() + 'static) {
 
 // ---- Trimming ----
 
+/// Whether the link of this capture is being made now.
+pub fn is_uploading(id: Uuid) -> bool {
+    with_work(|w| w.is_uploading(id))
+}
+
 pub fn is_trimming(id: Uuid) -> bool {
     with_work(|w| w.is_trimming(id))
 }
@@ -365,6 +506,19 @@ pub fn upload(record: &CaptureRecord) {
     thumbnails::load(&record.clone(), move |thumb| upload_with(&record, thumb));
 }
 
+/// "Copy link" on the card. Without a key for Amfora: the place in Settings where it goes.
+pub fn upload_from_card(record: &CaptureRecord) {
+    if amfora_config().is_none() {
+        toast::hide();
+        crate::ui::settings_window::show(Some("sharing"));
+        return;
+    }
+    match toast::picture() {
+        Some(picture) => upload_with(record, Some(picture)),
+        None => upload(record),
+    }
+}
+
 /// Not while the file is being trimmed: the old video would go up and the link would then sit on the new one.
 fn upload_with(record: &CaptureRecord, thumbnail: Option<gdk::Texture>) {
     let id = record.id;
@@ -410,8 +564,8 @@ fn upload_with(record: &CaptureRecord, thumbnail: Option<gdk::Texture>) {
         notify();
         let (client, up) = match result {
             Ok((client, Ok(up))) => (client, up),
-            Ok((_, Err(e))) => return upload_failed(e),
-            Err(_) => return upload_failed("The upload stopped."),
+            Ok((_, Err(e))) => return upload_failed(e, id),
+            Err(_) => return upload_failed("The upload stopped.", id),
         };
         let Some(latest) = self::record(id) else {
             // Gone from the history while uploading: take the new link down again.
@@ -429,9 +583,9 @@ fn upload_with(record: &CaptureRecord, thumbnail: Option<gdk::Texture>) {
     });
 }
 
-fn upload_failed(e: impl std::fmt::Display) {
+fn upload_failed(e: impl std::fmt::Display, id: Uuid) {
     eprintln!("capio: upload failed: {e}");
-    toast::show_error("Upload failed", &format!("{} The file is saved and on your clipboard.", sentence(e)));
+    toast::show_error_about("Upload failed", &format!("{} The file is saved and on your clipboard.", sentence(e)), id);
 }
 
 /// The Amfora that holds this link, or None with the reason shown.
@@ -499,16 +653,20 @@ pub fn delete(record: &CaptureRecord) {
         return;
     }
     let Some(cfg) = server_for(&current) else { return };
-    take_down(cfg, &current.clone(), move |result| match result {
-        Ok(()) => {
-            // The link is dead now, even if the Trash refuses the file.
-            if let Some(latest) = self::record(current.id) {
-                let gone = latest.without_upload();
-                commit(|s| s.replace(gone.clone()));
-                delete_locally(&gone);
+    let work = Work::begin(&DELETES);
+    take_down(cfg, &current.clone(), move |result| {
+        let _work = work;
+        match result {
+            Ok(()) => {
+                // The link is dead now, even if the Trash refuses the file.
+                if let Some(latest) = self::record(current.id) {
+                    let gone = latest.without_upload();
+                    commit(|s| s.replace(gone.clone()));
+                    delete_locally(&gone);
+                }
             }
+            Err(e) => toast::show_error("Could not delete the link", &format!("{} The capture is still here.", sentence(e))),
         }
-        Err(e) => toast::show_error("Could not delete the link", &format!("{} The capture is still here.", sentence(e))),
     });
 }
 
@@ -564,6 +722,7 @@ pub fn start() {
     if let Some(aside) = with_store(|s| s.set_aside().map(Path::to_path_buf)) {
         eprintln!("capio: history was unreadable, moved to {}", aside.display());
     }
+    recover();
     stamp_legacy_links();
     remove_expired_links();
     glib::timeout_add_seconds_local(SWEEP_SECS, || {
@@ -615,6 +774,59 @@ fn welcome() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder that goes away with the test.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Scratch {
+            let dir = std::env::temp_dir().join(format!("capio-test-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).expect("folder");
+            Scratch(dir)
+        }
+        fn put(&self, name: &str, bytes: &[u8]) -> PathBuf {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).expect("file");
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn of_what_an_earlier_run_left_only_whole_videos_are_saved() {
+        let dir = Scratch::new();
+        let video = dir.put("capio-1.mp4", b"video");
+        dir.put("capio-1.gif", b"half a gif");
+        dir.put("capio-2.mp4", b"");
+        dir.put(".capio-trim-3.mp4", b"half a cut");
+        dir.put("capio-4.discarded", b"thrown away");
+        let (videos, rest) = leftovers(&dir.0);
+        assert_eq!((videos, rest.len()), (vec![video], 4));
+    }
+
+    #[test]
+    fn a_recording_that_cannot_be_moved_stays_where_it_is() {
+        let dir = Scratch::new();
+        let video = dir.put("capio-1.mp4", b"video");
+        assert!(move_file(&video, &dir.0.join("gone").join("a.mp4")).is_err());
+        assert_eq!(std::fs::read(&video).expect("still there"), b"video");
+        move_file(&video, &dir.0.join("a.mp4")).expect("moved");
+        assert!(!video.exists() && dir.0.join("a.mp4").exists());
+    }
+
+    #[test]
+    fn work_counts_until_it_is_dropped() {
+        let (first, second) = (saving(), saving());
+        drop(first);
+        assert!(is_saving() && !is_deleting());
+        drop(second);
+        assert!(!is_saving());
+    }
 
     #[test]
     fn hidpi_png_says_144_dpi() {

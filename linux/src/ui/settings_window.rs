@@ -1,396 +1,317 @@
-//! Mirrors Capio/SettingsView.swift and PermissionsView.swift: six tabs. OWNER: data agent (A).
-//! Panes live in settings_media.rs (Screencasts), settings_sharing.rs, settings_shortcuts.rs and
-//! settings_clipboard.rs.
-use crate::ui::quality_hints;
-use crate::{helper, prefs};
-use gtk::gio;
+//! Mirrors Capio/SettingsView.swift: the settings window, with a list of pages on the left and one page on the right. It
+//! stays on the page it was left on; a page is made again whenever it shows, so it has what changed elsewhere.
+use crate::ui::clear_window::{ClearWindow, at_quit};
+use crate::ui::fade::Fade;
+use crate::ui::glyphs::{self, Glyph};
+use crate::ui::{scenery, settings_parts as parts, style};
+use crate::ui::{settings_camera, settings_clipboard, settings_general, settings_inks, settings_look, settings_media, settings_sharing, settings_shortcuts, settings_updates};
 use gtk::glib;
 use gtk::prelude::*;
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
 
-const TABS: [(&str, &str, &str); 6] = [
-    ("general", "General", "emblem-system-symbolic"),
-    ("screenshots", "Screenshots", "camera-photo-symbolic"),
-    ("screencasts", "Screencasts", "camera-video-symbolic"),
-    ("sharing", "Sharing", "emblem-shared-symbolic"),
-    ("shortcuts", "Shortcuts", "input-keyboard-symbolic"),
-    ("clipboard", "Clipboard", "edit-paste-symbolic"),
-];
-const HELPER_DIR: &str = "/usr/share/gnome-shell/extensions/capio@solutionmax.net";
+const WIDTH: i32 = 860;
+/// The smallest and the largest it gets; a page that is longer scrolls.
+const LOW: f64 = 452.0;
+const HIGH: f64 = 590.0;
+/// Around the sheet, with its line.
+const AROUND: i32 = 2 * (12 + 1);
+/// How wide the rows are.
+const ROWS_WIDTH: i32 = WIDTH - 212 - 12 - 2 * 26;
+
+/// The pages, in the order of the list on the left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    General,
+    Look,
+    Screenshots,
+    Recording,
+    Clipboard,
+    Sharing,
+    Shortcuts,
+    Updates,
+}
+
+impl Tab {
+    const ALL: [Tab; 8] =
+        [Tab::General, Tab::Look, Tab::Screenshots, Tab::Recording, Tab::Clipboard, Tab::Sharing, Tab::Shortcuts, Tab::Updates];
+
+    /// What the rest of Capio calls it. "screencasts" is what it was before 1.0.
+    fn named(name: &str) -> Tab {
+        match name {
+            "look" => Tab::Look,
+            "screenshots" => Tab::Screenshots,
+            "recording" | "screencasts" => Tab::Recording,
+            "clipboard" => Tab::Clipboard,
+            "sharing" => Tab::Sharing,
+            "shortcuts" => Tab::Shortcuts,
+            "updates" => Tab::Updates,
+            _ => Tab::General,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Tab::General => "General",
+            Tab::Look => "Appearance",
+            Tab::Screenshots => "Screenshots",
+            Tab::Recording => "Recording",
+            Tab::Clipboard => "Clipboard",
+            Tab::Sharing => "Sharing",
+            Tab::Shortcuts => "Shortcuts",
+            Tab::Updates => "Updates",
+        }
+    }
+
+    fn glyph(self) -> Glyph {
+        match self {
+            Tab::General => Glyph::Sliders,
+            Tab::Look => Glyph::Look,
+            Tab::Screenshots => Glyph::Photo,
+            Tab::Recording => Glyph::Video,
+            Tab::Clipboard => Glyph::Clip,
+            Tab::Sharing => Glyph::Share,
+            Tab::Shortcuts => Glyph::Keys,
+            Tab::Updates => Glyph::Fresh,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn rows(self, window: &gtk::Window) -> gtk::Box {
+        match self {
+            Tab::General => settings_general::page(window),
+            Tab::Look => settings_look::look_page(),
+            Tab::Screenshots => settings_look::screenshots_page(),
+            Tab::Recording => settings_media::page(),
+            Tab::Clipboard => settings_clipboard::page(window),
+            Tab::Sharing => settings_sharing::page(),
+            Tab::Shortcuts => settings_shortcuts::page(window),
+            Tab::Updates => settings_updates::page(),
+        }
+    }
+}
 
 struct Settings {
-    window: gtk::Window,
-    stack: gtk::Stack,
-    buttons: Vec<(&'static str, gtk::ToggleButton)>,
+    clear: ClearWindow,
+    items: Vec<gtk::Button>,
+    patch: gtk::Box,
+    title: gtk::Label,
+    scroller: gtk::ScrolledWindow,
+    tab: Cell<Tab>,
 }
 
 thread_local! {
-    static SETTINGS: RefCell<Option<Settings>> = const { RefCell::new(None) };
+    static SETTINGS: RefCell<Option<std::rc::Rc<Settings>>> = const { RefCell::new(None) };
 }
 
 const CSS: &str = r#"
-.capio-settings .set-tabs { padding: 8px 0 10px; border-bottom: 1px solid alpha(@theme_fg_color, 0.1); }
-.capio-settings .set-tabs button { padding: 4px 10px; min-width: 76px; border-radius: 8px; }
-.capio-settings .set-tabs button:checked { background: alpha(@capio_accent, 0.14); color: @capio_accent; }
-.capio-settings .set-tabs label { font-size: 12px; }
-.capio-settings list.set-group { border-radius: 10px; border: 1px solid alpha(@theme_fg_color, 0.13);
-  background: @theme_base_color; margin-top: 10px; }
-.capio-settings list.set-group > row { padding: 8px 10px; min-height: 30px; }
-.capio-settings list.set-group > row:not(:last-child) { border-bottom: 1px solid alpha(@theme_fg_color, 0.09); }
-.capio-settings .set-head { font-weight: 700; margin: 16px 2px 0; }
-.capio-settings .set-sub { font-size: 11.5px; color: alpha(@theme_fg_color, 0.6); }
-.capio-settings .set-foot { font-size: 11.5px; color: alpha(@theme_fg_color, 0.62); margin: 6px 2px 0; }
-.capio-settings .set-mono { font-family: monospace; }
-.capio-settings .set-ok { color: #22A06B; }
-.capio-settings .set-wait { color: #E0A100; }
-.capio-settings .set-bad { color: #D92D20; }
-.capio-settings .set-warn { color: #D97706; }
-.capio-settings .set-key { font-family: monospace; font-weight: 700; min-width: 124px; }
-.capio-settings .set-key.listening { box-shadow: inset 0 0 0 2px @capio_accent; font-weight: 400; }
-.capio-settings .set-fixed { color: alpha(@theme_fg_color, 0.62); }
+.set-app { font-size: 14px; font-weight: 600; }
+button.set-item { all: unset; min-height: 42px; padding: 0 13px; border-radius: 16px; font-size: 14px; font-weight: 600;
+  transition: background-color 120ms ease-out, transform 160ms cubic-bezier(0.3, 1.6, 0.5, 1); }
+button.set-item:hover:not(.on) { background-color: alpha(@pane_ink, 0.06); }
+button.set-item:active { transform: scale(0.98); }
+button.set-item:focus-visible { outline: 2px solid @accent_text; outline-offset: -2px; }
+.set-here { min-height: 42px; border-radius: 16px; background: @tile; transition: transform 320ms cubic-bezier(0.3, 1.35, 0.5, 1);
+  box-shadow: inset 0 0 0 1px @pane_line, 0 3px 12px rgba(4,18,28,0.1); }
+.set-sheet { border-radius: 24px; background: @tile; border: 1px solid alpha(@pane_ink, 0.1); }
+.set-title { font-size: 26px; font-weight: 700; letter-spacing: -0.6px; }
+.set-sheet scrolledwindow, .set-sheet viewport { background: none; border: none; }
+.set-sheet undershoot, .set-sheet overshoot { background: none; box-shadow: none; }
+.capio-settings windowcontrols { margin: 0; padding: 0; }
+.capio-settings windowcontrols button { all: unset; min-width: 28px; min-height: 28px; margin-left: 6px; border-radius: 14px; -gtk-icon-size: 16px;
+  color: @pane_ink; background-color: alpha(@pane_ink, 0.08); transition: background-color 120ms ease-out; }
+.capio-settings windowcontrols button > image { background: none; box-shadow: none; }
+.capio-settings windowcontrols button:hover { background-color: alpha(@pane_ink, 0.16); }
+.capio-settings windowcontrols button:focus-visible { outline: 2px solid @accent_text; outline-offset: 2px; }
 "#;
 
-/// Opens Settings, on `tab` ("general", "screenshots", "screencasts", "sharing", "shortcuts", "clipboard") if given.
+/// Opens Settings, on `tab` when the caller needs that page: "general", "look", "screenshots", "recording", "clipboard",
+/// "sharing", "shortcuts" or "updates".
 pub fn show(tab: Option<&str>) {
-    let fresh = SETTINGS.with(|s| s.borrow().as_ref().is_none_or(|s| !s.window.is_visible()));
-    if fresh {
-        // Built again on every opening, so it shows what changed elsewhere (the countdown chip, the folder).
-        let first = SETTINGS.with(|s| s.borrow().is_none());
-        // First time without a key: start on Sharing, since that is what is missing.
-        let initial = tab.unwrap_or(if first && prefs::api_key().is_none() { "sharing" } else { "general" });
-        build(initial);
-    } else if let Some(tab) = tab {
-        select(tab);
+    let settings = SETTINGS.with(|s| s.borrow_mut().get_or_insert_with(build).clone());
+    let was_hidden = !settings.clear.window.is_visible();
+    let next = tab.map_or(settings.tab.get(), Tab::named);
+    if was_hidden || next != settings.tab.get() {
+        settings.go(next);
     }
-    let Some(window) = SETTINGS.with(|s| s.borrow().as_ref().map(|s| s.window.clone())) else { return };
-    window.present();
-    helper::focus(&window);
+    settings.clear.open();
 }
 
-fn select(tab: &str) {
-    SETTINGS.with(|s| {
-        let s = s.borrow();
-        let Some(s) = s.as_ref() else { return };
-        s.buttons.iter().filter(|(n, _)| *n == tab).for_each(|(_, b)| b.set_active(true));
-        s.stack.set_visible_child_name(tab);
+/// The height of the page changed: a line got other words. Once they have their size.
+pub fn fit_soon() {
+    glib::idle_add_local_once(|| {
+        if let Some(s) = SETTINGS.with(|s| s.borrow().clone()) {
+            s.fit();
+        }
     });
 }
 
-fn build(initial: &str) {
-    let old = SETTINGS.with(|s| s.borrow_mut().take());
-    if let Some(old) = old {
-        old.window.destroy();
-    }
-    crate::ui::style::add(CSS);
-    let window = gtk::Window::builder()
-        .title("Capio Settings")
-        .default_width(540)
-        .default_height(760)
-        .icon_name("net.solutionmax.capio")
-        .build();
-    if let Some(app) = gio::Application::default().and_then(|a| a.downcast::<gtk::Application>().ok()) {
-        window.set_application(Some(&app));
-    }
-    window.add_css_class("capio-settings");
-    let header = gtk::HeaderBar::new();
-    window.set_titlebar(Some(&header));
-
-    let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::Crossfade).vhomogeneous(false).build();
-    let tabs = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    tabs.add_css_class("set-tabs");
-    tabs.set_halign(gtk::Align::Fill);
-    let centred = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    centred.set_halign(gtk::Align::Center);
-    centred.set_hexpand(true);
-    tabs.append(&centred);
-    let mut buttons = Vec::new();
-    let mut group: Option<gtk::ToggleButton> = None;
-    for (name, title, icon) in TABS {
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 3);
-        content.append(&gtk::Image::from_icon_name(icon));
-        content.append(&gtk::Label::new(Some(title)));
-        let b = gtk::ToggleButton::builder().child(&content).has_frame(false).build();
-        if let Some(g) = &group {
-            b.set_group(Some(g));
-        } else {
-            group = Some(b.clone());
+impl Settings {
+    fn go(&self, tab: Tab) {
+        let up = tab.index() < self.tab.get().index();
+        self.tab.set(tab);
+        settings_shortcuts::stop_listening();
+        self.title.set_text(tab.title());
+        for (i, b) in self.items.iter().enumerate() {
+            let on = i == tab.index();
+            if on { b.add_css_class("on") } else { b.remove_css_class("on") }
+            b.update_state(&[gtk::accessible::State::Selected(Some(on))]);
         }
-        let stack_ref = stack.clone();
-        b.connect_toggled(move |b| {
-            if b.is_active() {
-                stack_ref.set_visible_child_name(name);
-            }
-        });
-        centred.append(&b);
-        buttons.push((name, b));
-        let page = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .vexpand(true)
-            .child(&pane(name, &window))
-            .build();
-        stack.add_named(&page, Some(name));
+        (0..Tab::ALL.len()).for_each(|i| self.patch.remove_css_class(&format!("at{i}")));
+        self.patch.add_css_class(&format!("at{}", tab.index()));
+        let rows = tab.rows(&self.clear.window);
+        rows.set_margin_top(14);
+        rows.set_margin_bottom(26);
+        rows.set_margin_start(26);
+        rows.set_margin_end(26);
+        if up {
+            rows.add_css_class("goes-up");
+        }
+        self.scroller.set_child(Some(&rows));
+        self.scroller.vadjustment().set_value(0.0);
+        self.fit();
     }
-    stack.connect_visible_child_name_notify(|_| crate::ui::settings_shortcuts::stop_listening());
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    body.append(&tabs);
-    body.append(&stack);
-    window.set_child(Some(&body));
-    window.connect_close_request(|_| {
-        crate::ui::settings_shortcuts::stop_listening();
+
+    fn fit(&self) {
+        let Some(rows) = self.scroller.child().and_then(|v| v.first_child()) else { return };
+        // The margins of the rows count too.
+        let (_, natural, ..) = rows.measure(gtk::Orientation::Vertical, ROWS_WIDTH + 52);
+        // The letters of this computer decide how high the title is.
+        let above = self.title.parent().map_or(0, |top| top.measure(gtk::Orientation::Vertical, -1).1);
+        self.clear.grow(f64::from(natural + above + AROUND).clamp(LOW, HIGH));
+    }
+}
+
+fn build() -> std::rc::Rc<Settings> {
+    style::add(parts::CSS);
+    let spots: String = (0..Tab::ALL.len()).map(|i| format!(".set-here.at{i} {{ transform: translateY({}px); }}\n", 44 * i)).collect();
+    let pages = [settings_look::CSS, settings_inks::CSS, settings_camera::CSS, settings_shortcuts::CSS, settings_updates::CSS];
+    style::add(&[CSS, &pages.concat(), &settings_look::dots_css(), &settings_camera::bubble_css(), &parts::melt_css(), &spots].concat());
+
+    let patch = gtk::Box::builder().valign(gtk::Align::Start).can_target(false).build();
+    patch.add_css_class("set-here");
+    let title = gtk::Label::builder().xalign(0.0).hexpand(true).accessible_role(gtk::AccessibleRole::Heading).build();
+    title.add_css_class("set-title");
+    let scroller = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build();
+    let items: Vec<gtk::Button> = Tab::ALL.iter().map(|t| item(*t)).collect();
+
+    let whole = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    whole.append(&side(&items, &patch));
+    whole.append(&sheet(&title, &scroller));
+    let clear = ClearWindow::new("Capio Settings", WIDTH, HIGH as i32, &whole);
+    clear.window.add_css_class("capio-settings");
+    clear.window.add_controller(page_keys());
+    clear.window.connect_close_request(|_| {
+        settings_shortcuts::stop_listening();
         glib::Propagation::Proceed
     });
-    SETTINGS.with(|s| *s.borrow_mut() = Some(Settings { window, stack, buttons }));
-    select(initial);
+    // Nothing of a page stays behind a closed window: no camera, no microphone.
+    let page = scroller.downgrade();
+    clear.window.connect_hide(move |_| {
+        if let Some(s) = page.upgrade() {
+            s.set_child(None::<&gtk::Widget>);
+        }
+    });
+    at_quit(|| {
+        if let Some(s) = SETTINGS.take() {
+            s.clear.window.destroy();
+        }
+    });
+    std::rc::Rc::new(Settings { clear, items, patch, title, scroller, tab: Cell::new(Tab::General) })
 }
 
-fn pane(name: &str, window: &gtk::Window) -> gtk::Box {
-    match name {
-        "screenshots" => screenshots_pane(),
-        "screencasts" => crate::ui::settings_media::pane(),
-        "sharing" => crate::ui::settings_sharing::pane(),
-        "shortcuts" => crate::ui::settings_shortcuts::pane(window),
-        "clipboard" => crate::ui::settings_clipboard::pane(window),
-        _ => general_pane(window),
-    }
-}
-
-// ---- Building blocks, shared with the other panes ----
-
-pub(crate) fn page() -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    b.set_margin_top(4);
-    b.set_margin_bottom(18);
-    b.set_margin_start(16);
-    b.set_margin_end(16);
+/// One page in the list.
+fn item(tab: Tab) -> gtk::Button {
+    let inside = gtk::Box::new(gtk::Orientation::Horizontal, 11);
+    inside.append(&glyphs::image(tab.glyph(), 20));
+    inside.append(&gtk::Label::new(Some(tab.title())));
+    let b = gtk::Button::builder().child(&inside).accessible_role(gtk::AccessibleRole::Tab).build();
+    b.add_css_class("set-item");
+    parts::say(&b, tab.title(), &format!("{} (Ctrl {})", tab.title(), tab.index() + 1));
+    b.connect_clicked(move |_| go(tab));
     b
 }
 
-pub(crate) fn heading(text: &str) -> gtk::Label {
-    let l = gtk::Label::builder().label(text).xalign(0.0).build();
-    l.add_css_class("set-head");
-    l
-}
-
-pub(crate) fn footnote(text: &str) -> gtk::Label {
-    let l = gtk::Label::builder().label(text).xalign(0.0).wrap(true).build();
-    l.add_css_class("set-foot");
-    l
-}
-
-/// A rounded group of rows, like a grouped Form on the Mac.
-pub(crate) fn group(rows: &[gtk::Widget]) -> gtk::ListBox {
-    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
-    list.add_css_class("set-group");
-    for r in rows {
-        let row = gtk::ListBoxRow::builder().child(r).activatable(false).focusable(false).build();
-        list.append(&row);
+fn go(tab: Tab) {
+    if let Some(s) = SETTINGS.with(|s| s.borrow().clone()).filter(|s| s.tab.get() != tab) {
+        s.go(tab);
     }
-    list
 }
 
-/// Title with an optional grey line under it on the left, the control on the right.
-pub(crate) fn row(title: &str, sub: Option<&gtk::Label>, control: &impl IsA<gtk::Widget>) -> gtk::Widget {
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    let words = gtk::Box::new(gtk::Orientation::Vertical, 1);
-    words.set_hexpand(true);
-    words.set_valign(gtk::Align::Center);
-    words.append(&gtk::Label::builder().label(title).xalign(0.0).wrap(true).build());
-    if let Some(sub) = sub {
-        words.append(sub);
-    }
-    line.append(&words);
-    control.set_valign(gtk::Align::Center);
-    line.append(control);
-    line.upcast()
+/// The name of the app and the list, with the light patch behind the page that shows.
+fn side(items: &[gtk::Button], patch: &gtk::Box) -> gtk::Box {
+    let icon = gtk::DrawingArea::builder().content_width(20).content_height(20).valign(gtk::Align::Center).build();
+    icon.set_accessible_role(gtk::AccessibleRole::Presentation);
+    icon.set_draw_func(|_, cr, _, _| scenery::draw_mark(cr, 20.0, scenery::INDIGO));
+    let name = gtk::Label::new(Some("Capio"));
+    name.add_css_class("set-app");
+    let top = gtk::Box::builder().spacing(11).margin_start(13).height_request(44).build();
+    let controls = gtk::WindowControls::new(gtk::PackType::Start);
+    controls.bind_property("empty", &controls, "visible").invert_boolean().sync_create().build();
+    top.append(&controls);
+    top.append(&icon);
+    top.append(&name);
+
+    let list = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(2).accessible_role(gtk::AccessibleRole::TabList).build();
+    items.iter().for_each(|b| list.append(b));
+    let stack = gtk::Overlay::builder().child(patch).valign(gtk::Align::Start).build();
+    stack.add_overlay(&list);
+    stack.set_measure_overlay(&list, true);
+    let side = gtk::Box::builder().orientation(gtk::Orientation::Vertical).width_request(190).build();
+    side.set_margin_start(12);
+    side.set_margin_top(12);
+    side.set_margin_end(10);
+    side.append(&top);
+    side.append(&stack);
+    side
 }
 
-pub(crate) fn sub(text: &str) -> gtk::Label {
-    let l = gtk::Label::builder().label(text).xalign(0.0).wrap(true).build();
-    l.add_css_class("set-sub");
-    l
+/// The sheet on the right: the name of the page and its rows. A long page scrolls under its name.
+fn sheet(title: &gtk::Label, scroller: &gtk::ScrolledWindow) -> gtk::Box {
+    let top = gtk::Box::builder().height_request(30).build();
+    top.set_margin_top(21);
+    top.set_margin_start(26);
+    top.set_margin_end(16);
+    top.append(title);
+    let controls = gtk::WindowControls::builder().side(gtk::PackType::End).valign(gtk::Align::Center).build();
+    top.append(&controls);
+    let sheet = gtk::Box::builder().orientation(gtk::Orientation::Vertical).hexpand(true).overflow(gtk::Overflow::Hidden).build();
+    sheet.add_css_class("set-sheet");
+    sheet.set_margin_top(12);
+    sheet.set_margin_bottom(12);
+    sheet.set_margin_end(12);
+    sheet.append(&top);
+    sheet.append(&Fade::new(scroller));
+    sheet
 }
 
-pub(crate) fn switch(on: bool, changed: impl Fn(bool) + 'static) -> gtk::Switch {
-    let s = gtk::Switch::builder().active(on).valign(gtk::Align::Center).build();
-    s.connect_active_notify(move |s| changed(s.is_active()));
-    s
-}
-
-/// One row of choices next to each other, like the segmented pickers on the Mac.
-pub(crate) fn choices<T: Clone + PartialEq + 'static>(
-    options: &[(T, String)],
-    current: &T,
-    changed: impl Fn(T) + 'static,
-) -> gtk::Box {
-    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    bar.add_css_class("linked");
-    let changed = Rc::new(changed);
-    let mut first: Option<gtk::ToggleButton> = None;
-    for (value, title) in options {
-        let b = gtk::ToggleButton::with_label(title);
-        match &first {
-            Some(f) => b.set_group(Some(f)),
-            None => first = Some(b.clone()),
-        }
-        b.set_active(value == current);
-        let (value, changed) = (value.clone(), changed.clone());
-        b.connect_toggled(move |b| {
-            if b.is_active() {
-                changed(value.clone());
+/// Ctrl 1 to Ctrl 8, in the order of the list. The focus goes along: Tab goes on from the page that shows.
+fn page_keys() -> gtk::ShortcutController {
+    let keys = gtk::ShortcutController::new();
+    for tab in Tab::ALL {
+        let open = gtk::CallbackAction::new(move |_, _| {
+            go(tab);
+            if let Some(b) = SETTINGS.with(|s| s.borrow().as_ref().map(|s| s.items[tab.index()].clone())) {
+                b.grab_focus();
             }
+            glib::Propagation::Stop
         });
-        bar.append(&b);
+        keys.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string(&format!("<Control>{}", tab.index() + 1)), Some(open)));
     }
-    bar
+    keys
 }
 
-/// A coloured dot and a word: green allowed, yellow waiting, red missing.
-pub(crate) fn status(text: &str, css: &str) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let dot = gtk::Label::new(Some("\u{25CF}"));
-    dot.add_css_class(css);
-    b.append(&dot);
-    b.append(&gtk::Label::new(Some(text)));
-    b
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-// ---- General ----
-
-fn general_pane(window: &gtk::Window) -> gtk::Box {
-    let page = page();
-    let folder_sub = sub(&prefs::folder_display());
-    folder_sub.add_css_class("set-mono");
-    let choose = gtk::Button::with_label("Choose…");
-    let (parent, label) = (window.clone(), folder_sub.clone());
-    choose.connect_clicked(move |_| choose_folder(&parent, &label));
-    let login = switch(prefs::opens_at_login(), prefs::set_open_at_login);
-    page.append(&group(&[row("Captures folder", Some(&folder_sub), &choose), row("Open Capio at login", None, &login)]));
-
-    page.append(&heading("Permissions"));
-    let screen = if prefs::get().screencast_token.is_some() {
-        status("Allowed", "set-ok")
-    } else {
-        status("Not asked yet", "set-wait")
-    };
-    let shots = match crate::capture::frozen::screenshot_permission().as_deref() {
-        // The top bar helper takes screenshots inside GNOME: Ubuntu does not ask then.
-        _ if helper::available() => status("Allowed", "set-ok"),
-        Some("yes") => status("Allowed", "set-ok"),
-        Some("no") => status("Asks again", "set-wait"),
-        _ => status("Not asked yet", "set-wait"),
-    };
-    page.append(&group(&[
-        row("Screenshots", Some(&sub("Ubuntu asks at the first screenshot")), &shots),
-        row("Screen and audio recording", Some(&sub("Ubuntu asks once, Capio remembers it")), &screen),
-        // ponytail: Ubuntu does not gate microphone and camera for installed apps; a portal check if Capio ever ships as a Snap.
-        row("Microphone", None, &status("Allowed", "set-ok")),
-        row("Camera", Some(&sub("Only needed for the webcam bubble")), &status("Allowed", "set-ok")),
-        row(
-            "Top bar helper",
-            Some(&sub("Places the Capio panels, keeps the bar on top, click rings")),
-            &helper_status(),
-        ),
-    ]));
-
-    page.append(&heading("Updates"));
-    let p = prefs::get();
-    let auto_check = switch(p.auto_check, |on| prefs::set(|p| p.auto_check = on));
-    let install_sub = sub(install_words(p.auto_install));
-    let words = install_sub.clone();
-    let auto_install = switch(p.auto_install, move |on| {
-        prefs::set(|p| p.auto_install = on);
-        words.set_text(install_words(on));
-    });
-    let version_sub = sub(&crate::ui::update::status());
-    let check = gtk::Button::with_label("Check Now");
-    check.connect_clicked(|_| crate::ui::update::check_now());
-    let line = version_sub.downgrade();
-    crate::ui::update::connect_status(move || {
-        if let Some(l) = line.upgrade() {
-            l.set_text(&crate::ui::update::status());
-        }
-    });
-    page.append(&group(&[
-        row("Check for updates automatically", Some(&sub("When Capio starts and once a day")), &auto_check),
-        row("Install updates automatically", Some(&install_sub), &auto_install),
-        row(&format!("Version {}", crate::VERSION), Some(&version_sub), &check),
-    ]));
-    page
-}
-
-fn install_words(on: bool) -> &'static str {
-    if on { "On: Capio installs a new version when you are not capturing" } else { "Off: Capio asks first" }
-}
-
-fn helper_status() -> gtk::Box {
-    if helper::available() {
-        status("On", "set-ok")
-    } else if std::path::Path::new(HELPER_DIR).exists() {
-        status("Sign in again", "set-wait")
-    } else {
-        status("Not installed", "set-bad")
+    #[test]
+    fn every_name_the_rest_of_capio_uses_opens_its_page() {
+        assert_eq!(Tab::named("screencasts"), Tab::Recording, "the name from before 1.0");
+        assert_eq!([Tab::named("sharing"), Tab::named("clipboard"), Tab::named("?")], [Tab::Sharing, Tab::Clipboard, Tab::General]);
+        assert!(Tab::ALL.iter().enumerate().all(|(i, t)| t.index() == i));
+        assert!(Tab::ALL.iter().all(|t| Tab::named(&t.title().to_lowercase()) == *t || *t == Tab::Look));
     }
-}
-
-fn choose_folder(parent: &gtk::Window, label: &gtk::Label) {
-    let dialog = gtk::FileDialog::builder()
-        .title("Captures folder")
-        .accept_label("Use Folder")
-        .initial_folder(&gio::File::for_path(prefs::folder()))
-        .modal(true)
-        .build();
-    let label = label.clone();
-    dialog.select_folder(Some(parent), gio::Cancellable::NONE, move |picked| {
-        let Some(path) = picked.ok().and_then(|f| f.path()) else { return };
-        prefs::set(|p| p.folder = path.to_string_lossy().into_owned());
-        label.set_text(&prefs::folder_display());
-    });
-}
-
-// ---- Screenshots ----
-
-const COLOURS: [&str; 5] = ["Indigo", "Red", "Yellow", "Green", "Pink"];
-
-fn screenshots_pane() -> gtk::Box {
-    let page = page();
-    let p = prefs::get();
-    let sound = switch(p.screenshot_sound, |on| prefs::set(|p| p.screenshot_sound = on));
-    let colour = gtk::DropDown::from_strings(&COLOURS);
-    colour.set_selected(p.draw_color.min(COLOURS.len() - 1) as u32);
-    colour.connect_selected_notify(|d| prefs::set(|p| p.draw_color = d.selected() as usize));
-    page.append(&group(&[
-        row("Play a sound when a screenshot is taken", None, &sound),
-        row("Drawing colour to start with", None, &colour),
-    ]));
-    page.append(&footnote("While drawing, 1 to 5 switch the colour."));
-
-    page.append(&heading("Window screenshots"));
-    let shadow = switch(p.window_shadow, |on| prefs::set(|p| p.window_shadow = on));
-    page.append(&group(&[row("Include the window shadow", None, &shadow)]));
-    page.append(&footnote("For Window screenshot. PNG keeps the shadow see through; with JPEG the shadow sits on white."));
-
-    let hint = footnote(&quality_hints::image_hint(&p.image_format, &p.image_size));
-    let refresh = {
-        let hint = hint.clone();
-        move || {
-            let p = prefs::get();
-            hint.set_text(&quality_hints::image_hint(&p.image_format, &p.image_size));
-        }
-    };
-    use crate::core::quality::{ImageFormat, ImageSize};
-    let formats = ImageFormat::ALL.map(|f| (f.stored().to_string(), f.title().to_string()));
-    let sizes = ImageSize::ALL.map(|s| (s.stored().to_string(), s.title().to_string()));
-    let again = refresh.clone();
-    let format = choices(&formats, &p.image_format, move |v| {
-        prefs::set(|p| p.image_format = v);
-        again();
-    });
-    let size = choices(&sizes, &p.image_size, move |v| {
-        prefs::set(|p| p.image_size = v);
-        refresh();
-    });
-    page.append(&group(&[row("Format", None, &format), row("Size", None, &size)]));
-    page.append(&hint);
-    page
 }

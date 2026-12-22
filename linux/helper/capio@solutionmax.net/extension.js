@@ -8,6 +8,8 @@ import GLib from 'gi://GLib';
 import St from 'gi://St';
 import Clutter from 'gi://Clutter';
 import Meta from 'gi://Meta';
+import Mtk from 'gi://Mtk';
+import Cairo from 'cairo';
 import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
@@ -25,6 +27,7 @@ const POLL_MS = 15;
 
 const ACTION_ITEMS = [
     ['Select an Area', 'area'], ['Quick Screenshot', 'quick'], ['Window Screenshot', 'window'],
+    ['Full Page', 'full-page'],
     ['Record Screencast', 'screencast'], ['Record GIF', 'gif'],
 ];
 const ACTION_NAMES = new Set(ACTION_ITEMS.map(([, name]) => name));
@@ -41,6 +44,7 @@ const SECRET_MIME = 'x-kde-passwordManagerHint';
 // Terminals paste with Ctrl Shift V.
 const TERMINALS = /terminal|ptyxis|kgx|console|konsole|kitty|alacritty|xterm|tilix|foot|wezterm|ghostty/i;
 Gio._promisify(Shell.Screenshot.prototype, 'screenshot');
+Gio._promisify(Shell.Screenshot.prototype, 'screenshot_area');
 Gio._promisify(Gio.File.prototype, 'load_bytes_async', 'load_bytes_finish');
 
 /// Exports `impl`'s methods of IFACE so that only Capio can call them: the caller must be the connection that owns
@@ -117,8 +121,22 @@ const IFACE = `
       <arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/>
     </method>
     <method name="Pointer"><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
+    <method name="WorkArea">
+      <arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="out"/>
+      <arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/>
+    </method>
     <method name="ClickRings"><arg type="b" direction="in"/></method>
-<method name="Screenshot"><arg type="s" direction="in"/></method>
+    <method name="Screenshot"><arg type="s" direction="in"/></method>
+    <method name="ScreenshotArea">
+      <arg type="s" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/>
+      <arg type="i" direction="in"/><arg type="i" direction="in"/>
+    </method>
+    <method name="ScrollAt"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="d" direction="in"/></method>
+    <method name="WindowAt">
+      <arg type="i" direction="in"/><arg type="i" direction="in"/>
+      <arg type="b" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/>
+      <arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="s" direction="out"/><arg type="s" direction="out"/>
+    </method>
     <method name="Copy"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
     <method name="CopyFile"><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
     <method name="WatchClipboard"><arg type="b" direction="in"/></method>
@@ -129,6 +147,8 @@ const IFACE = `
     <method name="Paste"/>
     <signal name="ClipboardChanged"/>
     <method name="SetRecording"><arg type="b" direction="in"/></method>
+    <method name="Captured"><arg type="s" direction="in"/></method>
+    <method name="SetUpdate"><arg type="b" direction="in"/><arg type="s" direction="in"/></method>
     <method name="RecordingTime"><arg type="s" direction="in"/></method>
     <method name="PanelAnchor"><arg type="i" direction="out"/><arg type="i" direction="out"/></method>
     <method name="SetShortcuts"><arg type="a(ss)" direction="in"/><arg type="a(sb)" direction="out"/></method>
@@ -141,10 +161,60 @@ function isCapio(win) {
     return ids.some(id => id === APP_ID || id === 'capio');
 }
 
+/// The titles of the windows that open in the middle.
+const CENTRED = ['Software Update', 'Capio Settings'];
+
 function capioWindow(title) {
     return global.get_window_actors()
         .map(a => a.meta_window)
         .find(w => w && isCapio(w) && w.get_title() === title) ?? null;
+}
+
+/// Pixels of GNOME for one point of GTK on a monitor. 1 when GNOME draws the scale itself; Ubuntu 24.04 leaves a screen at
+/// 200% to the apps, and then GNOME counts in real pixels while Capio, like every GTK app, counts in points.
+function pixelsPerPoint(m) {
+    const [ok, , , drawn] = global.stage.get_capture_final_size(new Mtk.Rectangle({x: m.x, y: m.y, width: m.width, height: m.height}));
+    return ok && drawn > 0 ? global.display.get_monitor_scale(m.index) / drawn : 1;
+}
+
+/// How Capio counts: a monitor begins where GNOME says, and what is on it is in points from there. Two monitors never overlap
+/// then, whatever their scales are. This is the monitor with such a point on it, or the nearest one.
+function monitorAt(x, y, scale = pixelsPerPoint) {
+    const off = (v, low, size) => Math.max(low - v, v - (low + size - 1), 0);
+    const far = m => off(x, m.x, m.width / scale(m)) + off(y, m.y, m.height / scale(m));
+    return Main.layoutManager.monitors.map(m => [far(m), m]).reduce((a, b) => (b[0] < a[0] ? b : a))[1];
+}
+
+/// From Capio's points to GNOME's pixels, and back; the last one is the scale. Something with a size is on the monitor
+/// its middle is on.
+function toPixels(x, y, width = 0, height = 0) {
+    const m = monitorAt(x + width / 2, y + height / 2);
+    const k = pixelsPerPoint(m);
+    return [Math.round(m.x + (x - m.x) * k), Math.round(m.y + (y - m.y) * k), k];
+}
+
+function toPoints(x, y) {
+    const m = monitorAt(x, y, () => 1);
+    const k = pixelsPerPoint(m);
+    return [Math.round(m.x + (x - m.x) / k), Math.round(m.y + (y - m.y) / k), k];
+}
+
+/// A frame in points. A window counts as on the monitor GNOME says it is on.
+function framePoints(r, m) {
+    if (!m)
+        return [r.x, r.y, r.width, r.height];
+    const k = pixelsPerPoint(m);
+    return [m.x + (r.x - m.x) / k, m.y + (r.y - m.y) / k, r.width / k, r.height / k].map(Math.round);
+}
+
+function windowPoints(win, m = Main.layoutManager.monitors[win.get_monitor()]) {
+    return framePoints(win.get_frame_rect(), m);
+}
+
+/// The window and its frame as the monitor with that point sees it: a window may stick out over two of them.
+function windowAt([px, py]) {
+    const win = windowUnderPointer([px, py]);
+    return win && [win, windowPoints(win, monitorAt(px, py, () => 1))];
 }
 
 /// Runs a Capio action; starts Capio with it when Capio is not running.
@@ -171,9 +241,8 @@ function runAction(name) {
 // Ubuntu's desktop icons live in a window as big as the screen; that is the desktop, not a window.
 const DESKTOP_ICONS = 'com.rastersoft.ding';
 
-/// The topmost ordinary window under the mouse on the active workspace, never one of Capio's own.
-function windowUnderPointer() {
-    const [px, py] = global.get_pointer();
+/// The topmost ordinary window at a point (the mouse) on the active workspace, never one of Capio's own.
+function windowUnderPointer([px, py] = global.get_pointer()) {
     const workspace = global.workspace_manager.get_active_workspace();
     const stack = global.display.sort_windows_by_stacking(workspace.list_windows()).reverse();
     const kinds = [Meta.WindowType.NORMAL, Meta.WindowType.DIALOG, Meta.WindowType.MODAL_DIALOG];
@@ -186,16 +255,100 @@ function windowUnderPointer() {
     }) ?? null;
 }
 
+/// "#A3A4FF" as [r, g, b] from 0 to 1; anything else is Capio's own indigo.
+function rgb(text) {
+    const n = /^#[0-9a-f]{6}$/i.test(text) ? parseInt(text.slice(1), 16) : 0xa3a4ff;
+    return [n >> 16 & 255, n >> 8 & 255, n & 255].map(v => v / 255);
+}
+
+// Capio's own glyph: viewfinder corners around a dot. After a capture the corners close for a moment and the dot goes to
+// the accent; a small dot of its own says that an update waits.
+const CapioIcon = GObject.registerClass(
+class CapioIcon extends St.DrawingArea {
+    _init() {
+        super._init({style: 'width: 18px; height: 18px; margin: 0 4px;', y_align: Clutter.ActorAlign.CENTER});
+        this._shut = 0;
+        this._accent = rgb('');
+        this._update = false;
+        this.connect('destroy', () => this._stop());
+    }
+
+    captured(accent) {
+        this._accent = rgb(accent);
+        this._stop();
+        if (!St.Settings.get().enable_animations)
+            return;
+        const start = GLib.get_monotonic_time();
+        this._timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 16, () => {
+            const t = (GLib.get_monotonic_time() - start) / 1e6;
+            // A spring: shut, a little too far, and after a moment open again the same way.
+            const spring = x => x <= 0 ? 0 : 1 - Math.exp(-9.2 * x) * Math.cos(16 * x);
+            this._shut = spring(t) - spring(t - 1.6);
+            this.queue_repaint();
+            if (t < 2.6)
+                return GLib.SOURCE_CONTINUE;
+            this._timer = this._shut = 0;
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    setUpdate(on, accent) {
+        this._accent = rgb(accent);
+        this._update = on;
+        this.queue_repaint();
+    }
+
+    _stop() {
+        if (this._timer)
+            GLib.source_remove(this._timer);
+        this._timer = this._shut = 0;
+    }
+
+    vfunc_repaint() {
+        const cr = this.get_context();
+        const [w, h] = this.get_surface_size();
+        const size = Math.min(w, h);
+        cr.translate((w - size) / 2, (h - size) / 2);
+        cr.scale(size / 18, size / 18);
+        const c = this.get_theme_node().get_foreground_color();
+        const ink = [c.red, c.green, c.blue].map(v => v / 255);
+        const reach = 6.4 * (1 - 0.14 * this._shut);
+        cr.setLineWidth(1.6);
+        cr.setLineCap(Cairo.LineCap.ROUND);
+        cr.setLineJoin(Cairo.LineJoin.ROUND);
+        cr.setSourceRGBA(...ink, c.alpha / 255);
+        for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+            const [x, y] = [9 + sx * reach, 9 + sy * reach];
+            cr.moveTo(x, y - sy * 4);
+            cr.lineTo(x, y);
+            cr.lineTo(x - sx * 4, y);
+        }
+        cr.stroke();
+        const t = Math.min(Math.max(this._shut, 0), 1);
+        cr.setSourceRGBA(...ink.map((v, i) => v + (this._accent[i] - v) * t), 1);
+        cr.arc(9, 9, 2.2 + 0.8 * this._shut, 0, 2 * Math.PI);
+        cr.fill();
+        if (this._update) {
+            // Its edge is cut out of the glyph, so it reads on any top bar.
+            cr.setOperator(Cairo.Operator.CLEAR);
+            cr.arc(14.7, 3.3, 4.6, 0, 2 * Math.PI);
+            cr.fill();
+            cr.setOperator(Cairo.Operator.OVER);
+            cr.setSourceRGBA(...this._accent, 1);
+            cr.arc(14.7, 3.3, 3.2, 0, 2 * Math.PI);
+            cr.fill();
+        }
+        cr.$dispose();
+    }
+});
+
 const CapioButton = GObject.registerClass(
 class CapioButton extends PanelMenu.Button {
-    _init(path) {
+    _init() {
         super._init(0.5, 'Capio', false);
         this.recording = false;
         const box = new St.BoxLayout();
-        this._icon = new St.Icon({
-            gicon: Gio.icon_new_for_string(`${path}/icons/capio-symbolic.svg`),
-            style_class: 'system-status-icon',
-        });
+        this._icon = new CapioIcon();
         this._time = new St.Label({y_align: Clutter.ActorAlign.CENTER, visible: false});
         box.add_child(this._icon);
         box.add_child(this._time);
@@ -241,6 +394,15 @@ class CapioButton extends PanelMenu.Button {
         this.setTime('0:00');
     }
 
+    captured(accent) {
+        if (!this.recording)
+            this._icon.captured(accent);
+    }
+
+    setUpdate(on, accent) {
+        this._icon.setUpdate(on, accent);
+    }
+
     setTime(text) {
         this._time.clutter_text.set_markup(`<span foreground="#ff453a">●</span> <b>${GLib.markup_escape_text(text, -1)}</b>`);
     }
@@ -248,7 +410,7 @@ class CapioButton extends PanelMenu.Button {
 
 export default class CapioHelper extends Extension {
     enable() {
-        this._button = new CapioButton(this.path);
+        this._button = new CapioButton();
         Main.panel.addToStatusArea('capio', this._button, 0, 'right');
         this._grabs = new Map();
         this._acceleratorId = global.display.connect('accelerator-activated', (_d, action) => {
@@ -260,7 +422,12 @@ export default class CapioHelper extends Extension {
         // Counts enable() runs: a handler left over from an earlier run sees another number and does nothing.
         this._run = (this._run ?? 0) + 1;
         this._watchId = Gio.bus_watch_name(Gio.BusType.SESSION, APP_ID, Gio.BusNameWatcherFlags.NONE,
-            (_c, _n, owner) => (this._capioOwner = owner), () => (this._capioOwner = null));
+            (_c, _n, owner) => (this._capioOwner = owner), () => {
+                this._capioOwner = null;
+                // Capio may have stopped in the middle of a recording.
+                this.ClickRings(false);
+                this._button?.setRecording(false);
+            });
         this._dbus = exportForCapio(this, () => this._capioOwner, owner => this._trusted(owner));
         this._quietAttention(true);
         // A new Wayland window has no app id or title yet; it does once it shows.
@@ -269,8 +436,9 @@ export default class CapioHelper extends Extension {
                 win.disconnect(id);
                 this._clearBlack(win);
                 this._keepComposited(win);
+                this._centre(win);
             });
-        }, this);
+        }, 'notify::focus-window', () => this._keepOffCard(), this);
         this._nameId = Gio.bus_own_name(Gio.BusType.SESSION, BUS_NAME, Gio.BusNameOwnerFlags.REPLACE, null, null, null);
     }
 
@@ -284,10 +452,13 @@ export default class CapioHelper extends Extension {
         }
         this._overlays = 0;
         global.display.disconnectObject(this);
-        global.get_window_actors().forEach(a => a.disconnectObject(this));
+        global.get_window_actors().forEach(a => {
+            a.disconnectObject(this);
+            a.meta_window?.disconnectObject(this);
+        });
         this.ClickRings(false);
         this.WatchClipboard(false);
-        this._keyboard = null;
+        this._keyboard = this._mouse = null;
         this._ungrabAll();
         global.display.disconnect(this._acceleratorId);
         Gio.bus_unown_name(this._nameId);
@@ -322,6 +493,26 @@ export default class CapioHelper extends Extension {
         return answer;
     }
 
+    // Settings and the update window open in the middle, and stay inside the screen when they grow: the update window is
+    // small until it knows what is new. One that was moved by hand stays there, as long as all of it can be seen.
+    _centre(win) {
+        if (!isCapio(win) || !CENTRED.includes(win.get_title()))
+            return;
+        let last = null;
+        const place = () => {
+            const r = win.get_frame_rect();
+            const area = win.get_work_area_current_monitor();
+            const isMoved = last && (r.x !== last[0] || r.y !== last[1]);
+            const spot = (at, size, start, room) =>
+                Math.max(start, isMoved ? Math.min(at, start + room - size) : start + Math.round((room - size) / 2));
+            last = [spot(r.x, r.width, area.x, area.width), spot(r.y, r.height, area.y, area.height)];
+            if (r.x !== last[0] || r.y !== last[1])
+                win.move_frame(true, ...last);
+        };
+        place();
+        win.connectObject('size-changed', place, this);
+    }
+
     // ---- D-Bus methods ----
 
     Version() {
@@ -333,7 +524,9 @@ export default class CapioHelper extends Extension {
         if (!win)
             return false;
         const move = () => {
-            win.move_frame(true, x, y);
+            const [, , width, height] = windowPoints(win);
+            const [px, py] = toPixels(x, y, width, height);
+            win.move_frame(true, px, py);
             if (above)
                 win.make_above();
         };
@@ -377,37 +570,57 @@ export default class CapioHelper extends Extension {
         if (!win)
             return [false, 0, 0, 0, 0, ''];
         Main.activateWindow(win);
-        const r = win.get_frame_rect();
-        return [true, r.x, r.y, r.width, r.height, win.get_title() ?? ''];
+        return [true, ...windowPoints(win), win.get_title() ?? ''];
     }
 
     FrameUnderPointer() {
-        const win = windowUnderPointer();
+        const [, frame] = windowAt(global.get_pointer()) ?? [];
+        return frame ? [true, ...frame] : [false, 0, 0, 0, 0];
+    }
+
+    // The window at a point, and its app: which window a full page is taken of, and what a capture shows.
+    WindowAt(x, y) {
+        const [win, frame] = windowAt(toPixels(x, y)) ?? [];
         if (!win)
-            return [false, 0, 0, 0, 0];
-        const r = win.get_frame_rect();
-        return [true, r.x, r.y, r.width, r.height];
+            return [false, 0, 0, 0, 0, '', ''];
+        const app = Shell.WindowTracker.get_default().get_window_app(win);
+        const id = (app?.get_id() ?? '').replace(/\.desktop$/, '');
+        return [true, ...frame, app?.get_name() ?? win.get_wm_class() ?? '', id];
     }
 
     // Where a Capio window is right now (for tests and for checks after Place).
     Frame(title) {
-        const r = capioWindow(title)?.get_frame_rect();
-        return r ? [true, r.x, r.y, r.width, r.height] : [false, 0, 0, 0, 0];
+        const win = capioWindow(title);
+        return win ? [true, ...windowPoints(win)] : [false, 0, 0, 0, 0];
     }
 
     Pointer() {
         const [x, y] = global.get_pointer();
-        return [x, y];
+        return toPoints(x, y).slice(0, 2);
+    }
+
+    // The screen with a point on it, without the top bar and the dock.
+    WorkArea(x, y) {
+        const m = monitorAt(x, y);
+        return framePoints(Main.layoutManager.getWorkAreaForMonitor(m.index), m);
     }
 
     PanelAnchor() {
         const [x, y] = this._button.get_transformed_position();
         const [w, h] = this._button.get_transformed_size();
-        return [Math.round(x + w / 2), Math.round(y + h)];
+        return toPoints(x + w / 2, y + h).slice(0, 2);
     }
 
     SetRecording(on) {
         this._button.setRecording(on);
+    }
+
+    Captured(accent) {
+        this._button.captured(accent);
+    }
+
+    SetUpdate(on, accent) {
+        this._button.setUpdate(on, accent);
     }
 
     RecordingTime(text) {
@@ -433,16 +646,84 @@ export default class CapioHelper extends Extension {
 
     // All monitors as a PNG, taken by the shell itself: no portal question, no shutter sound, and quick. Only into
     // Capio's own folder in the runtime directory (only this user can read it).
+    // Without Capio's card or a picture on its way to it; a pinned capture is there to be seen.
     async Screenshot(path) {
+        await this._write(path, stream => this._without(/^capio:(toast|overlay-flight)/,
+            () => new Shell.Screenshot().screenshot(false, stream)));
+    }
+
+    // The same of one area, without Capio's own panels: they are see through while the shell paints the picture, which
+    // it does before the call returns, so on the screen they never blink.
+    async ScreenshotArea(path, x, y, width, height) {
+        if (width < 1 || height < 1)
+            throw new Error('Nothing to take');
+        const [px, py, k] = toPixels(x, y, width, height);
+        await this._write(path, stream => this._without(/^capio:/,
+            () => new Shell.Screenshot().screenshot_area(px, py, Math.round(width * k), Math.round(height * k), stream)));
+    }
+
+    // Capio's own windows with such a title are see through while `take` runs.
+    _without(titles, take) {
+        const own = global.get_window_actors().filter(a =>
+            isCapio(a.meta_window) && titles.test(a.meta_window.get_title() ?? ''));
+        const were = own.map(a => a.opacity);
+        own.forEach(a => (a.opacity = 0));
+        try {
+            return take();
+        } finally {
+            own.forEach((a, i) => (a.opacity = were[i]));
+        }
+    }
+
+    async _write(path, take) {
         const folder = `${GLib.get_user_runtime_dir()}/capio/`;
         if (!path.startsWith(folder) || path.includes('/..') || !path.endsWith('.png'))
             throw new Error('Not a Capio screenshot path');
         const stream = Gio.File.new_for_path(path).replace(null, false, Gio.FileCreateFlags.PRIVATE, null);
         try {
-            await new Shell.Screenshot().screenshot(false, stream);
+            await take(stream);
         } finally {
             stream.close(null);
         }
+    }
+
+    // Full page: turns the wheel over (x, y), `points` down or up when negative, and puts the mouse back where the
+    // user has it. In small turns: Firefox goes one screen at most for one turn. Not as a finger on a touchpad: then
+    // the page goes on by itself and bounces at its end.
+    async ScrollAt(x, y, points) {
+        this._mouse ??= Clutter.get_default_backend().get_default_seat()
+            .create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+        const time = () => GLib.get_monotonic_time();
+        const wait = ms => new Promise(done => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            done();
+            return GLib.SOURCE_REMOVE;
+        }));
+        // The user is about to click Stop or Cancel: that click must not land on the page.
+        for (let i = 0; i < 40 && this._overButtons(); i++)
+            await wait(50);
+        const [wasX, wasY] = global.get_pointer();
+        const [px, py] = toPixels(x, y);
+        this._mouse?.notify_absolute_motion(time(), px, py);
+        for (let left = points; Math.abs(left) >= 0.01;) {
+            const turn = Math.max(-8, Math.min(8, left));
+            this._mouse?.notify_scroll_continuous(time(), 0, turn,
+                Clutter.ScrollSource.CONTINUOUS, Clutter.ScrollFinishFlags.NONE);
+            left -= turn;
+        }
+        // GTK scrolls with its next frame, and only what is under the mouse then.
+        await wait(80);
+        // Plus what the user moved it meanwhile.
+        const [nowX, nowY] = global.get_pointer();
+        this._mouse?.notify_absolute_motion(time(), wasX + nowX - px, wasY + nowY - py);
+    }
+
+    // The buttons are all of Capio's page window that takes the mouse.
+    _overButtons() {
+        let actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, ...global.get_pointer());
+        while (actor && !(actor instanceof Meta.WindowActor))
+            actor = actor.get_parent();
+        const win = actor?.meta_window;
+        return !!win && isCapio(win) && win.get_title() === 'capio:page';
     }
 
     // The clipboard, set by the shell. Mutter ignores a Wayland app that sets it while another app (or none)
@@ -571,10 +852,11 @@ export default class CapioHelper extends Extension {
     }
 
     _ring(x, y) {
-        const half = RING_SIZE / 2;
+        const size = RING_SIZE * toPoints(x, y)[2];
+        const half = size / 2;
         const ring = new St.Widget({
-            style: `border: 3px solid ${RING_COLOR}; border-radius: ${half}px;`,
-            width: RING_SIZE, height: RING_SIZE, x: x - half, y: y - half, reactive: false,
+            style: `border: 3px solid ${RING_COLOR}; border-radius: ${RING_SIZE / 2}px;`,
+            width: size, height: size, x: x - half, y: y - half, reactive: false,
         });
         Main.layoutManager.uiGroup.add_child(ring);
         ring.set_pivot_point(0.5, 0.5);
@@ -599,6 +881,18 @@ export default class CapioHelper extends Extension {
         global.display.connectObject('window-demands-attention', notify, 'window-marked-urgent', notify, handler);
     }
 
+    // When the trim strip goes, GNOME hands the keyboard to the newest window: the card, which only shows. It goes
+    // on to the app under it, unless the card was clicked.
+    _keepOffCard() {
+        const quiet = win => isCapio(win) && /^capio:(toast|overlay-flight)/.test(win.get_title() ?? '');
+        const buttons = Clutter.ModifierType.BUTTON1_MASK | Clutter.ModifierType.BUTTON3_MASK;
+        if (!global.display.focus_window || !quiet(global.display.focus_window) || global.get_pointer()[2] & buttons)
+            return;
+        const here = global.workspace_manager.get_active_workspace();
+        const next = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, here).find(win => !quiet(win) && !win.minimized);
+        next?.focus(global.get_current_time());
+    }
+
     // GNOME puts a black layer behind every see through fullscreen window and skips drawing what lies under it.
     // Capio's overlay is fullscreen and must show the live screen in the ready step (as on the Mac), so for
     // Capio's own windows that layer goes see through, and the window paints at 254 of 255: mutter only skips
@@ -609,7 +903,11 @@ export default class CapioHelper extends Extension {
             return;
         const clear = () => {
             const black = actor.get_children().filter(c => c.constructor.$gtype.name === 'ClutterActor');
-            black.forEach(c => (c.opacity = 0));
+            // Not reactive: clicks and scrolling that Capio's window lets through would end up on that layer.
+            black.forEach(c => {
+                c.opacity = 0;
+                c.reactive = false;
+            });
             if (black.length && actor.opacity === 255)
                 actor.opacity = 254;
         };
@@ -623,7 +921,7 @@ export default class CapioHelper extends Extension {
     // screen then shows black until something else appears on top. While an overlay is open, GNOME is told to
     // keep drawing the whole desktop.
     _keepComposited(win) {
-        if (!isCapio(win) || !(win.get_title() ?? '').startsWith('capio:overlay-'))
+        if (!isCapio(win) || !/^capio:(overlay-|page$)/.test(win.get_title() ?? ''))
             return;
         this._composited(true);
         const run = this._run;

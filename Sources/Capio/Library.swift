@@ -64,6 +64,19 @@ enum Exporter {
     }
 }
 
+extension Exporter {
+    /// A small one for the card, see through where the picture is.
+    static func small(_ image: CGImage, width: Int) -> CGImage {
+        guard image.width > width else { return image }
+        let h = max(1, Int((Double(image.height) * Double(width) / Double(image.width)).rounded()))
+        guard let ctx = CGContext(data: nil, width: width, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return image }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: h))
+        return ctx.makeImage() ?? image
+    }
+}
+
 enum OCR {
     static func text(in image: CGImage) -> String {
         let request = VNRecognizeTextRequest()
@@ -99,17 +112,28 @@ final class Library: ObservableObject {
         commit { for r in old { try store.replace(r.stampingLegacyLink(now)) } }
     }
 
+    /// Screenshots on their way to the folder, and captures whose link goes offline before they go.
+    private var saves = 0, deletes = 0
+    var isSaving: Bool { saves > 0 || !work.trimming.isEmpty }
+    var isDeleting: Bool { deletes > 0 }
+    /// Not the moment for a restart.
+    var isBusy: Bool { isSaving || isDeleting || !work.uploading.isEmpty }
+
     func url(for r: CaptureRecord) -> URL { Prefs.folder.appendingPathComponent(r.fileName) }
     func exists(_ r: CaptureRecord) -> Bool { FileManager.default.fileExists(atPath: url(for: r).path) }
 
-    func saveScreenshot(_ image: CGImage, scale: CGFloat) {
+    /// `app`: what it is a picture of; without one that is what was under the place it was taken.
+    func saveScreenshot(_ image: CGImage, scale: CGFloat, app: SourceApp? = nil) {
+        let app = app ?? Flight.source ?? ScreenGrabber.app(under: nil)
         let folder = Prefs.folder
         let format = Prefs.imageFormat
         let size = Prefs.imageSize
         let now = Date()
+        saves += 1
         Task {
+            defer { saves -= 1 }
             // Encoding a 5K picture takes a moment: off the main thread, so the screen does not stall.
-            let result: Result<(Data, String, CGImage, CGFloat), Error> = await Task.detached(priority: .userInitiated) {
+            let result: Result<(Data, String, CGImage, CGFloat, CGImage), Error> = await Task.detached(priority: .userInitiated) {
                 Result {
                     let out = Exporter.sized(image, scale: scale, size: size)
                     guard let data = Exporter.data(out.image, scale: out.scale, format: format) else {
@@ -120,33 +144,38 @@ final class Library: ObservableObject {
                         FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path)
                     }
                     try data.write(to: folder.appendingPathComponent(name), options: .atomic)
-                    return (data, name, out.image, out.scale)
+                    return (data, name, out.image, out.scale, Exporter.small(out.image, width: 600)) // the card is 300 points wide
                 }
             }.value
             switch result {
-            case .success(let (data, name, out, outScale)):
-                saved(data: data, format: format, name: name, image: out, scale: outScale, full: image, date: now)
+            case .success(let (data, name, out, outScale, small)):
+                saved(data: data, format: format, name: name, image: out, scale: outScale, full: image, small: small, app: app, date: now)
             case .failure(let error):
-                Toast.shared.showError("Could not save the screenshot", detail: "\(error.localizedDescription) Check the folder in Settings.")
+                log.error("could not save the screenshot: \(error.localizedDescription)")
+                // Not lost: it can be pasted, also from the clipboard history.
+                let data = Exporter.data(image, scale: scale, format: .png)
+                if let data { Clipboard.copyImage(data: data, format: .png, image: Exporter.nsImage(image, scale: scale)) }
+                Toast.shared.showError("Could not save the screenshot", detail: "\(error.localizedDescription) \(data == nil ? "" : "It is on the clipboard, so you can paste it. ")Check the folder in Settings.")
             }
         }
     }
 
     /// `full` is the capture before any scaling down: text is read from that, more pixels read better.
-    private func saved(data: Data, format: ImageFormat, name: String, image: CGImage, scale: CGFloat, full: CGImage, date now: Date) {
+    private func saved(data: Data, format: ImageFormat, name: String, image: CGImage, scale: CGFloat, full: CGImage, small: CGImage, app: SourceApp?, date now: Date) {
         let record = CaptureRecord(fileName: name, kind: .screenshot, createdAt: now, bytes: Int64(data.count),
-                                   pixelWidth: image.width, pixelHeight: image.height)
+                                   pixelWidth: image.width, pixelHeight: image.height, app: app?.name, appID: app?.id)
         commit { try store.add(record) }
-        let picture = Exporter.nsImage(image, scale: scale)
-        Clipboard.copyImage(data: data, format: format, image: picture)
+        Clipboard.copyImage(data: data, format: format, image: Exporter.nsImage(image, scale: scale))
         if Prefs.screenshotSound { Sounds.shutter() }
-        afterSave(record, thumbnail: picture)
+        afterSave(record, thumbnail: Exporter.nsImage(small, scale: 1))
         recognizeText(record, image: full)
     }
 
     /// A finished screencast or GIF: into the folder, file on the clipboard (pastes as an attachment), then the link.
-    /// `trim`: the Trim Video window opens instead of the notice; it calls `finish` when done.
-    func saveRecording(from temp: URL, kind: CaptureKind, duration: Double, pixelSize: (Int, Int), trim: Bool = false) {
+    /// False when the folder refused it: it is then somewhere safe, and the user knows where.
+    @discardableResult
+    func saveRecording(from temp: URL, kind: CaptureKind, duration: Double, pixelSize: (Int, Int), app: SourceApp? = nil) -> Bool {
+        let app = app ?? ScreenGrabber.app(under: nil)
         let folder = Prefs.folder
         let now = Date()
         do {
@@ -158,17 +187,34 @@ final class Library: ObservableObject {
             try FileManager.default.moveItem(at: temp, to: dest)
             let bytes = (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
             let record = CaptureRecord(fileName: name, kind: kind, createdAt: now, bytes: bytes,
-                                       pixelWidth: pixelSize.0, pixelHeight: pixelSize.1, duration: duration)
+                                       pixelWidth: pixelSize.0, pixelHeight: pixelSize.1, duration: duration, app: app?.name, appID: app?.id)
             commit { try store.add(record) }
             Clipboard.copyFile(dest)
-            if trim { TrimWindow.open(record, library: self); return }
             finish(record)
+            return true
         } catch {
-            Toast.shared.showError("Could not save the recording", detail: "\(error.localizedDescription) It is still at \(temp.path).")
+            rescue(temp, title: "Could not save the recording", why: error)
+            return false
         }
     }
 
-    /// The notice (or the upload) for a saved screencast or GIF, with its thumbnail.
+    /// Out of the temporary folder, which macOS empties, to a place on the same disk, and shown in Finder.
+    func rescue(_ file: URL, title: String, why: Error) {
+        log.error("\(title): \(why.localizedDescription)")
+        let folder = Prefs.historyURL.deletingLastPathComponent().appendingPathComponent("Rescued", isDirectory: true)
+        let name = CaptureNaming.fileName(kind: file.pathExtension == "gif" ? .gif : .screencast, date: Date()) {
+            FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path)
+        }
+        var place = folder.appendingPathComponent(name)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try FileManager.default.moveItem(at: file, to: place)
+        } catch { place = file }
+        Toast.shared.showError(title, detail: "\(why.localizedDescription) It is in the folder that opens now.")
+        if Prefs.dataDir == nil { NSWorkspace.shared.activateFileViewerSelecting([place]) }
+    }
+
+    /// The card (or the upload) for a saved screencast or GIF, with its thumbnail.
     func finish(_ record: CaptureRecord) {
         Task {
             let thumb = await Thumbnails.load(url(for: record), kind: record.kind)
@@ -258,7 +304,7 @@ final class Library: ObservableObject {
                 Toast.shared.showLink(up.link, record: record)
             } catch {
                 log.error("upload failed: \(error.localizedDescription)")
-                Toast.shared.showError("Upload failed", detail: "\(error.localizedDescription) The file is saved and on your clipboard.")
+                Toast.shared.showError("Upload failed", detail: "\(error.localizedDescription) The file is still on this Mac.", about: record.id)
             }
         }
     }
@@ -278,7 +324,9 @@ final class Library: ObservableObject {
 
     func deleteUpload(_ record: CaptureRecord) {
         guard let current = store.record(id: record.id), current.link != nil, let cfg = server(for: current) else { return }
+        deletes += 1
         Task {
+            defer { deletes -= 1 }
             do {
                 try await AmforaClient(cfg: cfg).deleteUpload(fileId: current.amforaFileId, shareId: current.amforaShareId)
                 if let latest = store.record(id: current.id), latest.amforaShareId == current.amforaShareId {
@@ -305,7 +353,9 @@ final class Library: ObservableObject {
         guard let current = store.record(id: record.id) else { return }
         guard current.link != nil else { deleteLocally(current); return }
         guard let cfg = server(for: current) else { return }
+        deletes += 1
         Task {
+            defer { deletes -= 1 }
             do {
                 try await AmforaClient(cfg: cfg).deleteUpload(fileId: current.amforaFileId, shareId: current.amforaShareId)
                 guard let latest = store.record(id: current.id) else { return }

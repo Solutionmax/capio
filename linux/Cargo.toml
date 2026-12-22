@@ -1,6 +1,6 @@
 [package]
 name = "capio"
-version = "0.9.6"
+version = "1.0.0"
 edition = "2024"
 description = "Screenshots, screencasts and GIFs, with links through your own Amfora"
 license = "MIT"
@@ -27,6 +27,7 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 async-channel = "2"
+glib-unix = "0.22"
 pangocairo = "0.22"
 
 [profile.release]

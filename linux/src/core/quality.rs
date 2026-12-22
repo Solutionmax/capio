@@ -190,21 +190,6 @@ pub fn audio_bit_rate(microphone: bool, computer: bool) -> i64 {
     }
 }
 
-/// "≈ N MB/min" in the ready bar: an area of `width` x `height` pixels at the video size and frame rate
-/// from Settings, plus the sound that will be in the file.
-pub fn recording_megabytes_per_minute(
-    width: i64,
-    height: i64,
-    size: VideoSize,
-    fps: i64,
-    microphone: bool,
-    computer: bool,
-) -> i64 {
-    let (w, h) = video_pixels(width, height, size);
-    let rate = video_rate(w, h, fps);
-    megabytes_per_minute(video_bit_rate(w, h, rate) + audio_bit_rate(microphone, computer))
-}
-
 /// Size of a GIF next to the reference (800 wide, 15 frames a second): pixels times frames.
 pub fn gif_factor(width: i64, rate: i64) -> f64 {
     let w = width as f64 / GIF_REFERENCE_WIDTH as f64;
@@ -289,18 +274,6 @@ mod tests {
     }
 
     #[test]
-    fn ready_bar_estimate_matches_quality_swift() {
-        let mb = |w, h, size, fps| recording_megabytes_per_minute(w, h, size, fps, false, false);
-        // 1920 x 1080 at 30: 6.2 Mbps, about 47 MB a minute.
-        assert_eq!(mb(1920, 1080, VideoSize::Original, 30), 47);
-        assert!(mb(1920, 1080, VideoSize::Original, 60) > mb(1920, 1080, VideoSize::Original, 30));
-        assert_eq!(mb(5120, 2880, VideoSize::Original, 60), mb(5120, 2880, VideoSize::Original, 30), "5K records at 30");
-        assert!(mb(3840, 2160, VideoSize::P720, 30) < mb(3840, 2160, VideoSize::P1080, 30));
-        assert_eq!(mb(100, 100, VideoSize::Original, 30), 15, "a floor of 2 Mbps");
-        assert_eq!(recording_megabytes_per_minute(100, 100, VideoSize::Original, 30, true, true), 16, "the mix adds 128 kbps");
-    }
-
-    #[test]
     fn frame_rate_and_bit_rate() {
         assert_eq!(video_rate(3840, 2160, 60), 60, "4K records at 60");
         assert_eq!(video_rate(5120, 2880, 60), 30);
@@ -360,24 +333,9 @@ mod tests {
     }
 
     #[test]
-    fn recording_estimate() {
-        assert_eq!(recording_megabytes_per_minute(400, 300, VideoSize::Original, 30, false, false), 15);
-        assert_eq!(recording_megabytes_per_minute(400, 300, VideoSize::Original, 30, true, true), 16);
+    fn sound_adds_to_the_size() {
         assert_eq!(audio_bit_rate(true, false), MIC_BIT_RATE);
         assert_eq!(audio_bit_rate(false, false), 0);
         assert_eq!(audio_bit_rate(false, true), MIX_BIT_RATE);
-        let (w, h) = video_pixels(3024, 1964, VideoSize::P1080);
-        assert_eq!(
-            recording_megabytes_per_minute(3024, 1964, VideoSize::P1080, 30, true, false),
-            megabytes_per_minute(video_bit_rate(w, h, 30) + 96_000)
-        );
-        assert_eq!(
-            recording_megabytes_per_minute(5120, 2880, VideoSize::Original, 60, false, false),
-            recording_megabytes_per_minute(5120, 2880, VideoSize::Original, 30, false, false)
-        );
-        assert!(
-            recording_megabytes_per_minute(1920, 1080, VideoSize::Original, 60, false, false)
-                > recording_megabytes_per_minute(1920, 1080, VideoSize::Original, 30, false, false)
-        );
     }
 }

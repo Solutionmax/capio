@@ -2,81 +2,71 @@ import AppKit
 import Carbon.HIToolbox
 import CapioCore
 
-/// The countdown over the selection: a big number in a dark circle with a red ring that runs round each second,
-/// and the keys under it. Part of the overlay, which is gone before the capture starts, so it is never in the video.
+/// The countdown over the area: a large number in a dark circle, and a red line that runs round the area once while it
+/// counts, so you see the time without looking at the number. Part of the overlay, which is gone before the first frame.
 final class CountdownView: NSView {
-    /// The selection, in the overlay's points.
+    /// The area in the overlay's points, and the radius of its corners.
     var selection: CGRect = .zero { didSet { needsDisplay = true } }
-    var number = 3 { didSet { needsDisplay = true } }
-    /// How far the ring has run through this second, 0 to 1.
-    var progress: CGFloat = 0 { didSet { needsDisplay = true } }
+    var radius: CGFloat = 10
+    var number = 3
+    /// How far this second is, and the whole countdown, 0 to 1.
+    private var second = 0.3
+    private var all = 0.0
 
-    static let diameter: CGFloat = 130
+    static let diameter: CGFloat = 190
 
     override var isFlipped: Bool { true }
     /// Clicks go through to the canvas (which ignores them while counting down).
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let c = CGPoint(x: selection.midX, y: selection.midY)
-        let r = Self.diameter / 2
-        let circle = CGRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r)
-        ctx.setFillColor(CGColor(srgbRed: 20 / 255, green: 20 / 255, blue: 24 / 255, alpha: 0.62))
-        ctx.fillEllipse(in: circle)
-        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.18))
-        ctx.setLineWidth(5)
-        ctx.strokeEllipse(in: circle.insetBy(dx: 2.5, dy: 2.5))
-        if progress > 0 {
-            // From twelve o'clock, clockwise on screen (the view is flipped).
-            ctx.setStrokeColor(NSColor.systemRed.cgColor)
-            ctx.setLineCap(.round)
-            ctx.addArc(center: c, radius: r - 2.5, startAngle: -.pi / 2, endAngle: -.pi / 2 + 2 * .pi * min(progress, 1), clockwise: false)
-            ctx.strokePath()
-        }
-        let digits = NSAttributedString(string: "\(number)", attributes: [
-            .font: NSFont.systemFont(ofSize: 64, weight: .heavy), .foregroundColor: NSColor.white,
-        ])
-        let size = digits.size()
-        digits.draw(at: CGPoint(x: c.x - size.width / 2, y: c.y - size.height / 2))
-        drawNote(under: circle, centerX: c.x)
+    func show(number: Int, second: Double, all: Double) {
+        self.number = number
+        self.second = second
+        self.all = all
+        needsDisplay = true
     }
 
-    /// "Recording starts in 3 · ⏎ now · Esc cancel", the keys in light caps: under the selection on the dim, as in
-    /// the mockup. Without room there it goes inside, under the circle, on a dark pill so it reads on any content.
-    private func drawNote(under circle: CGRect, centerX: CGFloat) {
-        let shadow = NSShadow()
-        shadow.shadowBlurRadius = 3
-        shadow.shadowOffset = NSSize(width: 0, height: -1)
-        shadow.shadowColor = NSColor(white: 0, alpha: 0.6)
-        let text: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 14, weight: .semibold), .foregroundColor: NSColor.white, .shadow: shadow]
-        let key: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.white]
-        let parts: [(String, Bool)] = [("Recording starts in \(number) · ", false), ("⏎", true), (" now · ", false), ("Esc", true), (" cancel", false)]
-        let pieces = parts.map { NSAttributedString(string: $0.0, attributes: $0.1 ? key : text) }
-        let capPad: CGFloat = 6
-        let widths = zip(pieces, parts).map { $0.size().width + ($1.1 ? 2 * capPad : 0) }
-        let total = widths.reduce(0, +)
-        var x = centerX - total / 2
-        let lineHeight = pieces[0].size().height
-        let below = selection.maxY + 16
-        let fits = below + lineHeight + 8 <= bounds.maxY
-        let top = fits ? below : min(circle.maxY + 22, selection.maxY - lineHeight - 14)
-        if !fits {
-            NSColor(srgbRed: 20 / 255, green: 20 / 255, blue: 24 / 255, alpha: 0.62).setFill()
-            let pill = CGRect(x: x - 14, y: top - 7, width: total + 28, height: lineHeight + 14)
-            NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        drawLine(in: ctx)
+        // The circle fits in a small area too.
+        let size = min(Self.diameter, max(min(selection.width, selection.height) - 16, 84)), c = CGPoint(x: selection.midX, y: selection.midY)
+        ctx.setFillColor(CGColor(srgbRed: 10 / 255, green: 20 / 255, blue: 28 / 255, alpha: 0.62))
+        ctx.fillEllipse(in: CGRect(x: c.x - size / 2, y: c.y - size / 2, width: size, height: size))
+        // A new number comes in large and falls into place; at the end of its second it fades.
+        let calm = Theme.isCalm, scale = calm ? 1 : 1 + 0.5 * pow(max(1 - second * 4, 0), 3), alpha = calm ? 1 : second > 0.82 ? 1 - (second - 0.82) / 0.18 : min(second * 8, 1)
+        let font = NSFont.systemFont(ofSize: size * 0.59 * scale, weight: .bold)
+        let digits = NSAttributedString(string: "\(number)", attributes: [
+            .font: font.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: font.pointSize) } ?? font,
+            .foregroundColor: NSColor(white: 1, alpha: alpha),
+        ])
+        let box = digits.size()
+        digits.draw(at: CGPoint(x: c.x - box.width / 2, y: c.y - box.height / 2))
+    }
+
+    private func drawLine(in ctx: CGContext) {
+        let r = selection.insetBy(dx: -2, dy: -2).intersection(bounds.insetBy(dx: 2.5, dy: 2.5)), corner = max(min(radius + 2, r.width / 2, r.height / 2), 0)
+        ctx.setLineWidth(2)
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.55))
+        ctx.addPath(CGPath(roundedRect: r, cornerWidth: corner, cornerHeight: corner, transform: nil))
+        ctx.strokePath()
+        guard all > 0 else { return }
+        // Clockwise from the middle of the top.
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: r.midX, y: r.minY))
+        for (a, b) in [(CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.maxX, y: r.maxY)), (CGPoint(x: r.maxX, y: r.maxY), CGPoint(x: r.minX, y: r.maxY)),
+                       (CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.minX, y: r.minY)), (CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.midX, y: r.minY))] {
+            path.addArc(tangent1End: a, tangent2End: b, radius: corner)
         }
-        for ((piece, part), width) in zip(zip(pieces, parts), widths) {
-            if part.1 {
-                let cap = CGRect(x: x, y: top - 2, width: width, height: lineHeight + 4)
-                NSColor(white: 1, alpha: 0.2).setFill()
-                NSBezierPath(roundedRect: cap, xRadius: 5, yRadius: 5).fill()
-                piece.draw(at: CGPoint(x: x + capPad, y: top + (lineHeight - piece.size().height) / 2))
-            } else {
-                piece.draw(at: CGPoint(x: x, y: top))
-            }
-            x += width
-        }
+        path.addLine(to: CGPoint(x: r.midX, y: r.minY))
+        let length = 2 * (r.width + r.height) - 8 * corner + 2 * .pi * corner
+        ctx.setLineDash(phase: 0, lengths: [length * min(all, 1), length * 2])
+        ctx.setLineWidth(5)
+        ctx.setLineCap(.round)
+        ctx.setStrokeColor(Theme.record.cgColor)
+        ctx.addPath(path)
+        ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
     }
 }
 

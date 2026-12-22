@@ -293,17 +293,29 @@ impl Client {
             .and_then(Value::as_str)
             .ok_or_else(|| AmforaError::local("Amfora did not return the new file."))?
             .to_string();
+        let mut share_id = None;
+        let link = self.publish(file, kind, viewer_links, &file_id, &mut share_id).inspect_err(|_| {
+            // Capio remembers no link that failed, so nobody would ever clean this up.
+            if let Err(e) = self.delete_upload(Some(&file_id), share_id.as_deref()) {
+                eprintln!("capio: what was uploaded stays on Amfora: {}", e.message);
+            }
+        })?;
+        Ok(Upload { file_id, share_id: share_id.unwrap_or_default(), link })
+    }
+
+    /// The link of an uploaded file. `share_id` is filled as soon as there is a share, also when the link fails after it.
+    fn publish(&self, file: &Path, kind: CaptureKind, viewer_links: bool, file_id: &str, share_id: &mut Option<String>) -> Result<String, AmforaError> {
         let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let shared = self.create_share(&file_id, &stem)?;
-        let share_id = shared
+        let shared = self.create_share(file_id, &stem)?;
+        let id = shared
             .pointer("/share/id")
             .and_then(Value::as_str)
             .ok_or_else(|| AmforaError::local("Amfora did not return the new share."))?
             .to_string();
         let name = token(10);
-        self.json(&alias(&self.cfg, &share_id, &name))?;
-        let link = link(&self.cfg, kind, &file_id, &name, viewer_links);
-        Ok(Upload { file_id, share_id, link })
+        *share_id = Some(id.clone());
+        self.json(&alias(&self.cfg, &id, &name))?;
+        Ok(link(&self.cfg, kind, file_id, &name, viewer_links))
     }
 
     /// Removes the share first (the link dies at once), then moves the file to Amfora's trash.

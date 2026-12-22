@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The footer buttons of Trim Video and Edit Image: white with a hairline, or the accent with white text for the
+/// The footer buttons of Trim Video: white with a hairline, or the accent with white text for the
 /// one that saves. Drawn here so the window looks the same active or not.
 struct WindowButtonStyle: ButtonStyle {
     var primary = false
@@ -22,23 +22,5 @@ struct WindowButtonStyle: ButtonStyle {
             .opacity(isEnabled ? 1 : 0.45)
             .contentShape(shape)
             .onHover { hover = $0 }
-    }
-}
-
-/// Cancel and Save as New under the picture in Edit Image.
-struct EditButtons: View {
-    let canSave: Bool
-    let cancel: () -> Void
-    let save: () -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Button("Cancel", action: cancel).buttonStyle(WindowButtonStyle())
-                .help("Close without saving (Esc)")
-            Button("Save as New", action: save).buttonStyle(WindowButtonStyle(primary: true)).disabled(!canSave)
-                .help("Save as a new screenshot (Return); the original stays as it is")
-        }
-        .padding(2)
-        .fixedSize()
     }
 }

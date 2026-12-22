@@ -1,56 +1,68 @@
 //! Mirrors Capio/CaptureController.swift, Overlay.swift, ActionBar.swift, ReadyStep.swift, ReadyBar.swift,
-//! Countdown.swift, EditCanvas.swift, EditImageWindow.swift and the Exporter in Library.swift.
+//! Countdown.swift and the Exporter in Library.swift.
 //! OWNER: capture agent (B). The functions below are called from main and the overview; keep their signatures.
-mod action_bar;
-mod canvas;
+pub(crate) mod bar;
+pub(crate) mod canvas;
+pub(crate) mod canvas_drawing;
+mod choosing;
+pub(crate) mod colour_panel;
 mod countdown;
-mod edit;
-mod export;
-mod flash;
+pub(crate) mod draw_model;
+pub(crate) mod export;
+pub(crate) mod flight;
 pub(crate) mod frozen;
-mod icons;
+pub(crate) mod glass;
+mod groups;
+pub(crate) mod icons;
 mod overlay;
+pub(crate) mod page;
+mod page_view;
 mod pin;
+#[cfg(test)]
+mod preview;
 mod ready;
-mod ready_bar;
-mod render;
-mod style;
-mod tool_strip;
+pub(crate) mod ready_bar;
+pub(crate) mod render;
+pub(crate) mod style;
+pub(crate) mod tools;
 
-use crate::core::history::{CaptureKind, CaptureRecord};
+use crate::core::geometry::Rect;
+use crate::core::history::CaptureRecord;
 use crate::{helper, library, prefs, record};
-use canvas::{OverlayAction, StageKey};
+use canvas::OverlayAction;
 use frozen::GrabError;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use overlay::Overlay;
-use ready::ReadyStep;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
+    #[default]
     Capture,
+    FullPage,
     Screencast,
     Gif,
 }
 
-/// One capture at a time: the overlays, whether a grab is under way, and the ready step of a recording.
+/// One capture at a time: the overlays, and whether a grab is under way. What is chosen on them is in `choosing`.
 #[derive(Default)]
 struct State {
     overlays: Vec<Rc<Overlay>>,
     starting: bool,
-    ready: Option<Rc<ReadyStep>>,
+    /// The picture is taken; the overlays only wait for it to hang in its place.
+    leaving: bool,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-/// True while an area is being chosen (overlays up) or a capture is starting.
+/// True while an area is being chosen (overlays up), a capture is starting, or a page scrolls by.
 pub fn is_busy() -> bool {
-    STATE.with(|s| {
+    page::is_running() || STATE.with(|s| {
         let s = s.borrow();
         s.starting || !s.overlays.is_empty()
     })
@@ -76,10 +88,11 @@ pub fn start(mode: Mode, quick: bool) {
         record::stop();
         return;
     }
-    if is_busy() {
+    if is_busy() || (mode == Mode::FullPage && !helper::can_scroll()) {
         return;
     }
     set_starting(true);
+    crate::ui::toast::hide();
     glib::spawn_future_local(async move {
         let shot = frozen::grab_screen().await;
         set_starting(false);
@@ -95,15 +108,10 @@ pub fn start(mode: Mode, quick: bool) {
 }
 
 fn open_overlays(shot: &frozen::Shot, mode: Mode, quick: bool) {
-    let primary = match mode {
-        Mode::Capture => OverlayAction::Capture,
-        Mode::Screencast => OverlayAction::Screencast,
-        Mode::Gif => OverlayAction::Gif,
-    };
-    let list: Vec<Rc<Overlay>> = frozen::split(shot, frozen::monitors())
+    let list: Vec<Rc<Overlay>> = frozen::split(shot)
         .into_iter()
         .enumerate()
-        .map(|(i, f)| Overlay::new(i, f, primary, quick))
+        .map(|(i, f)| Overlay::new(i, f, mode, quick, Rc::new(choosing::press)))
         .collect();
     if list.is_empty() {
         return;
@@ -111,80 +119,61 @@ fn open_overlays(shot: &frozen::Shot, mode: Mode, quick: bool) {
     let mouse = helper::pointer().map(|(x, y)| crate::core::geometry::Point::new(x.into(), y.into()));
     let key = mouse.and_then(|m| list.iter().position(|o| o.frozen.frame.contains(m))).unwrap_or(0);
     STATE.with(|s| s.borrow_mut().overlays = list.clone());
+    choosing::begin(mode);
     // The key window last, so it ends up in front with the keyboard.
     list.iter().enumerate().filter(|(i, _)| *i != key).for_each(|(_, o)| o.present(false));
     list[key].present(true);
 }
 
-/// A new selection on one screen clears the others, and that screen takes the keyboard.
-fn began_selection(index: usize) {
-    for o in overlays() {
-        if o.index == index {
-            o.focus();
-        } else if o.canvas.borrow().selection.is_some() {
-            o.clear_selection();
-        }
-    }
-}
-
-/// Return and Esc while the ready step is up.
-fn stage_key(_index: usize, key: StageKey) {
-    let step = STATE.with(|s| s.borrow().ready.clone());
-    if let Some(step) = step {
-        step.handle(key);
-    }
-}
-
 fn finished(index: usize, action: OverlayAction) {
-    let Some(o) = overlay(index) else { return };
-    let has_selection = o.canvas.borrow().selection.is_some();
-    let ready_up = STATE.with(|s| s.borrow().ready.is_some());
-    // Video or GIF do not start at once: first the ready step, in the same overlay.
-    if matches!(action, OverlayAction::Screencast | OverlayAction::Gif) && has_selection && !ready_up {
-        let kind = if action == OverlayAction::Gif { CaptureKind::Gif } else { CaptureKind::Screencast };
-        begin_ready(kind, o);
-        return;
-    }
-    if let Some(step) = STATE.with(|s| s.borrow_mut().ready.take()) {
-        step.shut_down();
-    }
+    let Some(o) = overlay(index).filter(|_| !STATE.with(|s| s.borrow().leaving)) else { return };
     let scale = o.frozen.scale;
-    let image = matches!(action, OverlayAction::Capture | OverlayAction::Pin).then(|| o.export()).flatten();
+    let image = (action == OverlayAction::Capture).then(|| o.export()).flatten();
+    let radius = if o.canvas.borrow().picked_window().is_some() { WINDOW_RADIUS } else { AREA_RADIUS };
     let window = o.canvas.borrow().picked_window().filter(|_| prefs::get().window_shadow);
     let origin = o.frozen.frame.origin();
     let selection = o.canvas.borrow().selection.map(|s| s.offset(origin.x, origin.y));
+    let seen = selection.unwrap_or(o.frozen.frame);
+    let under = helper::window_at(seen.mid_x(), seen.mid_y());
+    if let (OverlayAction::Capture, Some(image)) = (action, image) {
+        let app = under.map(|(_, app)| app);
+        // The overlay goes once the picture hangs in its place, so the screen never blinks.
+        STATE.with(|s| s.borrow_mut().leaving = true);
+        flight::shoot(&image, seen, radius, close);
+        save(image, scale, window.is_some(), app);
+        return;
+    }
     close();
     match action {
-        OverlayAction::Cancel | OverlayAction::Screencast | OverlayAction::Gif => {}
-        OverlayAction::Capture => {
-            if let Some(image) = image {
-                save(image, scale, window.is_some());
-            }
+        OverlayAction::Capture => crate::ui::toast::error("Could not save the screenshot", "The picture could not be made. Try again."),
+        OverlayAction::FullPage => {
+            let app = under.map(|(_, app)| app);
+            page::start(page::Request { monitor: o.frozen.monitor.clone(), frame: o.frozen.frame, area: seen, app }, |_| {});
         }
-        OverlayAction::Pin => {
-            if let Some(image) = image {
-                pin::show(&image, scale, selection);
-            }
-        }
-        OverlayAction::Settings => crate::ui::settings_window::show(None),
     }
 }
 
 /// Saves a screenshot; a clicked window gets the shadow (off the main thread, it blurs a large picture).
-fn save(image: image::RgbaImage, scale: f64, shadow: bool) {
+fn save(image: image::RgbaImage, scale: f64, shadow: bool, app: Option<library::SourceApp>) {
     if !shadow {
-        library::save_screenshot(image, scale);
+        library::save_screenshot(image, scale, app);
         return;
     }
+    let work = library::saving();
     glib::spawn_future_local(async move {
+        let _work = work;
         let flat = prefs::get().image_format != "png";
         let out = gio::spawn_blocking(move || with_shadow(image, scale, flat)).await;
         match out {
-            Ok(out) => library::save_screenshot(out, scale),
+            Ok(out) => library::save_screenshot(out, scale, app),
             Err(_) => eprintln!("capio: window shadow failed"),
         }
     });
 }
+
+/// The corners of a picture in the air: of an area, and of a window.
+const AREA_RADIUS: f64 = 10.0;
+const WINDOW_RADIUS: f64 = 12.0;
 
 /// The roundest window corner Capio looks for, in points (GNOME has 12 to 15).
 const MAX_WINDOW_RADIUS: f64 = 24.0;
@@ -197,55 +186,20 @@ fn with_shadow(window: image::RgbaImage, scale: f64, flat: bool) -> image::RgbaI
     if flat { export::on_white(&shadowed) } else { shadowed }
 }
 
-// MARK: ready step
-
-fn begin_ready(kind: CaptureKind, o: Rc<Overlay>) {
-    let step = ReadyStep::new(kind, o.clone());
-    STATE.with(|s| s.borrow_mut().ready = Some(step.clone()));
-    let live = crate::helper::shows_live();
-    for w in overlays() {
-        w.set_live(live);
-        w.set_locked(w.index != o.index);
-    }
-    step.begin();
-}
-
-/// Back from the ready step to the selection with the round buttons, over the frozen picture again.
-fn end_ready() {
-    STATE.with(|s| s.borrow_mut().ready = None);
-    for w in overlays() {
-        w.set_live(false);
-        w.set_locked(false);
-        w.set_click_through(false);
-    }
-}
-
-/// The countdown starts (true) or stops: the overlays let clicks through while it runs.
-fn countdown_running(on: bool) {
-    overlays().iter().for_each(|o| o.set_click_through(on));
-}
-
-/// The countdown is over (or Return): the overlay goes, the recording starts.
-fn go() {
-    let Some(step) = STATE.with(|s| s.borrow_mut().ready.take()) else { return };
-    let Some(rect) = step.selection() else { return };
-    let options = step.options();
-    let camera = step.take_camera();
-    step.shut_down();
-    close();
-    record::start(record::Request {
-        kind: step.kind,
-        monitor: step.overlay.frozen.monitor.clone(),
-        rect,
-        options,
-        camera,
-    });
-}
-
 /// Called from inside an overlay's own event handling: the windows go once that has returned.
 fn close() {
-    let old = STATE.with(|s| std::mem::take(&mut s.borrow_mut().overlays));
+    let old = STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.leaving = false;
+        std::mem::take(&mut s.overlays)
+    });
     old.iter().for_each(|o| o.close());
+}
+
+/// The same when nothing has to be photographed behind them: they fade.
+fn close_softly() {
+    let old = STATE.with(|s| std::mem::take(&mut s.borrow_mut().overlays));
+    old.iter().for_each(|o| o.close_softly());
 }
 
 // MARK: window screenshot
@@ -282,16 +236,14 @@ async fn grab_window() -> Result<(), GrabError> {
     }
     let mouse = helper::pointer().map(|(x, y)| crate::core::geometry::Point::new(x.into(), y.into()));
     let shot = frozen::grab_screen().await?;
-    let screen = frozen::monitors()
-        .into_iter()
-        .map(|(_, f)| f)
-        .find(|f| mouse.is_some_and(|m| f.contains(m)))
-        .unwrap_or(shot.union);
-    let area = window.map(|w| w.intersection(&shot.union)).filter(|w| !w.is_empty()).unwrap_or(screen);
-    let px = frozen::pixels_of(&area, &shot.union, shot.scale, shot.image.dimensions());
+    let screens: Vec<Rect> = frozen::monitors().into_iter().map(|(_, f)| f).collect();
+    let all = frozen::union(&screens).ok_or_else(|| GrabError::Failed("No screen found.".into()))?;
+    let screen = screens.iter().copied().find(|f| mouse.is_some_and(|m| f.contains(m))).unwrap_or(screens[0]);
+    let app = window.and_then(|w| helper::window_at(w.mid_x(), w.mid_y())).map(|(_, app)| app);
+    let area = window.map(|w| w.intersection(&all)).filter(|w| !w.is_empty()).unwrap_or(screen);
+    let (px, scale) = shot.pixels_of(&area);
     let shadow = window.is_some() && prefs::get().window_shadow;
     let flat = prefs::get().image_format != "png";
-    let scale = shot.scale;
     let image = gio::spawn_blocking(move || {
         let crop = export::crop(&shot.image, &px)?;
         Some(if shadow { with_shadow(crop, scale, flat) } else { crop })
@@ -300,8 +252,8 @@ async fn grab_window() -> Result<(), GrabError> {
     .ok()
     .flatten()
     .ok_or_else(|| GrabError::Failed("The screenshot had no picture of that window.".into()))?;
-    flash::show(area);
-    library::save_screenshot(image, scale);
+    flight::shoot(&image, area, if window.is_some() { WINDOW_RADIUS } else { 0.0 }, || {});
+    library::save_screenshot(image, scale, app);
     Ok(())
 }
 
@@ -310,36 +262,20 @@ async fn pick_with_ubuntu() -> Result<(), GrabError> {
     let path = frozen::portal_screenshot(true).await?;
     let image = frozen::load(path).await.map_err(GrabError::Failed)?;
     let scale = frozen::monitors().first().map_or(1.0, |(m, _)| m.scale()).max(1.0);
-    library::save_screenshot(image, scale);
+    library::save_screenshot(image, scale, None);
     Ok(())
 }
 
-/// Edit Image from the overview: draw on an existing screenshot, save as a new one.
+/// A capture in the large view, to draw on it: out of the card after a capture. The overview has its own way there.
 pub fn edit_image(record: &CaptureRecord) {
-    edit::open(record);
+    use crate::ui::{look, toast};
+    look::open(record, look::Home { place: Box::new(toast::picture_rect), shown: Box::new(toast::hide), ..look::Home::default() });
 }
 
-/// Pin to Screen from the overview.
-pub fn pin(record: &CaptureRecord) {
-    let path = library::path(record);
-    glib::spawn_future_local(async move {
-        let loaded = gio::spawn_blocking(move || {
-            let bytes = std::fs::read(&path).ok()?;
-            let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
-            Some((image, export::density_scale(&bytes)))
-        })
-        .await
-        .ok()
-        .flatten();
-        let Some((image, scale)) = loaded else {
-            crate::ui::toast::error("Could not open the screenshot", "It was moved or deleted in Files, or it is not a picture.");
-            return;
-        };
-        let scale = scale.unwrap_or_else(|| frozen::monitors().first().map_or(1.0, |(m, _)| m.scale()));
-        pin::show(&image, scale, None);
-    });
+/// Pin on screen. `from`: where the picture is now, such as on the card.
+pub fn pin(record: &CaptureRecord, from: Option<Rect>) {
+    pin::show(record, from);
 }
-
 
 /// Ties a window to the running Capio, so GNOME shows it as Capio and the helper finds it.
 /// (The overlay must stay resizable: GNOME cannot make a fixed size window full screen.)

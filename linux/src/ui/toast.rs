@@ -1,22 +1,38 @@
-//! Mirrors Capio/Toast.swift: the notice after a capture and after a link, top right. OWNER: data agent (A).
-//! Without the top bar helper the window cannot be placed or kept on top; then a normal Ubuntu notification
-//! carries the same words.
-use crate::core::history::{CaptureKind, CaptureRecord, naming};
-use crate::helper;
-use gtk::gdk;
-use gtk::gio;
-use gtk::glib;
+//! Mirrors Capio/Toast.swift: what comes up at the top right. The card with the picture just taken, or a small notice when
+//! there is only something to say. One at a time, and never with the keyboard: what you type stays with the app in front.
+//! Without the top bar helper the window cannot be placed or kept on top; then a normal Ubuntu notification carries the
+//! same words.
+use super::card::{self, Card};
+use super::style;
+use crate::capture::flight;
+use crate::core::geometry::Rect;
+use crate::core::history::{CaptureKind, CaptureRecord};
+use crate::ui::desk;
+use crate::{helper, prefs};
 use gtk::prelude::*;
+use gtk::{cairo, gdk, gio, glib};
 use std::cell::RefCell;
+use std::time::Duration;
 use uuid::Uuid;
 
-const CARD_WIDTH: i32 = 372;
+/// Room around the card in its window for the shadow, and above it up to the top bar.
+const ROOM: i32 = 60;
+const TOP: i32 = 12;
+/// From the card to the top bar and to the edge of the screen.
+const GAP: i32 = 12;
+const SIDE: i32 = 14;
+const TOP_BAR: i32 = 32;
+/// The close button sticks out this far.
+const OUT: i32 = 9;
+
+const CARD_STAYS: f64 = 7.0;
+const LINK_STAYS: f64 = 4.2;
+const TICK: f64 = 0.1;
+const LEAVES: Duration = Duration::from_millis(300);
 const WORKING_DETAIL: &str = "This takes a moment for long recordings.";
-const MARGIN: i32 = 12;
-const WINDOW_WIDTH: i32 = CARD_WIDTH + 2 * MARGIN;
 
 #[derive(Clone, Debug, PartialEq)]
-enum Phase {
+pub enum Phase {
     Uploading(CaptureKind, f64),
     Link(String),
     Saved(String, String),
@@ -29,16 +45,45 @@ enum Phase {
     Error(String, String),
 }
 
+impl Phase {
+    /// The title and the line under it.
+    pub fn words(&self) -> (String, String) {
+        match self {
+            Phase::Saved(t, d) | Phase::TrimmedLink(t, d) | Phase::Info(t, d) | Phase::Error(t, d) => (t.clone(), d.clone()),
+            Phase::Working(t) => (t.clone(), WORKING_DETAIL.into()),
+            Phase::Updated(v) => {
+                (format!("Capio is updated to {v}"), "Your captures and settings are where you left them.".into())
+            }
+            Phase::Link(link) => ("Link copied, ready to paste".into(), link.clone()),
+            Phase::Uploading(..) => Default::default(),
+        }
+    }
+}
+
+/// What is on the screen now.
+struct Showing {
+    window: gtk::Window,
+    /// Everything that comes out of the top bar and goes back into it.
+    all: gtk::Overlay,
+    card: Option<Card>,
+    /// The picture on the card, in global logical pixels.
+    place: Rect,
+}
+
 #[derive(Default)]
 struct State {
-    window: Option<gtk::Window>,
-    card: Option<gtk::Box>,
-    phase: Option<Phase>,
+    showing: Option<Showing>,
     record: Option<CaptureRecord>,
-    thumbnail: Option<gdk::Texture>,
+    picture: Option<gdk::Texture>,
+    /// Seconds to go before it leaves; None stays. Stands still while the pointer is on it.
+    left: Option<f64>,
     hovering: bool,
-    hide_timer: Option<glib::SourceId>,
-    bar: Option<(gtk::ProgressBar, gtk::Label)>,
+    /// The picture is being dragged into another app, or its menu is open.
+    dragging: bool,
+    clock: Option<glib::SourceId>,
+    /// What has to be said once the card of a newer capture is gone.
+    later: Option<(String, String)>,
+    count: u32,
 }
 
 thread_local! {
@@ -46,470 +91,274 @@ thread_local! {
 }
 
 const CSS: &str = r#"
-window.capio-toast-window { background: transparent; box-shadow: none; }
-.capio-toast { background: rgba(245,245,247,0.97); color: #1C1D21; border-radius: 16px; padding: 12px;
-  box-shadow: 0 0 0 1px rgba(0,0,0,0.14), 0 8px 18px -4px rgba(0,0,0,0.35);
-  opacity: 0; transition: opacity 300ms cubic-bezier(0.16,1,0.3,1); }
-.capio-toast.in { opacity: 1; }
-.capio-toast .t-title { font-weight: 600; font-size: 14px; }
-.capio-toast .t-detail { font-size: 12px; color: #5E6470; }
-.capio-toast .t-mono { font-family: monospace; font-size: 11.5px; font-weight: 500; color: #4B4F58; }
-.capio-toast .t-warn { color: #F59E0B; }
-.capio-toast .t-thumb { border-radius: 5px; box-shadow: 0 0 0 1px rgba(0,0,0,0.2); }
-.capio-toast button.t-btn { min-height: 26px; padding: 0 6px; border-radius: 7px; border: none; box-shadow: none;
-  background: rgba(0,0,0,0.07); font-size: 12px; font-weight: 500; color: #1C1D21; }
-.capio-toast button.t-btn:hover { background: rgba(0,0,0,0.13); }
-.capio-toast button.t-btn.t-danger { color: #D92D20; }
-.capio-toast progressbar trough { min-height: 5px; border-radius: 3px; background: rgba(0,0,0,0.1); }
-.capio-toast progressbar progress { min-height: 5px; border-radius: 3px; background: #5B5CF0; }
-button.t-close { min-width: 18px; min-height: 18px; padding: 0; border-radius: 9px; background: #F5F5F7;
-  box-shadow: 0 0 0 1px rgba(0,0,0,0.2); color: #5E6470; opacity: 0; transition: opacity 150ms; }
-button.t-close.shown { opacity: 1; }
+.capio-toast { opacity: 0; transform: scale(0.72); transform-origin: 60% -8%;
+  transition: opacity 170ms ease-out, transform 420ms cubic-bezier(0.3, 1.35, 0.5, 1); }
+.capio-toast.shown { opacity: 1; transform: none; }
+.capio-toast.calm { transform: none; transition: opacity 150ms linear; }
+button.capio-x { all: unset; min-width: 24px; min-height: 24px; border-radius: 12px; color: white;
+  background-color: rgba(12,18,25,0.84); box-shadow: inset 0 0 0 0.5px rgba(255,255,255,0.3); opacity: 0; transition: opacity 120ms; }
+.capio-toast.hover button.capio-x, button.capio-x:focus-visible { opacity: 1; }
 "#;
 
-fn ensure_css() {
-    thread_local!(static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-    if !DONE.with(|d| d.replace(true)) {
-        crate::ui::style::add(CSS);
-    }
+fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    STATE.with(|s| f(&mut s.borrow_mut()))
 }
 
 // ---- What the rest of Capio calls ----
 
-pub fn show_uploading(kind: CaptureKind, thumbnail: Option<gdk::Texture>, record: &CaptureRecord) {
-    set_subject(thumbnail, Some(record.clone()));
-    present(Phase::Uploading(kind, 0.02), None);
+pub fn show_uploading(kind: CaptureKind, picture: Option<gdk::Texture>, record: &CaptureRecord) {
+    present(Phase::Uploading(kind, 0.02), Some(record), picture, None);
 }
 
 /// Upload progress, 0 to 1, for the capture still on screen.
 pub fn progress(p: f64, id: Uuid) {
-    let next = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        if s.record.as_ref().map(|r| r.id) != Some(id) {
-            return None;
+    with(|s| {
+        let Some(r) = s.record.as_ref().filter(|r| r.id == id) else { return };
+        if let Some(card) = s.showing.as_ref().and_then(|w| w.card.as_ref()) {
+            card.progress(p.clamp(0.02, 1.0), r);
         }
-        let Some(Phase::Uploading(kind, _)) = s.phase.clone() else { return None };
-        let p = p.clamp(0.02, 1.0);
-        s.phase = Some(Phase::Uploading(kind, p));
-        let bytes = s.record.as_ref().map(|r| r.bytes).unwrap_or(0);
-        s.bar.clone().map(|bar| (bar, p, bytes))
     });
-    if let Some(((bar, label), p, bytes)) = next {
-        bar.set_fraction(p);
-        label.set_text(&naming::upload_progress(p, bytes));
-    }
 }
 
 pub fn show_link(link: &str, record: &CaptureRecord) {
     if !is_showing(record.id) {
         return;
     }
-    present(Phase::Link(link.to_string()), Some(8));
+    let (picture, left) = with(|s| (s.picture.clone(), s.left.unwrap_or(0.0)));
+    present(Phase::Link(link.to_string()), Some(record), picture, Some(left.max(LINK_STAYS)));
 }
 
-pub fn show_saved(title: &str, detail: &str, thumbnail: Option<gdk::Texture>, record: &CaptureRecord) {
-    set_subject(thumbnail, Some(record.clone()));
-    present(Phase::Saved(title.into(), detail.into()), Some(6));
+/// A new capture. Nothing when the card is off in Settings.
+pub fn show_saved(title: &str, detail: &str, picture: Option<gdk::Texture>, record: &CaptureRecord) {
+    if !prefs::get().show_card {
+        flight::cancel();
+        return;
+    }
+    present(Phase::Saved(title.into(), detail.into()), Some(record), picture, Some(CARD_STAYS));
 }
 
 /// After trimming a video that has a link. Stays a little longer: there is something to decide.
-pub fn show_trimmed_with_link(title: &str, detail: &str, thumbnail: Option<gdk::Texture>, record: &CaptureRecord) {
-    set_subject(thumbnail, Some(record.clone()));
-    present(Phase::TrimmedLink(title.into(), detail.into()), Some(10));
+pub fn show_trimmed_with_link(title: &str, detail: &str, picture: Option<gdk::Texture>, record: &CaptureRecord) {
+    present(Phase::TrimmedLink(title.into(), detail.into()), Some(record), picture, Some(10.0));
 }
 
 pub fn show_info(title: &str, detail: &str) {
-    set_subject(None, None);
-    present(Phase::Info(title.into(), detail.into()), Some(5));
+    notice(Phase::Info(title.into(), detail.into()), Some(5.0));
 }
 
 /// As `show_info`, until `hide`: for while a window of Ubuntu's own asks something.
 pub fn show_hint(title: &str, detail: &str) {
-    set_subject(None, None);
-    present(Phase::Info(title.into(), detail.into()), None);
+    notice(Phase::Info(title.into(), detail.into()), None);
 }
 
 /// After an update put Capio back: the new version, and a way to the release notes.
 pub fn show_updated(version: &str) {
-    set_subject(None, None);
-    present(Phase::Updated(version.into()), Some(10));
+    notice(Phase::Updated(version.into()), Some(10.0));
 }
 
 /// Something that takes a while (a GIF being made); stays until the next notice.
 pub fn show_working(title: &str) {
-    set_subject(None, None);
-    present(Phase::Working(title.into()), None);
+    notice(Phase::Working(title.into()), None);
 }
 
 pub fn show_error(title: &str, detail: &str) {
-    STATE.with(|s| s.borrow_mut().thumbnail = None);
-    present(Phase::Error(title.into(), detail.into()), Some(10));
+    notice(Phase::Error(title.into(), detail.into()), Some(10.0));
 }
 
-/// Whether the notice still belongs to this capture (a newer capture takes it over).
+/// Something went wrong with a capture that is no longer on the card: the newer one keeps its place, this comes after it.
+pub fn show_error_about(title: &str, detail: &str, id: Uuid) {
+    let waits = with(|s| {
+        let other = s.showing.as_ref().is_some_and(|w| w.card.is_some()) && s.record.as_ref().is_some_and(|r| r.id != id);
+        if other {
+            s.later = Some((title.into(), detail.into()));
+        }
+        other
+    });
+    if !waits {
+        show_error(title, detail);
+    }
+}
+
+/// Whether the card still belongs to this capture (a newer capture takes it over).
 pub fn is_showing(id: Uuid) -> bool {
-    STATE.with(|s| s.borrow().record.as_ref().map(|r| r.id) == Some(id))
+    with(|s| s.record.as_ref().map(|r| r.id) == Some(id))
+}
+
+/// The picture on the card itself.
+pub fn picture() -> Option<gdk::Texture> {
+    with(|s| s.picture.clone())
+}
+
+/// The picture on the card in global logical pixels; None when there is no card.
+pub fn picture_rect() -> Option<Rect> {
+    with(|s| s.showing.as_ref().filter(|w| w.card.is_some()).map(|w| w.place))
+}
+
+/// While the picture is dragged, or its menu is open, the card stays.
+pub fn set_dragging(on: bool) {
+    with(|s| s.dragging = on);
 }
 
 pub fn hide() {
-    let (window, card) = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        if let Some(t) = s.hide_timer.take() {
-            t.remove();
-        }
-        s.hovering = false;
-        (s.window.clone(), s.card.clone())
-    });
     if let Some(app) = gio::Application::default() {
         app.withdraw_notification(NOTIFICATION_ID);
     }
-    let Some(window) = window else { return };
-    if let Some(card) = card {
-        card.remove_css_class("in");
-    }
-    glib::timeout_add_local_once(std::time::Duration::from_millis(220), move || {
-        let faded = STATE.with(|s| s.borrow().card.as_ref().is_none_or(|c| !c.has_css_class("in")));
-        if faded {
-            window.set_visible(false);
+    let Some(old) = with(|s| {
+        s.left = None;
+        s.clock.take().map(glib::SourceId::remove);
+        s.showing.take()
+    }) else {
+        return;
+    };
+    leave(old);
+    glib::timeout_add_local_once(LEAVES, || {
+        if let Some((title, detail)) = with(|s| if s.showing.is_none() { s.later.take() } else { None }) {
+            show_error(&title, &detail);
         }
     });
 }
 
 // ---- Inside ----
 
-fn set_subject(thumbnail: Option<gdk::Texture>, record: Option<CaptureRecord>) {
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.thumbnail = thumbnail;
-        s.record = record;
-    });
+fn notice(phase: Phase, stays: Option<f64>) {
+    flight::cancel(); // there is no card to land on
+    present(phase, None, None, stays);
 }
 
-fn is_final(phase: &Phase) -> bool {
-    !matches!(phase, Phase::Uploading(..) | Phase::Working(..))
+/// Back into the top bar, and gone.
+fn leave(old: Showing) {
+    old.all.remove_css_class("shown");
+    let window = old.window;
+    glib::timeout_add_local_once(LEAVES, move || window.destroy());
 }
 
-fn present(phase: Phase, hide_after: Option<u32>) {
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.phase = Some(phase.clone());
-        s.hovering = false;
+fn present(phase: Phase, record: Option<&CaptureRecord>, picture: Option<gdk::Texture>, stays: Option<f64>) {
+    let same = with(|s| {
+        let same = record.is_some() && s.record.as_ref().map(|r| r.id) == record.map(|r| r.id) && s.picture == picture;
+        s.record = record.cloned();
+        s.picture = picture.clone();
+        s.left = stays;
+        same
     });
     if !helper::available() {
+        flight::cancel();
         notify(&phase);
         return;
     }
-    ensure_css();
-    let window = window();
-    rebuild();
-    if !window.is_visible() {
-        window.present();
+    if let (true, Some(r)) = (same, record) {
+        let updated = with(|s| s.showing.as_ref().and_then(|w| w.card.as_ref()).map(|c| c.set(&phase, r)).is_some());
+        if updated {
+            return;
+        }
     }
-    place(&window);
-    let card = STATE.with(|s| s.borrow().card.clone());
-    if let Some(card) = card {
-        glib::idle_add_local_once(move || card.add_css_class("in"));
-    }
-    match hide_after {
-        Some(secs) => schedule_hide(secs),
-        None => cancel_hide(),
-    }
-}
-
-fn window() -> gtk::Window {
-    if let Some(w) = STATE.with(|s| s.borrow().window.clone()) {
-        return w;
-    }
-    let w = gtk::Window::builder().decorated(false).resizable(false).default_width(WINDOW_WIDTH).build();
-    w.add_css_class("capio-toast-window");
-    helper::tag(&w, "toast");
-    let motion = gtk::EventControllerMotion::new();
-    motion.connect_enter(|_, _, _| set_hovering(true));
-    motion.connect_leave(|_| set_hovering(false));
-    w.add_controller(motion);
-    STATE.with(|s| s.borrow_mut().window = Some(w.clone()));
-    w
-}
-
-/// Top right of the monitor with the top bar: right edge minus the width minus 12, under the bar.
-fn place(window: &gtk::Window) {
     let Some(geo) = monitor_geometry() else { return };
-    let x = geo.x() + geo.width() - WINDOW_WIDTH - 12;
-    let y = geo.y() + 32 + 12;
-    helper::place(window, x, y);
+    let card = record.map(|r| Card::new(&phase, r, picture.as_ref()));
+    let content = card.as_ref().map_or_else(|| card::notice(&phase), |c| c.widget.clone());
+    let (all, size) = frame(&content);
+    let n = with(|s| {
+        s.count += 1;
+        s.count
+    });
+    let window = crate::record::windows::overlay_window(&format!("toast-{n}"));
+    window.set_child(Some(&all));
+    let at = (geo.x() + geo.width() - SIDE - size.0, geo.y() + TOP_BAR + GAP);
+    let (pw, ph) = picture.as_ref().map_or((0, 0), |p| card::size_of(p.width().into(), p.height().into()));
+    let place = Rect::new(at.0.into(), at.1.into(), pw.into(), ph.into());
+    let lands = card.is_some() && picture.is_some() && flight::land(&place, card::RADIUS, move || landed(n));
+    if let Some(c) = card.as_ref().filter(|_| !lands) {
+        c.widget.add_css_class("landed");
+        helper::captured();
+    }
+    // A new one pushes the old one away and comes in from the start.
+    let old = with(|s| {
+        (s.hovering, s.dragging) = (false, false);
+        s.showing.replace(Showing { window: window.clone(), all: all.clone(), card, place })
+    });
+    if let Some(old) = old {
+        leave(old);
+    }
+    let reach = cairo::RectangleInt::new(ROOM - OUT, TOP - OUT, size.0 + 2 * OUT, size.1 + 2 * OUT);
+    helper::present_at(&window, at.0 - ROOM, at.1 - TOP, reach, move || all.add_css_class("shown"));
+    run();
+}
+
+/// The picture arrived from where it was taken; until then its place on the card is empty.
+fn landed(n: u32) {
+    helper::captured();
+    let card = with(|s| s.showing.as_ref().filter(|_| s.count == n).and_then(|w| w.card.as_ref().map(|c| c.widget.clone())));
+    if let Some(card) = card {
+        card.add_css_class("landed");
+        flight::leave(&card);
+    }
+}
+
+/// The content with its close button and the room for the shadow; and how large the content is.
+fn frame(content: &gtk::Box) -> (gtk::Overlay, (i32, i32)) {
+    card::load();
+    crate::record::windows::load_css(CSS);
+    let width = content.measure(gtk::Orientation::Horizontal, -1).1;
+    let height = content.measure(gtk::Orientation::Vertical, width).1;
+    let all = gtk::Overlay::new();
+    all.add_css_class("capio-toast");
+    if !style::moves() {
+        all.add_css_class("calm");
+    }
+    all.set_child(Some(content));
+    let close = gtk::Button::new();
+    close.add_css_class("capio-x");
+    close.set_child(Some(&card::glyph(card::CLOSE, 14, 2.4)));
+    close.set_tooltip_text(Some("Close"));
+    close.update_property(&[gtk::accessible::Property::Label("Close")]);
+    close.set_halign(gtk::Align::Start);
+    close.set_valign(gtk::Align::Start);
+    close.connect_clicked(|_| hide());
+    content.set_margin_top(TOP);
+    content.set_margin_bottom(ROOM);
+    content.set_margin_start(ROOM);
+    content.set_margin_end(ROOM);
+    close.set_margin_start(ROOM - OUT);
+    close.set_margin_top(TOP - OUT);
+    all.add_overlay(&close);
+    let motion = gtk::EventControllerMotion::new();
+    let over = |on: bool| {
+        with(|s| {
+            s.hovering = on;
+            if let Some(w) = &s.showing {
+                if on { w.all.add_css_class("hover") } else { w.all.remove_css_class("hover") }
+            }
+        });
+    };
+    motion.connect_enter(move |_, _, _| over(true));
+    motion.connect_leave(move |_| over(false));
+    all.add_controller(motion);
+    (all, (width, height))
+}
+
+/// Counts down, but not while the pointer is on the card or the picture is still in the air.
+fn run() {
+    if with(|s| s.clock.is_some()) {
+        return;
+    }
+    let id = glib::timeout_add_local(Duration::from_secs_f64(TICK), || {
+        let over = with(|s| {
+            let Some(left) = s.left.filter(|_| !s.hovering && !s.dragging) else { return false };
+            s.left = Some(left - TICK);
+            left - TICK <= 0.0
+        });
+        if over {
+            // `hide` removes the source by itself; this one ends here.
+            with(|s| s.clock = None);
+            hide();
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
+    with(|s| s.clock = Some(id));
 }
 
 /// The monitor with Capio's top bar button, else the first one Ubuntu lists (the primary).
 pub fn monitor_geometry() -> Option<gdk::Rectangle> {
-    let display = gdk::Display::default()?;
-    let monitors = display.monitors();
-    let all: Vec<gdk::Monitor> = (0..monitors.n_items()).filter_map(|i| monitors.item(i)?.downcast().ok()).collect();
-    let anchor = helper::panel_anchor();
-    let hit = anchor.and_then(|(x, y)| {
-        all.iter().find(|m| {
-            let g = m.geometry();
-            x >= g.x() && x < g.x() + g.width() && y >= g.y() && y < g.y() + g.height()
-        })
-    });
-    hit.or(all.first()).map(|m| m.geometry())
-}
-
-fn set_hovering(on: bool) {
-    let (close, phase) = STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.hovering = on;
-        (s.window.as_ref().and_then(find_close), s.phase.clone())
-    });
-    if let Some(close) = close {
-        if on { close.add_css_class("shown") } else { close.remove_css_class("shown") }
-    }
-    if on {
-        cancel_hide();
-    } else if phase.as_ref().is_some_and(is_final) {
-        schedule_hide(3);
-    }
-}
-
-fn find_close(w: &gtk::Window) -> Option<gtk::Button> {
-    let overlay = w.child()?.downcast::<gtk::Overlay>().ok()?;
-    let mut child = overlay.first_child();
-    while let Some(c) = child {
-        if c.has_css_class("t-close") {
-            return c.downcast().ok();
-        }
-        child = c.next_sibling();
-    }
-    None
-}
-
-fn schedule_hide(secs: u32) {
-    cancel_hide();
-    let id = glib::timeout_add_seconds_local_once(secs, || {
-        STATE.with(|s| s.borrow_mut().hide_timer = None);
-        if !STATE.with(|s| s.borrow().hovering) {
-            hide();
-        }
-    });
-    STATE.with(|s| s.borrow_mut().hide_timer = Some(id));
-}
-
-fn cancel_hide() {
-    if let Some(t) = STATE.with(|s| s.borrow_mut().hide_timer.take()) {
-        t.remove();
-    }
-}
-
-fn rebuild() {
-    let Some((window, phase, record, thumb)) = STATE.with(|s| {
-        let s = s.borrow();
-        Some((s.window.clone()?, s.phase.clone()?, s.record.clone(), s.thumbnail.clone()))
-    }) else {
-        return;
-    };
-    let was_in = STATE.with(|s| s.borrow().card.as_ref().is_some_and(|c| c.has_css_class("in")));
-    let (card, bar) = card(&phase, record.as_ref(), thumb.as_ref());
-    if was_in {
-        card.add_css_class("in");
-    }
-    let overlay = gtk::Overlay::new();
-    overlay.set_child(Some(&card));
-    let close = gtk::Button::from_icon_name("window-close-symbolic");
-    close.add_css_class("t-close");
-    close.set_tooltip_text(Some("Close"));
-    close.set_halign(gtk::Align::Start);
-    close.set_valign(gtk::Align::Start);
-    close.set_margin_start(MARGIN - 6);
-    close.set_margin_top(0);
-    close.connect_clicked(|_| hide());
-    overlay.add_overlay(&close);
-    window.set_child(Some(&overlay));
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        s.card = Some(card);
-        s.bar = bar;
-    });
-}
-
-fn label(text: &str, class: &str) -> gtk::Label {
-    let l = gtk::Label::new(Some(text));
-    l.add_css_class(class);
-    l.set_xalign(0.0);
-    l.set_wrap(true);
-    l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    l
-}
-
-type Bar = Option<(gtk::ProgressBar, gtk::Label)>;
-
-fn card(phase: &Phase, record: Option<&CaptureRecord>, thumb: Option<&gdk::Texture>) -> (gtk::Box, Bar) {
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    card.add_css_class("capio-toast");
-    card.set_size_request(CARD_WIDTH, -1);
-    card.set_margin_start(MARGIN);
-    card.set_margin_end(MARGIN);
-    card.set_margin_top(6);
-    card.set_margin_bottom(18);
-    let head = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    let icon = gtk::Image::from_icon_name("net.solutionmax.capio");
-    icon.set_pixel_size(36);
-    icon.set_valign(gtk::Align::Center);
-    head.append(&icon);
-    let text = gtk::Box::new(gtk::Orientation::Vertical, 3);
-    text.set_hexpand(true);
-    text.set_valign(gtk::Align::Center);
-    let bar = message(phase, record, &text);
-    head.append(&text);
-    if let Some(t) = thumb {
-        head.append(&thumbnail(t));
-    }
-    card.append(&head);
-    if let Some(row) = actions(phase, record) {
-        card.append(&row);
-    }
-    (card, bar)
-}
-
-fn thumbnail(t: &gdk::Texture) -> gtk::Box {
-    let frame = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-    frame.add_css_class("t-thumb");
-    frame.set_overflow(gtk::Overflow::Hidden);
-    frame.set_size_request(68, 44);
-    frame.set_valign(gtk::Align::Center);
-    let pic = gtk::Picture::for_paintable(t);
-    pic.set_content_fit(gtk::ContentFit::Cover);
-    pic.set_size_request(68, 44);
-    pic.set_can_shrink(true);
-    frame.append(&pic);
-    frame
-}
-
-fn kind_word(kind: CaptureKind) -> &'static str {
-    match kind {
-        CaptureKind::Screenshot => "screenshot",
-        CaptureKind::Gif => "GIF",
-        CaptureKind::Screencast => "screencast",
-    }
-}
-
-fn message(phase: &Phase, record: Option<&CaptureRecord>, text: &gtk::Box) -> Bar {
-    match phase {
-        Phase::Uploading(kind, p) => {
-            text.append(&label(&format!("Uploading your {}…", kind_word(*kind)), "t-title"));
-            let bar = gtk::ProgressBar::new();
-            bar.set_fraction(*p);
-            bar.set_size_request(190, -1);
-            bar.set_halign(gtk::Align::Start);
-            text.append(&bar);
-            let bytes = record.map(|r| r.bytes).unwrap_or(0);
-            let amount = label(&naming::upload_progress(*p, bytes), "t-mono");
-            amount.set_visible(bytes > 0);
-            text.append(&amount);
-            return Some((bar, amount));
-        }
-        Phase::Link(_) => {
-            text.append(&label("Link copied, ready to paste", "t-title"));
-            text.append(&label("Paste it anywhere with Ctrl V", "t-detail"));
-        }
-        Phase::Saved(title, detail) | Phase::TrimmedLink(title, detail) | Phase::Info(title, detail) => {
-            text.append(&label(title, "t-title"));
-            text.append(&label(detail, "t-detail"));
-        }
-        Phase::Working(title) => {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            let spinner = gtk::Spinner::builder().spinning(true).build();
-            row.append(&label(title, "t-title"));
-            row.append(&spinner);
-            text.append(&row);
-            text.append(&label(WORKING_DETAIL, "t-detail"));
-        }
-        Phase::Updated(version) => {
-            text.append(&label(&format!("Capio is updated to {version}"), "t-title"));
-            text.append(&label("Your captures and settings are where you left them.", "t-detail"));
-        }
-        Phase::Error(title, detail) => {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            let warn = gtk::Image::from_icon_name("dialog-warning-symbolic");
-            warn.add_css_class("t-warn");
-            row.append(&warn);
-            row.append(&label(title, "t-title"));
-            text.append(&row);
-            text.append(&label(detail, "t-detail"));
-        }
-    }
-    None
-}
-
-fn button(title: &str, danger: bool, action: impl Fn() + 'static) -> gtk::Button {
-    let b = gtk::Button::with_label(title);
-    b.add_css_class("t-btn");
-    if danger {
-        b.add_css_class("t-danger");
-    }
-    b.set_hexpand(true);
-    b.connect_clicked(move |_| action());
-    b
-}
-
-fn row(buttons: &[gtk::Button]) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    row.set_homogeneous(true);
-    buttons.iter().for_each(|b| row.append(b));
-    row
-}
-
-fn actions(phase: &Phase, record: Option<&CaptureRecord>) -> Option<gtk::Widget> {
-    match (phase, record) {
-        (Phase::Link(link), _) => {
-            let column = gtk::Box::new(gtk::Orientation::Vertical, 10);
-            let shown = label(link, "t-mono");
-            shown.set_selectable(true);
-            shown.set_lines(2);
-            shown.set_ellipsize(gtk::pango::EllipsizeMode::End);
-            column.append(&shown);
-            let (open, copy) = (link.clone(), link.clone());
-            let r = record.cloned();
-            column.append(&row(&[
-                button("Open Link", false, move || crate::ui::desktop::open_uri(&open)),
-                button("Copy Again", false, move || crate::ui::clipboard::copy_text(&copy)),
-                button("Delete Link", true, move || {
-                    if let Some(r) = &r {
-                        crate::library::delete_upload(r);
-                    }
-                }),
-            ]));
-            Some(column.upcast())
-        }
-        // A capture that stayed on this computer. A link is made from the overview (right click, Create External Link).
-        (Phase::Saved(..), Some(r)) => {
-            let (show, del) = (r.clone(), r.clone());
-            Some(
-                row(&[
-                    button("Show in Folder", false, move || crate::ui::desktop::show_in_folder(&crate::library::path(&show))),
-                    button("Delete", true, move || {
-                        hide();
-                        crate::library::delete(&del);
-                    }),
-                ])
-                .upcast(),
-            )
-        }
-        // Only on request: the link is left alone otherwise.
-        (Phase::TrimmedLink(..), Some(r)) => {
-            let r = r.clone();
-            Some(row(&[button("Delete Link", true, move || crate::library::delete_upload(&r))]).upcast())
-        }
-        (Phase::Updated(version), _) => {
-            let url = format!("https://github.com/Solutionmax/capio/releases/tag/v{version}");
-            Some(
-                row(&[button("What's New", false, move || {
-                    hide();
-                    crate::ui::desktop::open_uri(&url);
-                })])
-                .upcast(),
-            )
-        }
-        _ => None,
-    }
+    helper::panel_anchor().and_then(desk::at).or_else(|| desk::monitors().first().map(|(_, g)| *g))
 }
 
 // ---- Without the helper: an Ubuntu notification ----
@@ -519,7 +368,7 @@ const NOTIFICATION_ID: &str = "capio-notice";
 /// Title, text and the same buttons, for the phases that end; the upload itself shows nothing.
 fn notify(phase: &Phase) {
     let Some(app) = gio::Application::default() else { return };
-    let record = STATE.with(|s| s.borrow().record.clone());
+    let record = with(|s| s.record.clone());
     let Some(n) = notification(phase, record.as_ref()) else { return };
     ensure_actions(&app);
     app.send_notification(Some(NOTIFICATION_ID), &n);
@@ -527,13 +376,10 @@ fn notify(phase: &Phase) {
 
 fn notification(phase: &Phase, record: Option<&CaptureRecord>) -> Option<gio::Notification> {
     let id = record.map(|r| r.id.to_string()).unwrap_or_default();
-    let (title, body) = match phase {
-        Phase::Uploading(..) => return None,
-        Phase::Link(link) => ("Link copied, ready to paste".to_string(), link.clone()),
-        Phase::Saved(t, d) | Phase::TrimmedLink(t, d) | Phase::Info(t, d) | Phase::Error(t, d) => (t.clone(), d.clone()),
-        Phase::Working(t) => (t.clone(), WORKING_DETAIL.into()),
-        Phase::Updated(v) => (format!("Capio is updated to {v}"), "Your captures and settings are where you left them.".into()),
-    };
+    if matches!(phase, Phase::Uploading(..)) {
+        return None;
+    }
+    let (title, body) = phase.words();
     let n = gio::Notification::new(&title);
     n.set_body(Some(&body));
     n.set_icon(&gio::ThemedIcon::new("net.solutionmax.capio"));
@@ -544,6 +390,7 @@ fn notification(phase: &Phase, record: Option<&CaptureRecord>) -> Option<gio::No
             n.add_button_with_target_value("Delete Link", "app.capio-notice-unlink", Some(&id.to_variant()));
         }
         Phase::Saved(..) if record.is_some() => {
+            n.add_button_with_target_value("Copy Link", "app.capio-notice-link", Some(&id.to_variant()));
             n.add_button_with_target_value("Show in Folder", "app.capio-notice-show", Some(&id.to_variant()));
             n.add_button_with_target_value("Delete", "app.capio-notice-delete", Some(&id.to_variant()));
         }
@@ -571,6 +418,7 @@ fn ensure_actions(app: &gio::Application) {
     };
     add("capio-notice-open", |link| crate::ui::desktop::open_uri(link));
     add("capio-notice-copy", |link| crate::ui::clipboard::copy_text(link));
+    add("capio-notice-link", |id| with_record(id, crate::library::upload_from_card));
     add("capio-notice-unlink", |id| with_record(id, crate::library::delete_upload));
     add("capio-notice-show", |id| with_record(id, |r| crate::ui::desktop::show_in_folder(&crate::library::path(r))));
     add("capio-notice-delete", |id| with_record(id, crate::library::delete));

@@ -1,14 +1,10 @@
-//! The glyphs of the overlay, the tool strip and the ready bar, drawn with cairo. The Mac uses SF Symbols; these
-//! are the line icons of the Ubuntu mockup (24 x 24, 2 wide strokes, round ends), parsed from their SVG paths.
-use crate::core::annotation::Rgba;
+//! The glyphs on Capio's glass, drawn with cairo: thin lines with a soft fill, as in the design (20 x 20, 1.6 wide,
+//! round ends), parsed from their SVG paths. The Mac uses SF Symbols of the same things.
+use crate::core::annotation::{Rgba, Tool};
 use gtk::cairo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
-    Camera,
-    Video,
-    Pin,
-    Gear,
     Arrow,
     Rectangle,
     Pen,
@@ -17,127 +13,146 @@ pub enum Icon {
     Number,
     Obfuscate,
     Undo,
-    Viewfinder,
+    Camera,
+    Page,
+    Video,
+    Gif,
     Mic,
     Speaker,
-    UpDown,
+    Person,
     Timer,
+    Pause,
+    Play,
+    Trash,
+    Chevron,
+    Close,
+    Check,
+    Circle,
+    Soft,
+    Tall,
+    Less,
+    More,
+    Mirror,
     Return,
 }
 
-#[derive(Clone, Copy)]
-struct Paint {
-    fill: bool,
-    stroke: bool,
-    width: f64,
-    /// Stroke in the accent colour instead of the glyph colour (the camera lens).
-    accent: bool,
-    dash: Option<[f64; 2]>,
+/// What of a glyph is not the usual line.
+#[derive(Clone, Copy, PartialEq)]
+enum Paint {
+    Line,
+    /// A line of another width.
+    Wide(f64),
+    /// The soft fill under the lines.
+    Soft,
+    Solid,
 }
+use Paint::*;
 
-const S: Paint = Paint { fill: false, stroke: true, width: 2.0, accent: false, dash: None };
-const F: Paint = Paint { fill: true, stroke: false, width: 2.0, accent: false, dash: None };
-const FS: Paint = Paint { fill: true, stroke: true, width: 2.0, accent: false, dash: None };
+const LINE: f64 = 1.6;
+const SOFT: f64 = 0.26;
+const SIDE: f64 = 20.0;
 
-const fn stroke(width: f64) -> Paint {
-    Paint { width, ..S }
-}
-
-enum El {
-    Path(&'static str, Paint),
-    Circle(f64, f64, f64, Paint),
-    Rect(f64, f64, f64, f64, f64, Paint),
-}
-
-fn elements(icon: Icon) -> Vec<El> {
-    use El::*;
+/// The parts of a glyph as SVG paths, from the design. The fill comes first.
+fn parts(icon: Icon) -> &'static [(&'static str, Paint)] {
     match icon {
-        Icon::Camera => vec![
-            Path("M3 8.5a2 2 0 0 1 2-2h2.2l1.6-2.3h6.4l1.6 2.3H19a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z", F),
-            Circle(12.0, 13.0, 3.6, Paint { accent: true, ..S }),
+        Icon::Arrow => &[("M4.5 15.5 15 5M8 4.8h7.2V12", Line)],
+        Icon::Rectangle => &[(BOX, Soft), (BOX, Line)],
+        Icon::Pen => &[("M3 14.5c2.2-6.5 4.3-9.5 5.8-9 2 .7-2.3 7.7-.3 8.5 1.6.6 2.9-3.7 4.5-3.3 1.2.3.2 2.7 1.3 3.1.8.3 1.7-.3 2.7-1.3", Line)],
+        Icon::Text => &[("M4.5 6.8V4.5h11v2.3M10 4.5v11M7.8 15.5h4.4", Line)],
+        Icon::Highlight => &[(MARKER, Soft), (MARKER, Line), ("M3.5 17h13", Line)],
+        Icon::Number => &[(RING, Soft), (RING, Line), ("M8.7 7.9 10.5 6.7v6.7", Line)],
+        Icon::Obfuscate => &[(DROP, Soft), (DROP, Line)],
+        Icon::Undo => &[("M7.5 4.5 4 8l3.5 3.5M4 8h7.5a4 4 0 0 1 0 8H8", Line)],
+        Icon::Camera => &[(PHOTO, Soft), (PHOTO, Line), ("M7.2 10.5a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0-5.6 0", Line)],
+        Icon::Page => &[(SHEET, Soft), (SHEET, Line), ("M11.5 3v3.5h3.5M8 10.5h4M8 13.5h4", Line)],
+        Icon::Video => &[(FILM, Soft), (FILM, Line), ("m13 9 4.6-2.7v7.4L13 11", Line)],
+        Icon::Gif => &[(BADGE, Soft), (BADGE, Line), ("M8 8.7a1.7 1.7 0 1 0 0 2.6V10H6.9M10.3 8.2v3.6M12.5 11.8V8.2h2.2M12.5 10.2h1.7", Wide(1.3))],
+        Icon::Mic => &[(CAPSULE, Soft), (CAPSULE, Line), ("M4.6 9.6a5.4 5.4 0 0 0 10.8 0M10 15v2.5", Line)],
+        Icon::Speaker => &[(HORN, Soft), (HORN, Line), ("M12.7 7.6a3.4 3.4 0 0 1 0 4.8M14.9 5.5a6.4 6.4 0 0 1 0 9", Line)],
+        Icon::Person => &[
+            (DISC, Soft),
+            ("M7.5 8.4a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M5.2 15.2c.8-2.3 2.5-3.5 4.8-3.5s4 1.2 4.8 3.5", Line),
+            (DISC, Line),
         ],
-        Icon::Video => vec![Rect(2.5, 6.5, 12.5, 11.0, 2.5, F), Path("M16.5 10.5 21.5 7.5v9l-5-3z", F)],
-        Icon::Pin => vec![Path("M8 3h8l-1 2v5l3 3.5v1.5H6v-1.5L9 10V5z", FS), Path("M12 15v6.5", S)],
-        Icon::Gear => vec![
-            Circle(12.0, 12.0, 5.6, stroke(3.8)),
-            Circle(12.0, 12.0, 8.4, Paint { dash: Some([3.5, 3.097]), ..stroke(3.2) }),
-        ],
-        Icon::Arrow => vec![Path("M5 19 18.5 5.5M9 5h10v10", stroke(2.4))],
-        Icon::Rectangle => vec![Rect(3.5, 5.5, 17.0, 13.0, 1.5, S)],
-        Icon::Pen => vec![Path("M3 17c3-7 5-9 7-7s-2 6 1 6 4-8 10-9", S)],
-        Icon::Text => vec![Path("M5 7V5h14v2M12 5v14M9 19h6", S)],
-        Icon::Highlight => vec![Path("M14.5 4.5l5 5L11 18H6v-5zM4 21h16", S)],
-        Icon::Number => vec![Circle(12.0, 12.0, 8.5, S), Path("M10.5 9.5 12.5 8v8", S)],
-        Icon::Obfuscate => vec![Path("M5 5h3v3H5zM10.5 10.5h3v3h-3zM16 5h3v3h-3zM5 16h3v3H5zM16 16h3v3h-3z", F)],
-        Icon::Undo => vec![Path("M9 6 4 11l5 5M4 11h10.5a5 5 0 0 1 0 10H12", S)],
-        Icon::Viewfinder => vec![Path("M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4", S)],
-        Icon::Mic => vec![Rect(9.0, 3.0, 6.0, 11.0, 3.0, FS), Path("M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3", S)],
-        Icon::Speaker => vec![Path("M4 9.5h3.5L12 5.5v13l-4.5-4H4z", F), Path("M15.5 9a4.5 4.5 0 0 1 0 6", S)],
-        Icon::UpDown => vec![Path("M8 9.5 12 5.5l4 4M8 14.5l4 4 4-4", stroke(2.6))],
-        Icon::Timer => vec![Circle(12.0, 13.0, 8.0, S), Path("M12 9v4l2.5 2M9.5 2.5h5", S)],
-        Icon::Return => vec![Path("M19 5v6a3 3 0 0 1-3 3H6M10 10l-4 4 4 4", stroke(2.4))],
+        Icon::Timer => &[(CLOCK, Soft), (CLOCK, Line), ("M10 7.7V11l2 1.5M8 2.5h4", Line)],
+        Icon::Pause => &[("M7 5v10M13 5v10", Wide(2.8))],
+        Icon::Play => &[("M6.5 4.5v11l9-5.5z", Solid), ("M6.5 4.5v11l9-5.5z", Line)],
+        Icon::Trash => &[("m5.3 6 .7 9.8h8l.7-9.8z", Soft), ("M3.8 6h12.4M8 6V4.2h4V6M5.3 6l.7 9.8h8l.7-9.8", Line)],
+        Icon::Chevron => &[("m5 8 5 5 5-5", Wide(2.2))],
+        Icon::Close => &[("m5.5 5.5 9 9M14.5 5.5l-9 9", Line)],
+        Icon::Check => &[("m4.5 10.5 3.7 3.7 7.3-8", Wide(2.0))],
+        Icon::Circle => &[(ROUND, Soft), (ROUND, Line)],
+        Icon::Soft => &[(WIDE, Soft), (WIDE, Line)],
+        Icon::Tall => &[(TALL, Soft), (TALL, Line)],
+        Icon::Less => &[("M5 10h10", Wide(2.0))],
+        Icon::More => &[("M5 10h10M10 5v10", Wide(2.0))],
+        Icon::Mirror => &[("M8 5.5v10H3z", Soft), ("M8 5.5v10H3zM12 5.5v10h5zM10 3v14.5", Line)],
+        Icon::Return => &[("M16 4.5v4.5a2.5 2.5 0 0 1-2.5 2.5H4.5M8 8l-3.5 3.5L8 15", Wide(1.8))],
     }
 }
 
-/// Draws `icon` in the square (`x`, `y`, `size`) in `color`. `accent` colours the camera lens.
-pub fn draw(cr: &cairo::Context, icon: Icon, x: f64, y: f64, size: f64, color: Rgba, accent: Rgba) {
+const BOX: &str = "M6 4.2h8a3 3 0 0 1 3 3v5.6a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7.2a3 3 0 0 1 3-3z";
+const MARKER: &str = "M12.2 3.5 15.8 7.1 9.1 13.8H5.5v-3.6z";
+const RING: &str = "M2.8 10a7.2 7.2 0 1 0 14.4 0a7.2 7.2 0 1 0-14.4 0z";
+const DISC: &str = "M2.7 10a7.3 7.3 0 1 0 14.6 0a7.3 7.3 0 1 0-14.6 0z";
+const DROP: &str = "M10 2.8c3.2 3.6 5.2 6 5.2 8.9a5.2 5.2 0 0 1-10.4 0C4.8 8.8 6.8 6.4 10 2.8z";
+const PHOTO: &str = "M2.8 7.6a2 2 0 0 1 2-2h1.4L7.6 3.8h4.8l1.4 1.8h1.4a2 2 0 0 1 2 2v6.3a2 2 0 0 1-2 2H4.8a2 2 0 0 1-2-2z";
+const SHEET: &str = "M6.5 3h5l3.5 3.5V15.5a1.5 1.5 0 0 1-1.5 1.5h-7a1.5 1.5 0 0 1-1.5-1.5V4.5a1.5 1.5 0 0 1 1.5-1.5z";
+const FILM: &str = "M5.2 4.8h4.8a3 3 0 0 1 3 3v4.4a3 3 0 0 1-3 3H5.2a3 3 0 0 1-3-3V7.8a3 3 0 0 1 3-3z";
+const BADGE: &str = "M5.4 4.3h9.2a3.2 3.2 0 0 1 3.2 3.2v5a3.2 3.2 0 0 1-3.2 3.2H5.4a3.2 3.2 0 0 1-3.2-3.2v-5a3.2 3.2 0 0 1 3.2-3.2z";
+const CAPSULE: &str = "M7.2 5.3a2.8 2.8 0 0 1 5.6 0v3.8a2.8 2.8 0 0 1-5.6 0z";
+const HORN: &str = "M3.2 8v4H6L10 15.2V4.8L6 8z";
+const CLOCK: &str = "M3.7 11a6.3 6.3 0 1 0 12.6 0a6.3 6.3 0 1 0-12.6 0z";
+const ROUND: &str = "M4 10a6 6 0 1 0 12 0a6 6 0 1 0-12 0z";
+const WIDE: &str = "M6.2 5h7.6a3.2 3.2 0 0 1 3.2 3.2v3.6a3.2 3.2 0 0 1-3.2 3.2H6.2a3.2 3.2 0 0 1-3.2-3.2V8.2a3.2 3.2 0 0 1 3.2-3.2z";
+const TALL: &str = "M8.5 3h3a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-3a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3z";
+
+impl From<Tool> for Icon {
+    fn from(t: Tool) -> Icon {
+        match t {
+            Tool::Arrow => Icon::Arrow,
+            Tool::Rectangle => Icon::Rectangle,
+            Tool::Pen => Icon::Pen,
+            Tool::Text => Icon::Text,
+            Tool::Highlight => Icon::Highlight,
+            Tool::Number => Icon::Number,
+            Tool::Obfuscate => Icon::Obfuscate,
+        }
+    }
+}
+
+/// Draws `icon` in the square (`x`, `y`, `size`) in `color`.
+pub fn draw(cr: &cairo::Context, icon: Icon, x: f64, y: f64, size: f64, color: Rgba) {
     let _ = cr.save();
     cr.translate(x, y);
-    cr.scale(size / 24.0, size / 24.0);
+    cr.scale(size / SIDE, size / SIDE);
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
-    for el in elements(icon) {
-        let paint = match &el {
-            El::Path(_, p) | El::Circle(_, _, _, p) | El::Rect(_, _, _, _, _, p) => *p,
-        };
+    for (d, paint) in parts(icon) {
         cr.new_path();
-        match el {
-            El::Path(d, _) => path(cr, d),
-            El::Circle(cx, cy, r, _) => cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU),
-            El::Rect(rx, ry, w, h, radius, _) => rounded(cr, rx, ry, w, h, radius),
-        }
-        paint_path(cr, paint, color, accent);
+        path(cr, d);
+        cr.set_source_rgba(color.r, color.g, color.b, color.a * if *paint == Soft { SOFT } else { 1.0 });
+        cr.set_line_width(if let Wide(w) = paint { *w } else { LINE });
+        let _ = if matches!(paint, Soft | Solid) { cr.fill() } else { cr.stroke() };
     }
     let _ = cr.restore();
 }
 
-/// A slash over an icon, with a gap in `background` so it reads like the Mac's "slash" symbols.
-pub fn draw_slash(cr: &cairo::Context, x: f64, y: f64, size: f64, color: Rgba, background: Rgba) {
+/// A slash over an icon that is off, with a gap in the icon along it. Only on a surface of its own (a drawing area).
+pub fn draw_slash(cr: &cairo::Context, x: f64, y: f64, size: f64, color: Rgba) {
     let _ = cr.save();
     cr.translate(x, y);
-    cr.scale(size / 24.0, size / 24.0);
+    cr.scale(size / SIDE, size / SIDE);
     cr.set_line_cap(cairo::LineCap::Round);
-    for (width, c) in [(5.0, background), (2.0, color)] {
-        cr.move_to(4.0, 3.5);
-        cr.line_to(20.0, 20.5);
+    for (width, operator) in [(4.6, cairo::Operator::DestOut), (1.9, cairo::Operator::Over)] {
+        cr.move_to(3.5, 3.5);
+        cr.line_to(16.5, 16.5);
         cr.set_line_width(width);
-        cr.set_source_rgba(c.r, c.g, c.b, c.a);
+        cr.set_operator(operator);
+        cr.set_source_rgba(color.r, color.g, color.b, 1.0);
         let _ = cr.stroke();
     }
     let _ = cr.restore();
-}
-
-fn paint_path(cr: &cairo::Context, paint: Paint, color: Rgba, accent: Rgba) {
-    if paint.fill {
-        cr.set_source_rgba(color.r, color.g, color.b, color.a);
-        let _ = if paint.stroke { cr.fill_preserve() } else { cr.fill() };
-    }
-    if !paint.stroke {
-        return;
-    }
-    let c = if paint.accent { accent } else { color };
-    cr.set_source_rgba(c.r, c.g, c.b, c.a);
-    cr.set_line_width(paint.width);
-    match paint.dash {
-        Some(d) => {
-            cr.set_dash(&d, 0.0);
-            cr.set_line_cap(cairo::LineCap::Butt);
-        }
-        None => cr.set_dash(&[], 0.0),
-    }
-    let _ = cr.stroke();
-    cr.set_line_cap(cairo::LineCap::Round);
-    cr.set_dash(&[], 0.0);
 }
 
 pub fn rounded(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64) {
@@ -152,7 +167,7 @@ pub fn rounded(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, radius: f64)
 }
 
 /// The SVG path commands the icons use: M L H V C S A Z, absolute and relative.
-fn path(cr: &cairo::Context, d: &str) {
+pub fn path(cr: &cairo::Context, d: &str) {
     let tokens = tokenize(d);
     let mut i = 0;
     let (mut cx, mut cy) = (0.0, 0.0);
@@ -335,12 +350,13 @@ mod tests {
         let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 24, 24).expect("surface");
         let cr = cairo::Context::new(&surface).expect("context");
         let icons = [
-            Icon::Camera, Icon::Video, Icon::Pin, Icon::Gear, Icon::Arrow, Icon::Rectangle,
-            Icon::Pen, Icon::Text, Icon::Highlight, Icon::Number, Icon::Obfuscate, Icon::Undo, Icon::Viewfinder,
-            Icon::Mic, Icon::Speaker, Icon::UpDown, Icon::Timer, Icon::Return,
+            Icon::Arrow, Icon::Rectangle, Icon::Pen, Icon::Text, Icon::Highlight, Icon::Number, Icon::Obfuscate, Icon::Undo,
+            Icon::Camera, Icon::Page, Icon::Video, Icon::Gif, Icon::Mic, Icon::Speaker, Icon::Person, Icon::Timer, Icon::Pause,
+            Icon::Play, Icon::Trash, Icon::Chevron, Icon::Close, Icon::Check, Icon::Circle, Icon::Soft, Icon::Tall,
+            Icon::Less, Icon::More, Icon::Mirror, Icon::Return,
         ];
         for icon in icons {
-            draw(&cr, icon, 0.0, 0.0, 24.0, Rgba::gray(0.0, 1.0), Rgba::gray(1.0, 1.0));
+            draw(&cr, icon, 0.0, 0.0, 24.0, Rgba::gray(0.0, 1.0));
             assert_eq!(cr.status(), Ok(()), "{icon:?}");
         }
         drop(cr);

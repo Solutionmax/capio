@@ -55,6 +55,11 @@ pub struct CaptureRecord {
     /// When the link was made; None for links from before 0.5, which count from `created_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uploaded_at: Option<DateTime<Utc>>,
+    /// 1.0: the app the picture was taken of, by name and by the name of its desktop file. None when that is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
 }
 
 /// A link lives a week; then the share and the file leave Amfora and the capture stays on this computer only.
@@ -84,7 +89,14 @@ impl CaptureRecord {
             amfora_share_id: None,
             ocr_text: None,
             uploaded_at: None,
+            app: None,
+            app_id: None,
         }
+    }
+
+    /// Taller than any screen: a full page, shown and opened as a long picture.
+    pub fn is_long(&self) -> bool {
+        self.kind == CaptureKind::Screenshot && self.pixel_width > 0 && f64::from(self.pixel_height) / f64::from(self.pixel_width) > 2.2
     }
 
     pub fn uploaded(&self, link: &str, file_id: &str, share_id: &str, at: DateTime<Utc>) -> Self {
@@ -167,6 +179,10 @@ impl CaptureWork {
     }
     pub fn is_trimming(&self, id: Uuid) -> bool {
         self.trimming.contains(&id)
+    }
+    /// Whether any capture is uploading or being trimmed.
+    pub fn is_idle(&self) -> bool {
+        self.uploading.is_empty() && self.trimming.is_empty()
     }
     /// Uploading and trimming both need the file to themselves; deleting waits for either.
     pub fn is_busy(&self, id: Uuid) -> bool {
@@ -290,7 +306,8 @@ pub fn expired_links(records: &[CaptureRecord], now: DateTime<Utc>) -> Vec<Captu
     records.iter().filter(|r| r.link_expired(now)).cloned().collect()
 }
 
-/// Filter by kind, by having a public link, and a free text query over the name, the link and the recognised text.
+/// Filter by kind, by having a public link, and a free text query over the name, the link, the recognised text
+/// and the app.
 pub fn filter(records: &[CaptureRecord], kind: Option<CaptureKind>, query: &str, public_only: bool) -> Vec<CaptureRecord> {
     let q = fold(query.trim());
     records
@@ -301,7 +318,8 @@ pub fn filter(records: &[CaptureRecord], kind: Option<CaptureKind>, query: &str,
             if q.is_empty() {
                 return true;
             }
-            let hay = [r.file_name.as_str(), r.link.as_deref().unwrap_or(""), r.ocr_text.as_deref().unwrap_or("")].join("\n");
+            let part = |t: &Option<String>| t.clone().unwrap_or_default();
+            let hay = [r.file_name.clone(), part(&r.link), part(&r.ocr_text), part(&r.app)].join("\n");
             fold(&hay).contains(&q)
         })
         .cloned()
@@ -314,7 +332,7 @@ pub fn total_bytes(records: &[CaptureRecord]) -> i64 {
 }
 
 /// Lower case without accents, so "nordhAVEN" finds "Nordhaven" and "cafe" finds "café".
-fn fold(s: &str) -> String {
+pub(crate) fn fold(s: &str) -> String {
     s.chars().flat_map(char::to_lowercase).map(strip_accent).collect()
 }
 
@@ -340,7 +358,7 @@ fn strip_accent(c: char) -> char {
 /// File names and the short texts around captures (CaptureNaming on the Mac).
 pub mod naming {
     use super::{CaptureKind, CaptureRecord};
-    use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
+    use chrono::{DateTime, Local, TimeZone, Utc};
 
     /// "Capio 2026-11-21 at 10.42.31.png", with " (2)" and up when the name is taken.
     /// `ext` is for a screenshot saved as something other than PNG.
@@ -382,25 +400,6 @@ pub mod naming {
             return s.to_string();
         }
         s.trim_end_matches('0').trim_end_matches('.').to_string()
-    }
-
-    /// "Today 10:42", "Yesterday 16:20", "Thu 19 Nov"; with the year once it is another year.
-    pub fn when(date: DateTime<Utc>) -> String {
-        when_in(date, Utc::now(), &Local)
-    }
-
-    pub fn when_in<Tz: TimeZone>(date: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String
-    where
-        Tz::Offset: std::fmt::Display,
-    {
-        let d = date.with_timezone(tz);
-        let n = now.with_timezone(tz);
-        let days = (n.date_naive() - d.date_naive()).num_days();
-        if days == 0 || days == 1 {
-            let word = if days == 0 { "Today" } else { "Yesterday" };
-            return format!("{word} {}", d.format("%H:%M"));
-        }
-        if d.year() == n.year() { d.format("%a %-d %b").to_string() } else { d.format("%-d %b %Y").to_string() }
     }
 
     /// "Screencast 30 Nov 10:42": a capture in a window title.
@@ -569,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn sizes_durations_and_dates() {
+    fn sizes_and_durations() {
         assert_eq!(size(214_000), "214 KB");
         assert_eq!(size(1_234_567), "1.2 MB");
         assert_eq!(size(196_000_000), "196 MB");
@@ -580,11 +579,6 @@ mod tests {
         assert_eq!(duration(768.0), "12:48");
         assert_eq!(duration(59.6), "1:00");
         assert_eq!(duration(3_723.0), "1:02:03");
-        let noon = Utc.timestamp_opt(1_795_262_400, 0).single().expect("time"); // Sat 21 Nov 2026 12:00 UTC
-        assert_eq!(when_in(noon - secs(4_680), noon, &Utc), "Today 10:42");
-        assert_eq!(when_in(noon - secs(86_400 - 15_600), noon, &Utc), "Yesterday 16:20");
-        assert_eq!(when_in(noon - secs(2 * 86_400), noon, &Utc), "Thu 19 Nov");
-        assert_eq!(when_in(noon - secs(400 * 86_400), noon, &Utc), "17 Oct 2025");
     }
 
     #[test]

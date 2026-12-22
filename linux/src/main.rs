@@ -19,13 +19,14 @@ pub const APP_ID: &str = "net.solutionmax.capio";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every action Capio answers to. Shortcut actions first, in the order of Settings.
-const ACTIONS: [&str; 12] = [
-    "area", "quick", "window", "screencast", "gif", "history", "settings", "check-updates", "open-folder", "stop",
+const ACTIONS: [&str; 13] = [
+    "area", "quick", "window", "full-page", "screencast", "gif", "history", "settings", "check-updates", "open-folder", "stop",
     "quit", "clipboard",
 ];
 
-/// Test entry points, only with CAPIO_DEBUG set: record a fixed area without the overlay.
-const DEBUG_ACTIONS: [&str; 2] = ["debug-record", "debug-gif"];
+/// Test entry points, only with CAPIO_DEBUG set: record a fixed area without the overlay, or take the full page in
+/// CAPIO_DEBUG="x,y,w,h".
+const DEBUG_ACTIONS: [&str; 3] = ["debug-record", "debug-gif", "debug-page"];
 
 fn main() -> glib::ExitCode {
     if std::env::args().any(|a| a == "--version") {
@@ -48,6 +49,12 @@ fn main() -> glib::ExitCode {
         glib::ExitCode::SUCCESS
     });
     app.connect_activate(|_| {});
+    // Every window goes while all is still there to answer its last signals; left to the end of the process they panic.
+    app.connect_shutdown(|_| {
+        for w in gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()) {
+            w.destroy();
+        }
+    });
     app.run()
 }
 
@@ -74,6 +81,7 @@ fn startup(app: &gtk::Application) {
         app.add_action(&action);
     }
     capture::frozen::restore_event_sounds();
+    quit_when_told();
     first_run();
     library::start();
     clips::start();
@@ -99,7 +107,20 @@ fn debug_record(kind: core::history::CaptureKind) {
         h: 400.0,
     };
     let options = core::recording_choices::RecordingOptions::from_prefs(&prefs::get());
-    record::start(record::Request { kind, monitor, rect, options, camera: None });
+    record::start(record::Request { kind, monitor, rect, options, camera: None, cover: Box::new(|| {}) });
+}
+
+/// The page under a fixed area; how every step went goes to the log.
+fn debug_page() {
+    let n: Vec<f64> = std::env::var("CAPIO_DEBUG").unwrap_or_default().split(',').filter_map(|v| v.parse().ok()).collect();
+    let Some((monitor, frame)) = capture::frozen::monitors().into_iter().next().filter(|_| n.len() == 4) else { return };
+    let area = core::geometry::Rect::new(n[0], n[1], n[2], n[3]);
+    let app = helper::window_at(area.mid_x(), area.mid_y()).map(|(_, app)| app);
+    eprintln!("capio: page of {app:?}");
+    let start = std::time::Instant::now();
+    capture::page::start(capture::page::Request { monitor, frame, area, app }, move |steps| {
+        eprintln!("capio: page took {:.1} s: {}", start.elapsed().as_secs_f64(), steps.join(", "));
+    });
 }
 
 pub(crate) const HELPER_UUID: &str = "capio@solutionmax.net";
@@ -137,24 +158,92 @@ fn run(app: &gtk::Application, action: &str) {
     if std::env::var_os("CAPIO_DEBUG").is_some() {
         eprintln!("capio: action {action}");
     }
+    if QUITTING.get() {
+        return;
+    }
+    // What Capio has on the screen would be in the picture; what is asked for goes on once that is gone.
+    let captures = matches!(action, "area" | "quick" | "window" | "full-page" | "screencast" | "gif") && !record::is_recording();
+    if captures {
+        let (app, again) = (app.clone(), action.to_string());
+        if ui::shelf::clear(move || run(&app, &again)) {
+            return;
+        }
+    }
     match action {
         "debug-record" => debug_record(core::history::CaptureKind::Screencast),
         "debug-gif" => debug_record(core::history::CaptureKind::Gif),
+        "debug-page" => debug_page(),
         "area" => capture::start(capture::Mode::Capture, false),
         "quick" => capture::start(capture::Mode::Capture, true),
         "window" => capture::capture_window(),
+        "full-page" => capture::start(capture::Mode::FullPage, false),
         // Same shortcut again stops, like on the Mac.
         "screencast" | "gif" if record::is_recording() => record::stop(),
         "screencast" => capture::start(capture::Mode::Screencast, false),
         "gif" => capture::start(capture::Mode::Gif, false),
         "stop" => record::stop(),
-        "history" => ui::history_window::toggle(helper::panel_anchor()),
+        "history" => ui::shelf::toggle(),
         "clipboard" => ui::clip_panel::toggle(),
         "settings" => ui::settings_window::show(None),
         "check-updates" => ui::update::check_now(),
         "open-folder" => open_folder(),
-        "quit" => app.quit(),
+        "quit" => quit(false),
         other => eprintln!("capio: unknown action {other}"),
+    }
+}
+
+/// Quits once nothing is lost by it: marks in the large view are asked about, a recording and a full page are finished and
+/// saved, a link or a cut gets a minute, a delete that waits for Undo is done. `is_told`: by the system, where nobody can answer a question.
+pub(crate) fn quit(is_told: bool) {
+    /// Making a GIF of a long recording takes minutes; a server that does not answer is not worth more than this.
+    const SAVE_SECS: u64 = 300;
+    const WORK_SECS: u64 = 60;
+    const DELETE_SECS: u64 = 10;
+    if is_told {
+        ui::look::keep();
+    }
+    if !ui::look::leave() || QUITTING.replace(true) {
+        return;
+    }
+    let Some(app) = gio::Application::default() else { return };
+    ui::shelf::flush();
+    capture::page::finish_for_quit();
+    let records = record::finish_for_quit();
+    if records {
+        ui::toast::working("Saving your recording…");
+    }
+    let start = std::time::Instant::now();
+    let is_done = move || {
+        let waited = start.elapsed().as_secs();
+        let saves = (records && record::is_recording()) || capture::page::is_running() || library::is_saving();
+        !(saves && waited < SAVE_SECS || library::is_working() && waited < WORK_SECS || library::is_deleting() && waited < DELETE_SECS)
+    };
+    if is_done() {
+        app.quit();
+        return;
+    }
+    if !records {
+        ui::toast::working("Finishing up…");
+    }
+    glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+        if !is_done() {
+            return glib::ControlFlow::Continue;
+        }
+        app.quit();
+        glib::ControlFlow::Break
+    });
+}
+
+/// Logging out and `kill` end Capio the same way as Quit.
+fn quit_when_told() {
+    const HANGUP: i32 = 1;
+    const INTERRUPT: i32 = 2;
+    const TERMINATE: i32 = 15;
+    for signal in [HANGUP, INTERRUPT, TERMINATE] {
+        glib_unix::unix_signal_add_local(signal, || {
+            quit(true);
+            glib::ControlFlow::Continue
+        });
     }
 }
 
@@ -180,6 +269,7 @@ pub(crate) fn shortcut_pairs() -> Vec<(String, String)> {
 }
 
 thread_local! {
+    static QUITTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// What the helper was last given: other settings change far more often than the shortcuts.
     static PUSHED_SHORTCUTS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
 }

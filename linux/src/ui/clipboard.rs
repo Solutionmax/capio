@@ -1,4 +1,5 @@
 //! The clipboard, as Clipboard in Support.swift. OWNER: data agent (A).
+use crate::core::history::{CaptureKind, CaptureRecord};
 use gtk::gdk;
 use gtk::gio;
 use gtk::glib;
@@ -40,6 +41,39 @@ pub fn copy_texture(texture: &gdk::Texture, saved: Option<&Path>) {
     }
     if let Some(c) = clipboard() {
         c.set_texture(texture);
+    }
+}
+
+/// A picture that is in no file yet, as PNG. False when it could not be copied.
+pub fn copy_png(png: &[u8]) -> bool {
+    let temp = glib::user_runtime_dir().join("capio").join("clipboard.png");
+    let kept = std::fs::create_dir_all(temp.parent().unwrap_or(Path::new("/"))).and_then(|_| std::fs::write(&temp, png));
+    if kept.is_ok() && crate::helper::copy_file("image/png", &temp) {
+        return true;
+    }
+    match (clipboard(), gdk::Texture::from_bytes(&glib::Bytes::from(png))) {
+        (Some(c), Ok(t)) => {
+            c.set_texture(&t);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A capture as someone wants to paste it: a screenshot as the picture itself, a video or GIF as a file.
+pub fn copy_capture(record: &CaptureRecord) {
+    let file = crate::library::path(record);
+    if record.kind != CaptureKind::Screenshot {
+        return copy_file(&file);
+    }
+    let is_png = file.extension().is_some_and(|e| e == "png");
+    // A PNG goes there as it is, without being read here first.
+    if is_png && crate::helper::copy_file("image/png", &file) {
+        return;
+    }
+    match gdk::Texture::from_filename(&file) {
+        Ok(t) => copy_texture(&t, is_png.then_some(file.as_path())),
+        Err(e) => eprintln!("capio: copy picture: {e}"),
     }
 }
 

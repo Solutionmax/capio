@@ -24,8 +24,11 @@ fn index() -> PathBuf {
 }
 
 fn load() -> Clips {
-    let Ok(bytes) = std::fs::read(index()) else { return Clips::default() };
-    match serde_json::from_slice::<Clips>(&bytes) {
+    let read = match std::fs::read(index()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Clips::default(),
+        read => read.map_err(|e| e.to_string()),
+    };
+    match read.and_then(|bytes| serde_json::from_slice::<Clips>(&bytes).map_err(|e| e.to_string())) {
         // A picture is a file of Capio's own naming in this folder, whatever the list says.
         Ok(mut clips) => {
             clips.items.retain(|c| c.image.is_empty() || is_picture_name(&c.image));
@@ -118,8 +121,13 @@ pub fn remove(id: uuid::Uuid) {
     change(|c| c.remove(id).into_iter().collect());
 }
 
-pub fn clear() {
-    change(|c| std::mem::take(&mut c.items));
+/// Everything, or everything except what is pinned.
+pub fn clear(pinned: bool) {
+    change(|c| {
+        let (gone, kept) = std::mem::take(&mut c.items).into_iter().partition(|clip| pinned || !clip.pinned);
+        c.items = kept;
+        gone
+    });
 }
 
 /// Called once at startup.
@@ -134,14 +142,15 @@ pub fn start() {
     prefs::connect_changed(watch);
 }
 
-/// Tells the helper to report copies, or to stop; and applies a smaller Keep at once.
+/// Tells the helper to report copies, or to stop; and drops at once what Settings no longer keeps.
 fn watch() {
     let p = prefs::get();
     if WATCHING.get() != Some(p.clip_on) && (helper::watch_clipboard(p.clip_on) || !p.clip_on) {
         WATCHING.set(Some(p.clip_on));
     }
-    if p.clip_on && with(|c| c.items.len()) > p.clip_keep as usize {
-        change(|c| c.trim(p.clip_keep as usize, p.clip_days, chrono::Utc::now()));
+    let (keep, now) = (p.clip_keep as usize, chrono::Utc::now());
+    if p.clip_on && with(|c| !c.clone().trim(keep, p.clip_days, now).is_empty()) {
+        change(|c| c.trim(keep, p.clip_days, now));
     }
 }
 

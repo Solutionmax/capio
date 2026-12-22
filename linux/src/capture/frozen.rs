@@ -1,6 +1,7 @@
 //! Mirrors Capio/ScreenGrabber.swift: the screen frozen at the moment the shortcut was pressed. On Ubuntu one
 //! screenshot through the desktop portal covers all monitors; it is cut into one picture per monitor.
-use crate::core::geometry::Rect;
+use crate::core::geometry::{Rect, SelectionMath};
+use crate::ui::desk;
 use ashpd::desktop::screenshot::Screenshot;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -13,7 +14,7 @@ use std::os::unix::fs::DirBuilderExt;
 #[derive(Clone)]
 pub struct Frozen {
     pub monitor: gdk::Monitor,
-    /// The monitor in global logical pixels.
+    /// The monitor at its place (`desk`), in points.
     pub frame: Rect,
     /// This monitor's pixels.
     pub image: Arc<RgbaImage>,
@@ -21,12 +22,18 @@ pub struct Frozen {
     pub scale: f64,
 }
 
-/// The whole desktop as the portal gave it.
+/// The whole desktop in one picture.
 pub struct Shot {
     pub image: RgbaImage,
-    /// All monitors together, in global logical pixels.
-    pub union: Rect,
-    pub scale: f64,
+    parts: Vec<Part>,
+}
+
+/// One monitor in that picture.
+struct Part {
+    monitor: gdk::Monitor,
+    frame: Rect,
+    pixels: Rect,
+    scale: f64,
 }
 
 #[derive(Debug)]
@@ -45,55 +52,62 @@ impl std::fmt::Display for GrabError {
     }
 }
 
-/// Every monitor with its logical frame.
+/// Every monitor at its place (`desk`).
 pub fn monitors() -> Vec<(gdk::Monitor, Rect)> {
-    let Some(display) = gdk::Display::default() else { return Vec::new() };
-    let list = display.monitors();
-    (0..list.n_items())
-        .filter_map(|i| list.item(i).and_downcast::<gdk::Monitor>())
-        .map(|m| {
-            let g = m.geometry();
-            let frame = Rect::new(g.x().into(), g.y().into(), g.width().into(), g.height().into());
-            (m, frame)
-        })
-        .collect()
+    let rect = |g: gdk::Rectangle| Rect::new(g.x().into(), g.y().into(), g.width().into(), g.height().into());
+    desk::monitors().into_iter().map(|(m, g)| (m, rect(g))).collect()
 }
 
 pub fn union(frames: &[Rect]) -> Option<Rect> {
     frames.iter().copied().reduce(|a, b| a.union(&b))
 }
 
-/// Pixels per logical point: the portal's picture spans all monitors side by side.
-pub fn scale(image_width: u32, union: &Rect) -> f64 {
-    if union.w <= 0.0 { 1.0 } else { f64::from(image_width) / union.w }
-}
+impl Shot {
+    fn new(image: RgbaImage) -> Result<Shot, GrabError> {
+        let monitors = monitors();
+        let frames: Vec<Rect> = monitors.iter().map(|(_, f)| *f).collect();
+        let union = union(&frames).ok_or_else(|| GrabError::Failed("No screen found.".into()))?;
+        let in_pixels = monitors.iter().any(|(m, _)| m.scale() > 1.0) && desk::in_pixels();
+        let parts = monitors
+            .into_iter()
+            .map(|(monitor, frame)| {
+                let (pixels, scale) = desk::pixels(&frame, monitor.scale(), &union, image.dimensions(), in_pixels);
+                Part { monitor, frame, pixels, scale }
+            })
+            .collect();
+        Ok(Shot { image, parts })
+    }
 
-/// Where a monitor (or any global rect) lies in the portal's picture, in whole pixels, kept inside the picture.
-pub fn pixels_of(frame: &Rect, union: &Rect, scale: f64, image: (u32, u32)) -> Rect {
-    let local = frame.offset(-union.x, -union.y);
-    let px = crate::core::geometry::SelectionMath::pixel_rect(&local, scale);
-    px.intersection(&Rect::new(0.0, 0.0, f64::from(image.0), f64::from(image.1)))
+    /// Where something on the desktop lies in the picture, in whole pixels inside it, and the pixels per point there: those of
+    /// the monitor that has most of it.
+    pub fn pixels_of(&self, r: &Rect) -> (Rect, f64) {
+        let on = |p: &Part| {
+            let i = p.frame.intersection(r);
+            if i.is_empty() { 0.0 } else { i.w * i.h }
+        };
+        let most = self.parts.iter().reduce(|p, q| if on(q) > on(p) { q } else { p });
+        let Some(p) = most else { return (*r, 1.0) };
+        let px = SelectionMath::pixel_rect(&r.offset(-p.frame.x, -p.frame.y), p.scale).offset(p.pixels.x, p.pixels.y);
+        let (w, h) = self.image.dimensions();
+        (px.intersection(&Rect::new(0.0, 0.0, w.into(), h.into())), p.scale)
+    }
 }
 
 /// The picture of every monitor.
-pub fn split(shot: &Shot, monitors: Vec<(gdk::Monitor, Rect)>) -> Vec<Frozen> {
-    monitors
-        .into_iter()
-        .filter_map(|(monitor, frame)| {
-            let px = pixels_of(&frame, &shot.union, shot.scale, shot.image.dimensions());
-            let image = super::export::crop(&shot.image, &px)?;
-            Some(Frozen { monitor, frame, image: Arc::new(image), scale: shot.scale })
+pub fn split(shot: &Shot) -> Vec<Frozen> {
+    shot.parts
+        .iter()
+        .filter_map(|p| {
+            let image = super::export::crop(&shot.image, &shot.pixels_of(&p.frame).0)?;
+            Some(Frozen { monitor: p.monitor.clone(), frame: p.frame, image: Arc::new(image), scale: p.scale })
         })
         .collect()
 }
 
 /// A full screenshot of all monitors, without asking (Ubuntu asks once the first time).
 pub async fn grab_screen() -> Result<Shot, GrabError> {
-    let frames: Vec<Rect> = monitors().into_iter().map(|(_, f)| f).collect();
-    let union = union(&frames).ok_or_else(|| GrabError::Failed("No screen found.".into()))?;
     if let Some(image) = shell_screenshot().await {
-        let scale = scale(image.width(), &union);
-        return Ok(Shot { image, union, scale });
+        return Shot::new(image);
     }
     match screenshot_permission().as_deref() {
         Some("yes") => {}
@@ -106,9 +120,7 @@ pub async fn grab_screen() -> Result<Shot, GrabError> {
         _ => ask_permission().await?,
     }
     let path = portal_screenshot(false).await?;
-    let image = load(path).await.map_err(GrabError::Failed)?;
-    let scale = scale(image.width(), &union);
-    Ok(Shot { image, union, scale })
+    Shot::new(load(path).await.map_err(GrabError::Failed)?)
 }
 
 /// The screen taken by the helper inside GNOME Shell. None without the helper; then the portal takes it.
@@ -288,19 +300,6 @@ pub fn is_disposable(path: &Path, dirs: &[PathBuf]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scale_and_crop_follow_the_union_of_monitors() {
-        let frames = [Rect::new(0.0, 0.0, 1920.0, 1080.0), Rect::new(1920.0, 0.0, 1280.0, 720.0)];
-        let u = union(&frames).expect("union");
-        assert_eq!(u, Rect::new(0.0, 0.0, 3200.0, 1080.0));
-        assert_eq!(scale(6400, &u), 2.0);
-        assert_eq!(pixels_of(&frames[1], &u, 2.0, (6400, 2160)), Rect::new(3840.0, 0.0, 2560.0, 1440.0));
-        let left = Rect::new(-1280.0, 200.0, 1280.0, 720.0);
-        let u2 = union(&[frames[0], left]).expect("union");
-        assert_eq!(pixels_of(&frames[0], &u2, 1.0, (3200, 1080)), Rect::new(1280.0, 0.0, 1920.0, 1080.0));
-        assert_eq!(pixels_of(&Rect::new(3000.0, 0.0, 400.0, 100.0), &u, 1.0, (3200, 1080)).w, 200.0, "kept inside");
-    }
 
     #[test]
     fn only_files_in_scratch_folders_are_removed() {

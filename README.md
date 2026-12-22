@@ -3,84 +3,100 @@
   <img src="docs/readme/title-light.webp" alt="Capio. Screenshots, screencasts and GIFs on your Mac and on Ubuntu." width="100%">
 </picture>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/take-dark.webp">
-  <img src="docs/readme/take-light.webp" alt="One take: Control Command 2, an area of an invoice is selected, a box, a number, an arrow, a note and a blur are drawn, Return saves, and a link from the own server is copied." width="100%">
-</picture>
+<img src="docs/readme/choose.webp" alt="Capio on a Mac: an area of a shop page is selected, with an arrow, a box and a note drawn on it, and the bar with tools, Screenshot, Full page, Video and GIF under it" width="100%">
 
 <p align="center">
-  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 0.9.6</b></a> for Mac and Ubuntu
+  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 1.0.0</b></a> for Mac and Ubuntu
   &nbsp;·&nbsp; <a href="#install">Install</a>
-  &nbsp;·&nbsp; <a href="#connect-it-to-amfora">Connect to Amfora</a>
   &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a>
+  &nbsp;·&nbsp; <a href="#connect-it-to-amfora">Connect to Amfora</a>
   &nbsp;·&nbsp; <a href="#build">Build</a>
 </p>
 
 <br>
 
-### Draw before you save
+### One bar for everything
 
-Arrow, box, pen, text, highlight, numbers and blur, in five colours. Return saves the picture to `~/Capio` and puts it on your clipboard, with the text inside it made searchable.
+Select an area and the bar appears under it: the drawing tools, then Screenshot, Full page, Video or GIF, then one button. Return does what the button says. The picture flies to a card in the corner, is saved in `~/Capio` and is on your clipboard.
 
-<img src="docs/readme/closeup-draw.webp" alt="The drawing tools above a selected area of an invoice, with a box, a number, an arrow, a note and a blurred client name" width="100%">
+<img src="docs/readme/card.webp" alt="The card in the corner after a screenshot: the picture with its size and the word Copied, and buttons for a link, drawing, pinning and deleting" width="100%">
 
-### Record the call, both sides
+### Every tool its own colour
 
-Your microphone and the computer sound, from all apps or one, so a call in Meet, Slack or Teams has both sides. Your webcam sits in a bubble in the corner, and the bar shows the time, the size so far and both levels. Before it starts you see what a minute costs, then a countdown.
+Arrow, box, pen, text, highlight, numbers and blur. Pick one of five colours or mix your own, by eye or by code. The arrow stays indigo while your text is red, and Capio remembers it.
 
-<img src="docs/readme/closeup-record.webp" alt="A call being recorded: red frame, webcam bubble, and the recording bar with 12:48, 201 MB, microphone and computer sound levels, pause, scissors and Stop" width="100%">
+<img src="docs/readme/colours.webp" alt="The colour panel above the bar: a tab for every tool, five colours, a field to mix one, a strip with all hues and the code of the colour" width="100%">
+
+### The whole page, not only the screen
+
+Full page scrolls for you and puts the parts together into one long picture. Stop when you have enough, or let it run to the end. A bar that stays at the top of the page is in the picture once.
+
+<img src="docs/readme/full-page.webp" alt="A shop page being captured from top to bottom: the page scrolls, the long picture grows next to it, with Cancel and Stop here" width="100%">
+
+### Record with your face in the corner
+
+Microphone, computer sound from all apps or one, and your webcam as a circle, a wide or a tall shape. Make it smaller or bigger, drag it to another corner. On the Mac it can blur the room behind you. While you record the bar shrinks to the time and comes back when you move to it.
+
+<img src="docs/readme/record.webp" alt="Ready to record: the webcam in a circle with its own buttons, chips for microphone, computer sound, camera and countdown, and a red Record button" width="100%">
 
 ### Cut it right after
 
-The scissors in the recording bar open Trim Video. Drag the ends and save. Nothing is encoded again, so a long recording is cut at once. Edit Image does the same for an older screenshot.
+Stop, and the film strip is where the bar was. Drag the ends, play it, save. Nothing is encoded again, so a long recording is cut at once.
 
-<img src="docs/readme/closeup-trim.webp" alt="Trim Video: a strip of frames with yellow handles, 0:10 of 0:12 kept, 220 KB instead of 263 KB" width="100%">
+<img src="docs/readme/trim.webp" alt="The film strip after a recording: frames with the sound under them, two grips, the time that is left, and Save" width="100%">
 
 ### Everything you took, one click away
 
-The history sits under the icon in the menu bar, or in the top bar on Ubuntu. Search finds the text inside screenshots, every capture shows its size, and a public one shows how long its link lives.
+The overview comes down from the icon in the menu bar, or the top bar on Ubuntu. Search finds the text inside your screenshots. Every capture shows its size, and a public one how long its link lives.
 
-<img src="docs/readme/closeup-history.webp" alt="The history under the menu bar icon: search, filters, captures with their size, two of them public with 7 and 5 days left" width="100%">
+<img src="docs/readme/overview.webp" alt="The overview under the menu bar icon: search, All, Images, Videos and GIFs, and rows of captures by day" width="100%">
+
+### Your clipboard, with a memory
+
+Off until you turn it on. Then `⇧⌘V` shows what you copied: text, links, code, colours and pictures, with a large preview, search and pins. Passwords from a password manager are left out and nothing leaves your computer.
+
+<img src="docs/readme/clipboard.webp" alt="The clipboard: a list of copied texts and pictures on the left, a large preview on the right with Paste and Paste as plain text" width="100%">
+
+### Make it yours
+
+Light, dark or like your computer, four accent colours, and how dark the screen gets while you select.
+
+<img src="docs/readme/settings.webp" alt="Settings, Appearance: Light, Dark and Auto as small pictures, four colours, and Dim the screen" width="100%">
+
+### The same on Ubuntu
+
+The same bar, card, overview and settings on Ubuntu with GNOME, and every version comes out for both on the same day.
+
+<img src="docs/readme/ubuntu.webp" alt="Capio on Ubuntu: the same selection with an arrow, a green box and a note in red over a shop page in Firefox, and the same bar under it" width="100%">
 
 ## What is in the box
 
 - **Screenshots** as PNG or JPEG, at Retina or Normal size. Window screenshots with their shadow if you like.
-- **Screencasts** as MP4 at Original, 1080p or 720p and 30 or 60 frames a second, with the microphone and the camera you choose, webcam bubble, pause and a ring around mouse clicks.
-- **Computer sound** from all apps or one app. Microphone and computer sound end up in one sound track.
+- **Full pages**, scrolled by Capio, as one long picture.
+- **Screencasts** as MP4 at Original, 1080p or 720p and 30 or 60 frames a second, with the microphone and the camera you choose, pause and a ring around mouse clicks.
+- **Computer sound** from all apps or one app. Microphone and computer sound end up in one sound track, so a call has both sides.
 - **GIFs** at the width and the frames a second you choose.
-- **Clipboard history**, off until you turn it on: the text and pictures you copy in a list at the mouse, with
-  search and pins. Return pastes. Passwords from a password manager are left out and nothing leaves your computer.
+- **Text in pictures** is found by search, and copied with one click.
+- **Pin** a capture on top of everything while you work.
 - **Links from your own server**, made only when you ask, gone again after 7 days.
-- **Updates in the app.** Capio looks for a new version when it starts and once a day, shows what is new and asks
-  before it installs. A download is only installed when it carries Capio's own signature.
-- **Permissions at a glance** in Settings, General: a dot per permission and the button that fixes it.
-- **No account and no cloud of ours.** Capio talks to your computer, to the Amfora you name, and to GitHub for updates
-  (switch that off in Settings, General).
-
-## Every capture
-
-| Capture | Mac | Ubuntu | File | You choose |
-| --- | --- | --- | --- | --- |
-| Window | `⌃⌘1` | `Alt Super 1` | PNG or JPEG | the window shadow, on or off |
-| Area | `⌃⌘2` | `Alt Super 2` | PNG or JPEG | Retina or Normal; draw first |
-| Quick screenshot | `⌃⌘3` | `Alt Super 3` | PNG or JPEG | saved when you let go |
-| Screencast | `⌃⌘4` | `Alt Super 4` | MP4 | Original, 1080p or 720p; 30 or 60 fps; microphone, computer sound, webcam |
-| GIF | `⌃⌘5` | `Alt Super 5` | GIF | width and frames a second |
-
-Captures land in `~/Capio` and on your clipboard.
+- **Updates in the app.** Capio looks for a new version when it starts and once a day, shows what is new and asks before it installs. A download is only installed when it carries Capio's own signature.
+- **No account and no cloud of ours.** Capio talks to your computer, to the Amfora you name, and to GitHub for updates (switch that off in Settings).
 
 ## Shortcuts
 
 | Mac | Ubuntu | Action |
 | --- | --- | --- |
-| ⌃⌘1 | Alt Super 1 | Window screenshot: the window under the mouse |
-| ⌃⌘2 | Alt Super 2 | Select an area, draw, Return saves |
-| ⌃⌘3 | Alt Super 3 | Quick screenshot: drag and let go |
-| ⌃⌘4 | Alt Super 4 | Screencast |
-| ⌃⌘5 | Alt Super 5 | GIF |
-| ⇧⌘V | Alt Super V | Clipboard history, when it is on in Settings, Clipboard |
+| `⌃⌘1` | `Alt Super 1` | Window screenshot: the window under the mouse |
+| `⌃⌘2` | `Alt Super 2` | Select an area, draw, Return takes it |
+| `⌃⌘3` | `Alt Super 3` | Quick screenshot: drag and let go |
+| `⌃⌘4` | `Alt Super 4` | Video, again to stop |
+| `⌃⌘5` | `Alt Super 5` | GIF, again to stop |
+| `⌃⌘6` | `Alt Super 6` | Full page |
+| `⇧⌘V` | `Alt Super V` | Clipboard, when it is on in Settings, Clipboard |
 
-Super is the key with the Windows logo on most PC keyboards. All six can be changed in Settings, Shortcuts.
+With the bar open: `A` arrow, `R` box, `P` pen, `T` text, `H` highlight, `N` number, `B` blur, `C` colours, `1` to `5` a colour, `Tab` the next kind, arrows move the area, `Esc` goes back.
+
+Super is the key with the Windows logo on most PC keyboards. The shortcuts in the table can be changed in Settings, Shortcuts.
 
 ## Install
 
@@ -91,12 +107,13 @@ Super is the key with the Windows logo on most PC keyboards. All six can be chan
 2. Capio is signed with its own certificate, not through Apple. The first time, macOS refuses to open it: open
    System Settings, Privacy & Security, scroll down and choose **Open Anyway**.
 3. Allow **Screen Recording** when macOS asks (System Settings, Privacy & Security, Screen & System Audio
-   Recording). The microphone and the camera are only asked for when you turn them on.
+   Recording). The microphone and the camera are only asked for when you turn them on, and **Accessibility** only when
+   Capio may scroll a full page for you.
 
 Needs macOS 15 or later, on Apple silicon or Intel.
 
-From 0.7.0 on Capio updates itself: a window says a new version is out, **Install Update** downloads it, checks
-it and opens Capio again. Screen Recording stays allowed. Coming from 0.6, install 0.7.0 by hand one more time.
+Capio updates itself: a window says a new version is out, **Install update** downloads it, checks it and opens Capio
+again. Screen Recording stays allowed. Any version from 0.7.0 on updates straight to the newest one.
 
 ### Ubuntu
 
@@ -120,8 +137,8 @@ Capio works without Amfora: captures are saved and copied. For links you need an
 1. In Amfora open **Profile**, **API keys**, **New key** and choose **Full access**.
 2. In Capio open Settings, Sharing. Fill in the address of your Amfora and the key, then **Save and test**.
 
-The key is kept in your Keychain, on Ubuntu in your keyring. Turn on "Always create an external link" if every capture should get a link at
-once.
+The key is kept in your Keychain, on Ubuntu in your keyring. Turn on **Always make a link** if every
+capture should get a link at once.
 
 ## Build
 
@@ -129,7 +146,8 @@ On a Mac with Xcode: `./build.sh` runs the self test, builds a universal app (Ap
 icon, signs it and zips it to `build/`. Without a signing identity it signs ad hoc, and macOS then asks for Screen
 Recording again after every build; `Tools/make-signing-identity.sh` makes an own identity once, which `build.sh`
 picks up by itself. `./snapshot.sh` draws every screen to `build/shots/` off screen, without any permission
-(`CAPIO_SNAPSHOT_SCALE=2 ./snapshot.sh` for Retina size).
+(`CAPIO_SNAPSHOT_SCALE=2 ./snapshot.sh` for Retina size). `Capio --scenes <folder>` plays the pictures of this page on a
+real screen.
 
 On Ubuntu the app lives in `linux/`, in Rust with GTK 4 and GStreamer: `cargo test` and `cargo build --release`
 there. `linux/packaging/Dockerfile.build` lists the packages it builds with, and `linux/packaging/make-deb.sh`
@@ -142,7 +160,7 @@ Live upload check against an Amfora, with a full access key on stdin:
 
 - `Sources/CapioCore`: geometry, annotations and their rendering, history index, Amfora client, quality choices,
   updater, icon. No AppKit.
-- `Sources/Capio`: the app (overlay, action bar, recorder, toast, history, settings, updates, snapshot mode).
+- `Sources/Capio`: the app (selection, bar, recorder, card, overview, clipboard, settings, updates).
 - `Sources/capio-selftest`: assert based checks (`swift run capio-selftest`).
 - `linux/`: the Ubuntu app in Rust (capture, drawing, recording, history, Amfora, updates), with
   `linux/helper/` the GNOME Shell extension for the top bar icon and the shortcuts.

@@ -39,23 +39,30 @@ public struct CaptureRecord: Codable, Equatable, Identifiable, Sendable {
     public let ocrText: String?
     /// When the link was made; nil for links from before 0.5, which count from `createdAt`.
     public let uploadedAt: Date?
+    /// 1.0: the app the picture was taken of, by name and bundle identifier. Nil when that is not known.
+    public let app: String?
+    public let appID: String?
 
     /// A link lives a week; then the share and the file leave Amfora and the capture stays on this Mac only.
     public static let linkLifetime: TimeInterval = 7 * 86_400
 
     public init(id: UUID = UUID(), fileName: String, kind: CaptureKind, createdAt: Date, bytes: Int64,
                 pixelWidth: Int, pixelHeight: Int, duration: Double? = nil, link: String? = nil,
-                amforaFileId: String? = nil, amforaShareId: String? = nil, ocrText: String? = nil, uploadedAt: Date? = nil) {
+                amforaFileId: String? = nil, amforaShareId: String? = nil, ocrText: String? = nil, uploadedAt: Date? = nil,
+                app: String? = nil, appID: String? = nil) {
         self.id = id; self.fileName = fileName; self.kind = kind; self.createdAt = createdAt; self.bytes = bytes
         self.pixelWidth = pixelWidth; self.pixelHeight = pixelHeight; self.duration = duration; self.link = link
         self.amforaFileId = amforaFileId; self.amforaShareId = amforaShareId; self.ocrText = ocrText
-        self.uploadedAt = uploadedAt
+        self.uploadedAt = uploadedAt; self.app = app; self.appID = appID
     }
+
+    /// Taller than any screen: a full page, shown and opened as a long picture.
+    public var isLong: Bool { kind == .screenshot && pixelWidth > 0 && Double(pixelHeight) / Double(pixelWidth) > 2.2 }
 
     public func uploaded(link: String, fileId: String, shareId: String, at date: Date = Date()) -> CaptureRecord {
         CaptureRecord(id: id, fileName: fileName, kind: kind, createdAt: createdAt, bytes: bytes,
                       pixelWidth: pixelWidth, pixelHeight: pixelHeight, duration: duration, link: link,
-                      amforaFileId: fileId, amforaShareId: shareId, ocrText: ocrText, uploadedAt: date)
+                      amforaFileId: fileId, amforaShareId: shareId, ocrText: ocrText, uploadedAt: date, app: app, appID: appID)
     }
 
     /// A link from before 0.5 has no upload time; it gets its own week from `now` instead of vanishing at once.
@@ -63,7 +70,7 @@ public struct CaptureRecord: Codable, Equatable, Identifiable, Sendable {
         guard link != nil, uploadedAt == nil else { return self }
         return CaptureRecord(id: id, fileName: fileName, kind: kind, createdAt: createdAt, bytes: bytes,
                              pixelWidth: pixelWidth, pixelHeight: pixelHeight, duration: duration, link: link,
-                             amforaFileId: amforaFileId, amforaShareId: amforaShareId, ocrText: ocrText, uploadedAt: now)
+                             amforaFileId: amforaFileId, amforaShareId: amforaShareId, ocrText: ocrText, uploadedAt: now, app: app, appID: appID)
     }
 
     /// Whether the link belongs to the Amfora at `base` (the address in Settings may have changed since).
@@ -91,20 +98,20 @@ public struct CaptureRecord: Codable, Equatable, Identifiable, Sendable {
 
     public func withoutUpload() -> CaptureRecord {
         CaptureRecord(id: id, fileName: fileName, kind: kind, createdAt: createdAt, bytes: bytes,
-                      pixelWidth: pixelWidth, pixelHeight: pixelHeight, duration: duration, ocrText: ocrText)
+                      pixelWidth: pixelWidth, pixelHeight: pixelHeight, duration: duration, ocrText: ocrText, app: app, appID: appID)
     }
 
     /// The same capture after Trim Video: new size and length, the link (to the old video) left as it was.
     public func trimmed(bytes newBytes: Int64, duration newDuration: Double) -> CaptureRecord {
         CaptureRecord(id: id, fileName: fileName, kind: kind, createdAt: createdAt, bytes: newBytes,
                       pixelWidth: pixelWidth, pixelHeight: pixelHeight, duration: newDuration, link: link,
-                      amforaFileId: amforaFileId, amforaShareId: amforaShareId, ocrText: ocrText, uploadedAt: uploadedAt)
+                      amforaFileId: amforaFileId, amforaShareId: amforaShareId, ocrText: ocrText, uploadedAt: uploadedAt, app: app, appID: appID)
     }
 
     public func with(ocrText text: String) -> CaptureRecord {
         CaptureRecord(id: id, fileName: fileName, kind: kind, createdAt: createdAt, bytes: bytes,
                       pixelWidth: pixelWidth, pixelHeight: pixelHeight, duration: duration, link: link,
-                      amforaFileId: amforaFileId, amforaShareId: amforaShareId, ocrText: text, uploadedAt: uploadedAt)
+                      amforaFileId: amforaFileId, amforaShareId: amforaShareId, ocrText: text, uploadedAt: uploadedAt, app: app, appID: appID)
     }
 }
 
@@ -192,14 +199,14 @@ public final class HistoryStore {
         records.filter { $0.linkExpired(now: now) }
     }
 
-    /// Filter by kind, by having a public link, and a free text query over the name, the link and the recognised text.
+    /// Filter by kind, by having a public link, and a free text query over the name, the app, the link and the recognised text.
     public static func filter(_ records: [CaptureRecord], kind: CaptureKind?, query: String, publicOnly: Bool = false) -> [CaptureRecord] {
         let q = query.trimmingCharacters(in: .whitespaces)
         return records.filter { r in
             guard kind == nil || r.kind == kind else { return false }
             guard !publicOnly || r.link != nil else { return false }
             guard !q.isEmpty else { return true }
-            let hay = [r.fileName, r.link ?? "", r.ocrText ?? ""].joined(separator: "\n")
+            let hay = [r.fileName, r.app ?? "", r.link ?? "", r.ocrText ?? ""].joined(separator: "\n")
             return hay.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil
         }
     }

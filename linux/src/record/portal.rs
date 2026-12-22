@@ -1,7 +1,7 @@
 //! The screen cast portal: Ubuntu asks once which screens Capio may record, and remembers it (restore token).
 //! A recording takes the stream of the monitor the area is on.
 use crate::prefs;
-use crate::ui::toast;
+use crate::ui::{desk, toast};
 use gtk::gdk;
 use gtk::prelude::*;
 use ashpd::desktop::PersistMode;
@@ -12,8 +12,6 @@ use std::os::fd::{AsRawFd, OwnedFd};
 /// A running screen cast: the PipeWire remote and the node of the monitor. Close it when the recording is done.
 pub struct Cast {
     pub node: u32,
-    /// The monitor's size in logical pixels, as the portal says (None when it does not).
-    pub size: Option<(i32, i32)>,
     fd: OwnedFd,
     _proxy: Screencast,
     session: Session<Screencast>,
@@ -35,8 +33,11 @@ impl Cast {
     }
 }
 
-/// Where a monitor is, in global logical pixels: x, y, width, height.
-pub type Spot = (i32, i32, i32, i32);
+/// Where a monitor begins, as Ubuntu says it of its stream too.
+fn begins(monitor: &gdk::Monitor) -> (i32, i32) {
+    let g = desk::frame(monitor);
+    (g.x(), g.y())
+}
 
 enum Outcome {
     Found(Cast),
@@ -50,7 +51,7 @@ const ASKS: u32 = 2;
 /// Opens a screen cast of `monitor`. None when the user or the portal said no (said on stderr or in a notice).
 /// With more than one screen, Ubuntu's window lists them all: Capio says beforehand which one holds the area.
 pub async fn open(monitor: &gdk::Monitor) -> Option<Cast> {
-    let spot = super::windows::monitor_spot(monitor);
+    let spot = begins(monitor);
     if let Some(token) = prefs::get().screencast_token {
         match attempt(spot, Some(&token)).await {
             Ok(Outcome::Found(cast)) => return Some(cast),
@@ -82,7 +83,7 @@ fn quiet(e: ashpd::Error) -> Option<Cast> {
     None
 }
 
-async fn attempt(spot: Spot, token: Option<&str>) -> ashpd::Result<Outcome> {
+async fn attempt(spot: (i32, i32), token: Option<&str>) -> ashpd::Result<Outcome> {
     let proxy = Screencast::new().await?;
     let session = proxy.create_session(Default::default()).await?;
     let options = SelectSourcesOptions::default()
@@ -103,9 +104,9 @@ async fn attempt(spot: Spot, token: Option<&str>) -> ashpd::Result<Outcome> {
         let new = new.to_string();
         prefs::set(|p| p.screencast_token = Some(new));
     }
-    let (node, size) = (stream.pipe_wire_node_id(), stream.size());
+    let node = stream.pipe_wire_node_id();
     let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await?;
-    Ok(Outcome::Found(Cast { node, size, fd, _proxy: proxy, session }))
+    Ok(Outcome::Found(Cast { node, fd, _proxy: proxy, session }))
 }
 
 /// "Choose “AOC 34"” …" for the monitor with the area; None with one screen (Ubuntu then shows only that one).
@@ -116,7 +117,7 @@ fn choose_hint(monitor: &gdk::Monitor) -> Option<String> {
     }
     // Limit: Ubuntu's own list order is not documented; left to right, then top to bottom, matches it on one row.
     let mut screens: Vec<((i32, i32), String, bool)> =
-        all.iter().map(|m| ((m.geometry().x(), m.geometry().y()), monitor_name(m), m == monitor)).collect();
+        all.iter().map(|m| (begins(m), monitor_name(m), m == monitor)).collect();
     screens.sort_by_key(|s| s.0);
     let names: Vec<String> = screens.iter().map(|s| s.1.clone()).collect();
     let index = screens.iter().position(|s| s.2)?;
@@ -144,9 +145,8 @@ fn screen_label(names: &[String], index: usize) -> String {
 }
 
 /// The stream of the monitor at `spot`: by position, or the only stream when the portal gives no positions.
-fn pick(streams: &[Stream], spot: Spot) -> Option<&Stream> {
-    let at = |s: &&Stream| s.position() == Some((spot.0, spot.1));
-    if let Some(s) = streams.iter().find(at) {
+fn pick(streams: &[Stream], spot: (i32, i32)) -> Option<&Stream> {
+    if let Some(s) = streams.iter().find(|s| s.position() == Some(spot)) {
         return Some(s);
     }
     match streams {

@@ -1,39 +1,48 @@
 import AppKit
 import Carbon.HIToolbox
 import CapioCore
+import Combine
 import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let library = Library()
-    private lazy var capture = CaptureController(library: library) { [weak self] in self?.showSettings() }
+    /// Read once no other Capio runs: that one may still write to the history.
+    private lazy var library = Library()
+    private lazy var capture = CaptureController(library: library)
     private var statusItem: NSStatusItem!
-    private let popover = NSPopover()
-    private var settingsWindow: NSWindow?
-    private var settingsTabs: NSTabViewController?
+    private var menuIcon: MenuBarIcon?
+    private lazy var shelf = Shelf(library: library, actions: shelfActions())
+    private var updateWaits: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if Snapshot.runIfAsked() || RecordCheck.runIfAsked() || ClipboardCheck.runIfAsked() { return }
+        if Snapshot.runIfAsked() || Scenes.runIfAsked() || RecordCheck.runIfAsked() || PageCheck.runIfAsked() || ClipboardCheck.runIfAsked() { return }
+        Task {
+            await Self.quitOthers()
+            start()
+        }
+    }
+
+    private func start() {
         Prefs.migrate()
         NSApp.mainMenu = Self.editMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = statusItem.button {
-            button.image = Theme.menuBarIcon
+            menuIcon = MenuBarIcon(button: button)
             button.setAccessibilityLabel("Capio")
             button.target = self
             button.action = #selector(statusClicked)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-        popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: HistoryView(library: library, actions: historyActions()))
+        shelf.onOpen = { [weak self] on in self?.statusItem.button?.highlight(on) }
+        ClearWindow.icon = { [weak self] in self?.statusItem.button?.window?.frame }
+        updateWaits = UpdateController.shared.$waiting.sink { [weak self] in self?.menuIcon?.hasUpdate = $0 != nil }
 
         HotKeys.shared.onPress = { [weak self] action in self?.run(action) }
         HotKeys.shared.apply(Prefs.shortcuts)
         ClipboardKeeper.shared.apply()
         capture.onRecordingTick = { [weak self] time in self?.showRecording(time) }
 
-        Toast.shared.onDeleteUpload = { [weak self] r in self?.library.deleteUpload(r) }
-        Toast.shared.onDelete = { [weak self] r in self?.library.delete(r) }
+        Toast.shared.actions = cardActions()
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.library.removeExpiredLinks() }
         }
@@ -44,14 +53,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try? await Task.sleep(nanoseconds: 3_600 * 1_000_000_000)
             }
         }
-        Toast.shared.onShowInFinder = { [weak self] r in self?.reveal(r) }
-        UpdateController.shared.isBusy = { [weak self] in self?.capture.isBusy ?? false }
+        UpdateController.shared.isBusy = { [weak self] in
+            self.map { $0.capture.isBusy || $0.library.isBusy || Look.current?.model.hasUnsaved == true } ?? false
+        }
+        RecordingPreview.isFree = { [weak self] in self?.capture.isBusy == false }
         UpdateController.shared.start()
 
-        if !UserDefaults.standard.bool(forKey: "welcomed") {
-            UserDefaults.standard.set(true, forKey: "welcomed")
+        if !Prefs.defaults.bool(forKey: "welcomed") {
+            Prefs.defaults.set(true, forKey: "welcomed")
             Toast.shared.showInfo("Capio is in your menu bar", detail: "Press ⌃⌘2 and drag to capture an area. Captures stay on this Mac; right click one in the menu for a link.")
         }
+    }
+
+    /// Put over a Capio that still runs, there would be two, and both answer every shortcut. The one that was there first
+    /// goes, and this one waits for it: it may be saving a recording, or ask about marks that are not saved.
+    private static func quitOthers() async {
+        guard let id = Bundle.main.bundleIdentifier else { return }
+        let me = NSRunningApplication.current
+        func isOlder(_ app: NSRunningApplication) -> Bool {
+            let (its, mine) = (app.launchDate ?? .distantPast, me.launchDate ?? .distantPast)
+            return its == mine ? app.processIdentifier < me.processIdentifier : its < mine
+        }
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter { $0 != me && isOlder($0) }
+        for turn in 0..<Int((savingTakes + 2 * serverTakes) * 10) {
+            let alive = others.filter { kill($0.processIdentifier, 0) == 0 }
+            guard !alive.isEmpty else { return }
+            if turn % 30 == 0 { alive.forEach { $0.terminate() } } // again: it stays when it had something to ask
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        // Two that write the same history lose captures of each other.
+        log.error("another Capio does not quit")
+        let alert = NSAlert()
+        alert.messageText = "Another Capio is still open"
+        alert.informativeText = "Quit that one first, then open Capio again."
+        NSApp.activate()
+        alert.runModal()
+        exit(0)
+    }
+
+    private var isQuitting = false
+    /// Never kept from quitting for longer than this, in seconds: for what is being saved, and for a link that goes offline.
+    private static let savingTakes = 300.0, serverTakes = 10.0
+
+    /// First what would be lost: marks that are not saved are asked about, and a recording is saved, all of it.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isQuitting else { return .terminateLater }
+        guard Look.leave() else { return .terminateCancel }
+        capture.finishForQuit()
+        shelf.model.flush() // a delete that still offers Undo is done now
+        let start = Date()
+        func waits() -> Bool {
+            let time = Date().timeIntervalSince(start)
+            return ((capture.isSaving || library.isSaving) && time < Self.savingTakes) || (library.isDeleting && time < Self.serverTakes)
+        }
+        guard waits() else { return .terminateNow }
+        isQuitting = true
+        Task {
+            while waits() { try? await Task.sleep(for: .milliseconds(100)) }
+            capture.rescueUnfinished()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -87,7 +149,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !capture.isBusy || capture.isRecording { ClipboardKeeper.shared.togglePanel() }
             return
         }
-        popover.performClose(nil)
+        // Marks that are not saved come first: the large view asks what to do with them.
+        guard Look.leave() else { return }
+        shelf.close()
         if !capture.isRecording { Toast.shared.hide() }
         switch action {
         case .area: capture.start(mode: .capture)
@@ -95,6 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .window: capture.captureWindow()
         case .screencast: capture.start(mode: .screencast)
         case .gif: capture.start(mode: .gif)
+        case .fullPage: capture.start(mode: .fullPage)
         case .clipboard: break
         }
     }
@@ -111,7 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.toolTip = "Click to stop recording"
         } else {
             button.attributedTitle = NSAttributedString()
-            button.image = Theme.menuBarIcon
+            menuIcon?.rest()
             button.toolTip = nil
             statusItem.length = NSStatusItem.squareLength
         }
@@ -145,14 +210,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             statusItem.menu = nil
             return
         }
-        if popover.isShown {
-            popover.performClose(nil)
-        } else if let button = statusItem.button {
-            NSApp.activate()
-            // The folder may have changed while the popover was closed (Finder, Terminal): look again.
-            library.objectWillChange.send()
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        }
+        guard let button = statusItem.button, let window = button.window, let screen = window.screen ?? NSScreen.main else { return }
+        shelf.toggle(from: window.convertToScreen(button.convert(button.bounds, to: nil)), on: screen)
     }
 
     @objc private func menuRun(_ item: NSMenuItem) {
@@ -169,17 +228,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuSettings() { showSettings() }
     @objc private func menuUpdates() { UpdateController.shared.checkNow() }
 
-    /// Opens the settings, on `tab` when the caller needs a specific pane.
+    /// Opens the settings, on `tab` when the caller needs a specific page.
     func showSettings(_ tab: SettingsTab? = nil) {
-        popover.performClose(nil)
-        if settingsWindow == nil {
-            // First time without a key: start on Sharing, since that is what is missing. Later the tab stays where it was left.
-            (settingsWindow, settingsTabs) = SettingsWindow.make(initial: tab ?? (Keychain.read() == nil ? .sharing : .general))
-        } else if let tab {
-            settingsTabs?.selectedTabViewItemIndex = tab.rawValue
-        }
-        NSApp.activate()
-        settingsWindow?.makeKeyAndOrderFront(nil)
+        guard Look.leave() else { return }
+        shelf.close()
+        SettingsWindow.show(tab)
     }
 
     private func openFolder() {
@@ -191,40 +244,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.activateFileViewerSelecting([library.url(for: r)])
     }
 
-    private func historyActions() -> HistoryActions {
-        HistoryActions(
-            open: { [weak self] r in if let u = self?.library.url(for: r) { NSWorkspace.shared.open(u) } },
-            reveal: { [weak self] r in self?.reveal(r) },
-            copyFile: { [weak self] r in if let u = self?.library.url(for: r) { Clipboard.copyFile(u) } },
-            copyLink: { r in if let l = r.link { Clipboard.copyText(l) } },
-            openLink: { r in if let l = r.link, let u = URL(string: l) { NSWorkspace.shared.open(u) } },
-            upload: { [weak self] r in
+    /// The buttons of the card with the newest capture.
+    private func cardActions() -> Toast.Actions {
+        Toast.Actions(
+            link: { [weak self] r in
                 guard let self else { return }
-                if Prefs.amfora == nil { self.showSettings(.sharing); return }
-                // The overview sits above the notification; close it so "Link copied" is not hidden behind it.
-                self.popover.performClose(nil)
-                self.library.upload(r, thumbnail: NSImage(contentsOf: self.library.url(for: r)))
+                if Prefs.amfora == nil { Toast.shared.hide(); self.showSettings(.sharing); return }
+                self.library.upload(r, thumbnail: Toast.shared.thumbnail)
             },
-            pin: { [weak self] r in
-                guard let self, let src = CGImageSourceCreateWithURL(self.library.url(for: r) as CFURL, nil),
-                      let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return }
-                PinWindow.show(cg, scale: Exporter.scale(of: src) ?? NSScreen.main?.backingScaleFactor ?? 2)
+            edit: { [weak self] r in
+                guard let self else { return }
+                if r.kind == .screencast { TrimWindow.open(r, library: self.library); return }
+                // The picture grows out of the card. The card is gone by the time it goes back.
+                var place: CGRect? = Toast.shared.pictureRect
+                _ = Look.open(r, library: self.library, home: LookHome(place: { defer { place = nil }; return place }, delete: { self.library.delete($0) }))
             },
-            copyText: { r in if let t = r.ocrText, !t.isEmpty { Clipboard.copyText(t) } },
+            pin: { [weak self] r, place in
+                guard let self else { return }
+                PinWindow.show(self.library.url(for: r), kind: r.kind, from: place)
+            },
             delete: { [weak self] r in self?.library.delete(r) },
-            deleteUpload: { [weak self] r in self?.library.deleteUpload(r) },
-            openFolder: { [weak self] in self?.openFolder() },
-            settings: { [weak self] in self?.showSettings() },
-            editImage: { [weak self] r in
-                guard let self else { return }
-                self.popover.performClose(nil)
-                EditImageWindow.open(r, library: self.library)
-            },
-            trimVideo: { [weak self] r in
-                guard let self else { return }
-                self.popover.performClose(nil)
-                TrimWindow.open(r, library: self.library, afterRecording: false)
-            }
+            deleteLink: { [weak self] r in self?.library.deleteUpload(r) },
+            reveal: { [weak self] r in self?.reveal(r) }
         )
+    }
+
+    private func shelfActions() -> ShelfActions {
+        var a = ShelfActions()
+        a.open = { [weak self] r in if let u = self?.library.url(for: r) { NSWorkspace.shared.open(u) } }
+        a.reveal = { [weak self] r in self?.reveal(r) }
+        a.copy = { [weak self] r in self?.copy(r) }
+        a.copyFile = { [weak self] r in if let u = self?.library.url(for: r) { Clipboard.copyFile(u) } }
+        a.copyLink = { r in if let l = r.link { Clipboard.copyText(l) } }
+        a.openLink = { r in if let l = r.link, let u = URL(string: l) { NSWorkspace.shared.open(u) } }
+        a.upload = { [weak self] r in
+            guard let self else { return }
+            if Prefs.amfora == nil { self.showSettings(.sharing); return }
+            // The notice comes at the top right, where the overview is; close it so "Link copied" can be seen.
+            self.shelf.close()
+            self.library.upload(r, thumbnail: NSImage(contentsOf: self.library.url(for: r)))
+        }
+        a.pin = { [weak self] r in
+            guard let self else { return }
+            PinWindow.show(self.library.url(for: r), kind: r.kind)
+        }
+        a.copyText = { r in if let t = r.ocrText, !t.isEmpty { Clipboard.copyText(t) } }
+        a.deleteUpload = { [weak self] r in self?.library.deleteUpload(r) }
+        a.trim = { [weak self] r in
+            guard let self else { return }
+            self.shelf.close()
+            TrimWindow.open(r, library: self.library)
+        }
+        a.start = { [weak self] action in self?.run(action) }
+        a.openFolder = { [weak self] in self?.openFolder() }
+        a.settings = { [weak self] in self?.showSettings() }
+        a.update = { [weak self] in
+            self?.shelf.close()
+            UpdateController.shared.checkNow()
+        }
+        return a
+    }
+
+    /// A picture as a picture, the way it was put on the clipboard when it was made; a recording as its file.
+    private func copy(_ r: CaptureRecord) {
+        let url = library.url(for: r)
+        guard r.kind == .screenshot, let data = try? Data(contentsOf: url), let image = NSImage(data: data) else { Clipboard.copyFile(url); return }
+        Clipboard.copyImage(data: data, format: url.pathExtension.lowercased() == "png" ? .png : .jpegHigh, image: image)
     }
 }

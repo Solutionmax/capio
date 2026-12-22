@@ -5,7 +5,7 @@ import Foundation
 public enum Tool: String, CaseIterable, Codable, Sendable {
     case arrow, rectangle, pen, text, highlight, number, obfuscate
 
-    /// Single letter shortcut, as in the tool menu.
+    /// Single letter shortcut, as in the tool tip.
     public var key: String {
         switch self {
         case .arrow: return "a"
@@ -14,26 +14,27 @@ public enum Tool: String, CaseIterable, Codable, Sendable {
         case .text: return "t"
         case .highlight: return "h"
         case .number: return "n"
-        case .obfuscate: return "o"
+        case .obfuscate: return "b"
         }
     }
 
-    public var title: String { rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
+    public var title: String { self == .obfuscate ? "Blur" : rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
 
-    /// SF Symbol for menus and the draw button.
+    /// SF Symbol for the tool buttons.
     public var symbol: String {
         switch self {
         case .arrow: return "arrow.up.right"
         case .rectangle: return "rectangle"
         case .pen: return "scribble"
-        case .text: return "textformat"
+        case .text: return "character"
         case .highlight: return "highlighter"
         case .number: return "1.circle"
-        case .obfuscate: return "eye.slash"
+        case .obfuscate: return "drop"
         }
     }
 
-    public static func forKey(_ k: String) -> Tool? { allCases.first { $0.key == k.lowercased() } }
+    /// O is what blur was called before 1.0 (obfuscate); it keeps working.
+    public static func forKey(_ k: String) -> Tool? { k.lowercased() == "o" ? .obfuscate : allCases.first { $0.key == k.lowercased() } }
 }
 
 public struct RGBA: Equatable, Codable, Sendable {
@@ -50,6 +51,8 @@ public struct RGBA: Equatable, Codable, Sendable {
     public func with(alpha: CGFloat) -> RGBA { RGBA(r: r, g: g, b: b, a: alpha) }
     /// Perceived brightness, 0 to 1.
     public var luminance: CGFloat { 0.299 * r + 0.587 * g + 0.114 * b }
+    /// So light that white next to it can not be read: such a mark gets dark around it.
+    public var isPale: Bool { luminance > 0.647 }
     public var cgColor: CGColor { CGColor(srgbRed: r, green: g, blue: b, alpha: a) }
 }
 
@@ -62,7 +65,7 @@ public enum Palette {
     public static let all: [(name: String, color: RGBA)] = [
         ("Indigo", indigo), ("Red", red), ("Yellow", yellow), ("Green", green), ("Pink", pink),
     ]
-    static let outline = RGBA(hex: 0x17181B)
+    public static let outline = RGBA(hex: 0x17181B)
 }
 
 /// One mark on a capture, in view points (top left origin).
@@ -82,6 +85,10 @@ public struct Annotation {
     }
 
     public func with(points: [CGPoint]) -> Annotation {
+        Annotation(tool: tool, color: color, points: points, text: text, number: number, image: image)
+    }
+
+    public func with(color: RGBA) -> Annotation {
         Annotation(tool: tool, color: color, points: points, text: text, number: number, image: image)
     }
 
@@ -112,9 +119,15 @@ public struct Annotation {
 /// Draws annotations into a context whose user space is view points with a top left origin.
 /// The live overlay and the exported PNG both go through here, so what you see is what you get.
 public enum AnnotationRenderer {
-    public static let lineWidth: CGFloat = 4
-    public static let textSize: CGFloat = 22
-    public static let numberRadius: CGFloat = 13
+    public static let lineWidth: CGFloat = 5
+    /// The white around a line, seen as half of what is left on both sides.
+    public static let edgeWidth: CGFloat = 10
+    public static let textSize: CGFloat = 20
+    public static let numberRadius: CGFloat = 15
+    /// Around the text of a text mark.
+    public static let tagPadding: CGFloat = 11
+    public static let tagHeight: CGFloat = 32
+    public static let tagRadius: CGFloat = 12
 
     public static func draw(_ list: [Annotation], in ctx: CGContext) {
         list.forEach { draw($0, in: ctx) }
@@ -127,34 +140,17 @@ public enum AnnotationRenderer {
         case .highlight:
             ctx.setBlendMode(.multiply)
             ctx.setFillColor(a.color.with(alpha: 0.45).cgColor)
-            ctx.fill(a.rect)
+            ctx.addPath(rounded(a.rect, 3))
+            ctx.fillPath()
         case .obfuscate:
             drawPatch(a, in: ctx)
         case .rectangle:
-            shadow(ctx)
-            ctx.setStrokeColor(a.color.cgColor)
-            ctx.setLineWidth(lineWidth)
-            ctx.addPath(CGPath(roundedRect: a.rect, cornerWidth: 4, cornerHeight: 4, transform: nil))
-            ctx.strokePath()
+            line(rounded(a.rect, 7), a.color, in: ctx)
         case .arrow:
             guard let p = a.points.first, let q = a.points.last else { return }
-            shadow(ctx)
-            ctx.addPath(arrowPath(from: p, to: q))
-            ctx.setFillColor(a.color.cgColor)
-            ctx.setStrokeColor(CGColor(gray: 1, alpha: 1))
-            ctx.setLineWidth(1.5)
-            ctx.setLineJoin(.round)
-            ctx.drawPath(using: .fillStroke)
+            line(arrowPath(from: p, to: q), a.color, in: ctx)
         case .pen:
-            guard let first = a.points.first else { return }
-            shadow(ctx)
-            ctx.move(to: first)
-            a.points.dropFirst().forEach { ctx.addLine(to: $0) }
-            ctx.setStrokeColor(a.color.cgColor)
-            ctx.setLineWidth(lineWidth)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.strokePath()
+            line(penPath(a.points), a.color, in: ctx)
         case .number:
             guard let c = a.points.first else { return }
             drawNumber(a.number, at: c, color: a.color, in: ctx)
@@ -164,37 +160,73 @@ public enum AnnotationRenderer {
         }
     }
 
-    /// A tapered arrow pointing from `p` to `q`: thin tail, solid head.
+    /// A line in its colour with a white edge (a dark one under a pale colour), so it reads on any picture.
+    static func line(_ path: CGPath, _ color: RGBA, in ctx: CGContext) {
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        ctx.addPath(path)
+        ctx.setLineWidth(edgeWidth)
+        ctx.setStrokeColor((color.isPale ? Palette.outline : RGBA(r: 1, g: 1, b: 1)).with(alpha: 0.94).cgColor)
+        ctx.strokePath()
+        ctx.addPath(path)
+        ctx.setLineWidth(lineWidth)
+        ctx.setStrokeColor(color.cgColor)
+        ctx.strokePath()
+    }
+
+    /// A rounded rectangle whose corners never ask for more than there is.
+    static func rounded(_ r: CGRect, _ radius: CGFloat) -> CGPath {
+        let c = min(radius, r.width / 2, r.height / 2)
+        return CGPath(roundedRect: r, cornerWidth: c, cornerHeight: c, transform: nil)
+    }
+
+    /// A shaft from `p` to `q` and an open head at `q`; to be stroked.
     public static func arrowPath(from p: CGPoint, to q: CGPoint) -> CGPath {
-        let length = max(hypot(q.x - p.x, q.y - p.y), 1)
-        let head = min(26, max(12, length * 0.4))
-        let half = head * 0.52
-        let neck: CGFloat = 4
+        let length = hypot(q.x - p.x, q.y - p.y), angle = atan2(q.y - p.y, q.x - p.x)
+        let head = min(24, 8 + length * 0.14)
+        let wing = { (turn: CGFloat) in CGPoint(x: q.x - cos(angle + turn) * head, y: q.y - sin(angle + turn) * head) }
         let path = CGMutablePath()
-        path.addLines(between: [
-            CGPoint(x: 0, y: -1.5), CGPoint(x: length - head + 3, y: -neck), CGPoint(x: length - head, y: -half),
-            CGPoint(x: length, y: 0),
-            CGPoint(x: length - head, y: half), CGPoint(x: length - head + 3, y: neck), CGPoint(x: 0, y: 1.5),
-        ])
-        path.closeSubpath()
-        let t = CGAffineTransform(translationX: p.x, y: p.y).rotated(by: atan2(q.y - p.y, q.x - p.x))
-        return path.copy(using: [t]) ?? path
+        path.move(to: p)
+        path.addLine(to: q)
+        path.move(to: wing(0.56))
+        path.addLine(to: q)
+        path.addLine(to: wing(-0.56))
+        return path
     }
 
-    /// Size of a text mark, so the editor can place and hit test it.
+    /// The stroke of the pen, with the corners between the points of the mouse taken off.
+    static func penPath(_ points: [CGPoint]) -> CGPath {
+        let path = CGMutablePath()
+        guard let first = points.first else { return path }
+        path.move(to: first)
+        for (a, b) in zip(points, points.dropFirst()) {
+            path.addQuadCurve(to: CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2), control: a)
+        }
+        if let last = points.last { path.addLine(to: last) }
+        return path
+    }
+
+    /// The words of a text mark; the tag around them is `tagRect`.
     public static func textBounds(_ text: String, at anchor: CGPoint) -> CGRect {
-        let line = makeLine(text)
-        var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
-        let width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
-        return CGRect(x: anchor.x, y: anchor.y, width: CGFloat(width), height: ascent + descent)
+        let m = metrics(makeLine(text))
+        return CGRect(x: anchor.x, y: anchor.y, width: m.width, height: m.ascent + m.descent)
     }
 
-    static func shadow(_ ctx: CGContext) {
-        ctx.setShadow(offset: CGSize(width: 0, height: 1.5), blur: 4, color: CGColor(gray: 0, alpha: 0.35))
+    /// The rounded tag of a text mark whose words start at `anchor` (top left of the words).
+    public static func tagRect(_ text: String, at anchor: CGPoint) -> CGRect {
+        let t = textBounds(text, at: anchor)
+        return CGRect(x: t.minX - tagPadding, y: t.midY - tagHeight / 2, width: t.width + 2 * tagPadding, height: tagHeight)
+    }
+
+    /// Where the words start when their left end, halfway up, is at `p`: a click puts the text next to the pointer.
+    public static func textAnchor(at p: CGPoint) -> CGPoint {
+        CGPoint(x: p.x, y: p.y - textBounds("Hg", at: .zero).height / 2)
     }
 
     static func drawPatch(_ a: Annotation, in ctx: CGContext) {
         let r = a.rect
+        ctx.addPath(rounded(r, 4))
+        ctx.clip()
         guard let img = a.image else {
             ctx.setFillColor(CGColor(gray: 0.55, alpha: 1))
             ctx.fill(r)
@@ -202,47 +234,49 @@ public enum AnnotationRenderer {
         }
         ctx.translateBy(x: r.minX, y: r.maxY)
         ctx.scaleBy(x: 1, y: -1)
-        ctx.interpolationQuality = .none
+        ctx.interpolationQuality = .high
         ctx.draw(img, in: CGRect(origin: .zero, size: r.size))
     }
 
     static func drawNumber(_ n: Int, at c: CGPoint, color: RGBA, in ctx: CGContext) {
         let circle = CGRect(x: c.x - numberRadius, y: c.y - numberRadius, width: numberRadius * 2, height: numberRadius * 2)
-        ctx.saveGState()
-        shadow(ctx)
         ctx.setFillColor(color.cgColor)
         ctx.fillEllipse(in: circle)
-        ctx.restoreGState()
         ctx.setStrokeColor(CGColor(gray: 1, alpha: 1))
-        ctx.setLineWidth(2)
-        ctx.strokeEllipse(in: circle.insetBy(dx: 1, dy: 1))
-        let font = boldFont(13)
+        ctx.setLineWidth(2.5)
+        ctx.strokeEllipse(in: circle)
+        let font = boldFont(n < 100 ? 15 : 12)
         let line = makeLine(String(n), font: font)
-        let width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
-        ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-        ctx.textPosition = CGPoint(x: c.x - width / 2, y: c.y + CTFontGetCapHeight(font) / 2)
-        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
-        ctx.setTextDrawingMode(.fill)
-        CTLineDraw(line, ctx)
+        write(line, at: CGPoint(x: c.x - metrics(line).width / 2, y: c.y + CTFontGetCapHeight(font) / 2),
+              color: color.isPale ? Palette.outline : RGBA(r: 1, g: 1, b: 1), in: ctx)
     }
 
     static func drawText(_ text: String, at anchor: CGPoint, color: RGBA, in ctx: CGContext) {
         let line = makeLine(text)
-        var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
-        _ = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+        ctx.saveGState()
+        // A shadow does not follow the scale of the context by itself. Its y runs up, whatever the context does.
+        let k = max(hypot(ctx.ctm.a, ctx.ctm.b), 0.01)
+        ctx.setShadow(offset: CGSize(width: 0, height: -2 * k), blur: 8 * k, color: CGColor(srgbRed: 8 / 255, green: 22 / 255, blue: 30 / 255, alpha: 0.26))
+        ctx.setFillColor((color.isPale ? Palette.outline : RGBA(r: 1, g: 1, b: 1)).cgColor)
+        ctx.addPath(rounded(tagRect(text, at: anchor), tagRadius))
+        ctx.fillPath()
+        ctx.restoreGState()
+        write(line, at: CGPoint(x: anchor.x, y: anchor.y + metrics(line).ascent), color: color, in: ctx)
+    }
+
+    /// `baseline` is where the words start, on the line they stand on.
+    private static func write(_ line: CTLine, at baseline: CGPoint, color: RGBA, in ctx: CGContext) {
         ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
-        let baseline = CGPoint(x: anchor.x, y: anchor.y + ascent)
-        ctx.setLineJoin(.round)
-        ctx.setLineWidth(5)
-        // A light halo under dark text and a dark one under light text, so it reads on any picture.
-        ctx.setStrokeColor(color.luminance < 0.5 ? CGColor(gray: 1, alpha: 1) : Palette.outline.cgColor)
-        ctx.setTextDrawingMode(.stroke)
         ctx.textPosition = baseline
-        CTLineDraw(line, ctx)
         ctx.setFillColor(color.cgColor)
         ctx.setTextDrawingMode(.fill)
-        ctx.textPosition = baseline
         CTLineDraw(line, ctx)
+    }
+
+    private static func metrics(_ line: CTLine) -> (width: CGFloat, ascent: CGFloat, descent: CGFloat) {
+        var ascent: CGFloat = 0, descent: CGFloat = 0, leading: CGFloat = 0
+        let width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+        return (CGFloat(width), ascent, descent)
     }
 
     static func boldFont(_ size: CGFloat) -> CTFont {

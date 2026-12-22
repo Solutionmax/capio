@@ -1,24 +1,28 @@
-//! Mirrors `OverlayWindow` and `OverlayRoot` in Capio/Overlay.swift: one undecorated full screen window per monitor
-//! with the frozen picture, the canvas (dim, selection, drawings), the action bar and tool strip, and during a
-//! screencast or GIF set up the ready bar and the countdown. The logic is in `Canvas`; this file wires GTK to it.
-use super::action_bar::{self, ActionBar, BarAction};
-use super::canvas::{size_text, hint_parts, Canvas, Down, Drag, Key, OverlayAction, Outcome, Stage};
+//! Mirrors `OverlayWindow` and `OverlayRoot` in Capio/Overlay.swift: one full screen window per monitor with the frozen
+//! picture, the canvas and the bar. What the mouse and the keys do to the selection is in `Canvas`, what they do to the
+//! capture in `choosing`; this file wires GTK to both.
+use super::bar::{Bar, OnPress};
+use super::canvas::{Canvas, Down, Key, Outcome};
+use super::canvas_drawing::{self, Scene, text_size};
+use super::countdown::{self, Count};
+use super::draw_model::{DrawEvent, DrawModel};
 use super::frozen::Frozen;
-use super::tool_strip::{self, StripPick, ToolStrip};
-use super::{countdown, icons, render, style};
-use crate::core::annotation::{self, Palette, Rgba};
-use crate::core::geometry::{BarLayout, Handle, Point, Rect, SelectionMath, Size};
+use super::{Mode, choosing, colour_panel, glass, render, style};
+use crate::core::annotation::{self, Rgba, Tool};
+use crate::core::geometry::{Point, Rect, SelectionMath};
+use crate::core::look::dim_alpha;
 use crate::helper;
+use crate::record::bubble::Bubble;
+use crate::ui::style::moves;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib, pango};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const DIM: Rgba = Rgba::gray(0.0, 0.45);
 /// How often the window under the mouse is asked for while choosing (a D-Bus call each time).
 const HOVER_EVERY: Duration = Duration::from_millis(40);
+const PLACEHOLDER: &str = "Type, then Return";
 
 pub struct Overlay {
     pub index: usize,
@@ -26,58 +30,51 @@ pub struct Overlay {
     pub window: gtk::Window,
     root: gtk::Overlay,
     picture: gtk::Picture,
-    area: gtk::DrawingArea,
-    bar: ActionBar,
-    strip: ToolStrip,
+    scene: Scene,
+    pub bar: Bar,
+    pub model: Rc<DrawModel>,
     pub canvas: RefCell<Canvas>,
-    /// Where the floating parts go, by widget name.
-    spots: Rc<RefCell<HashMap<String, Point>>>,
     text: RefCell<Option<(gtk::Entry, Point)>>,
-    ready_bar: RefCell<Option<gtk::Widget>>,
-    countdown: Cell<Option<(u32, f64)>>,
-    /// After every placement, with the selection: the ready step follows it (estimate, webcam).
-    on_place: RefCell<Option<Rc<dyn Fn(Option<Rect>)>>>,
-    last_hover: Cell<Option<Instant>>,
+    count: Cell<Option<Count>>,
+    /// The webcam of a video that is being set up.
+    bubble: RefCell<Option<Bubble>>,
+    /// Where the mouse is, and whether the window there still has to be asked for.
+    mouse: Cell<Point>,
+    asks: Cell<bool>,
+    runs: Cell<bool>,
     cursor: Cell<&'static str>,
 }
 
 impl Overlay {
-    pub fn new(index: usize, frozen: Frozen, primary: OverlayAction, quick: bool) -> Rc<Overlay> {
+    pub fn new(index: usize, frozen: Frozen, mode: Mode, quick: bool, on_press: OnPress) -> Rc<Overlay> {
         style::load();
         let bounds = Rect::new(0.0, 0.0, frozen.frame.w, frozen.frame.h);
-        let color = Palette::stored(crate::prefs::get().draw_color);
-        let mut canvas = Canvas::new(bounds, frozen.image.clone(), frozen.scale, color);
-        canvas.primary = primary;
+        let mut canvas = Canvas::new(bounds, frozen.image.clone(), frozen.scale, crate::prefs::inks());
+        canvas.mode = mode;
         canvas.quick = quick;
         let overlay = Rc::new_cyclic(|me: &Weak<Overlay>| {
-            let bar_me = me.clone();
-            let bar = ActionBar::new(move |a| {
-                if let Some(o) = bar_me.upgrade() {
-                    o.bar_tapped(a);
-                }
-            });
-            let strip_me = me.clone();
-            let strip = ToolStrip::new(move |pick| {
-                if let Some(o) = strip_me.upgrade() {
-                    o.strip_picked(pick);
+            let me = me.clone();
+            let model = DrawModel::new(move |model, event| {
+                if let Some(o) = me.upgrade() {
+                    o.drawn(model, event);
                 }
             });
             Overlay {
                 index,
-                window: crate::capture::app_window(gtk::Window::builder().decorated(false).build()),
+                window: super::app_window(gtk::Window::builder().decorated(false).build()),
                 root: gtk::Overlay::new(),
                 picture: picture(&frozen),
-                area: gtk::DrawingArea::new(),
-                bar,
-                strip,
+                scene: Scene::new(),
+                bar: Bar::new(mode, Some(&model), on_press),
+                model,
                 frozen,
                 canvas: RefCell::new(canvas),
-                spots: Rc::new(RefCell::new(HashMap::new())),
                 text: RefCell::new(None),
-                ready_bar: RefCell::new(None),
-                countdown: Cell::new(None),
-                on_place: RefCell::new(None),
-                last_hover: Cell::new(None),
+                count: Cell::new(None),
+                bubble: RefCell::new(None),
+                mouse: Cell::new(Point::default()),
+                asks: Cell::new(false),
+                runs: Cell::new(false),
                 cursor: Cell::new("crosshair"),
             }
         });
@@ -91,39 +88,71 @@ impl Overlay {
         helper::tag(w, &format!("overlay-{}", self.index));
         w.set_default_size(self.frozen.frame.w as i32, self.frozen.frame.h as i32);
         self.root.set_child(Some(&self.picture));
-        self.area.set_widget_name("canvas");
-        self.area.set_cursor_from_name(Some("crosshair"));
-        self.root.add_overlay(&self.area);
-        self.root.add_overlay(&self.bar.area);
-        self.root.add_overlay(&self.strip.area);
-        self.bar.area.set_visible(false);
-        self.strip.area.set_visible(false);
-        let primary = self.canvas.borrow().primary;
-        self.bar.set_primary(match primary {
-            OverlayAction::Screencast => BarAction::Screencast,
-            OverlayAction::Gif => BarAction::Gif,
-            _ => BarAction::Screenshot,
+        self.scene.set_cursor_from_name(Some("crosshair"));
+        // It has the keyboard, or GTK would give that to the first button of the bar.
+        self.scene.set_focusable(true);
+        self.scene.update_property(&[gtk::accessible::Property::Label("Drag to select an area, click to take a window")]);
+        self.root.add_overlay(&self.scene);
+        self.root.add_overlay(&self.bar.widget);
+        if let Some(dot) = self.bar.dot() {
+            colour_panel::attach(&self.root, &self.model, dot);
+        }
+        let me = Rc::downgrade(self);
+        self.bar.widget.on_frames(move || {
+            if let Some(o) = me.upgrade().filter(|o| o.canvas.borrow().counting) {
+                o.reach_bar();
+            }
         });
-        let spots = self.spots.clone();
+        let me = Rc::downgrade(self);
         self.root.connect_get_child_position(move |_, child| {
-            let at = *spots.borrow().get(child.widget_name().as_str())?;
+            let o = me.upgrade()?;
+            let (entry, at) = o.text.borrow().clone()?;
+            if entry.upcast_ref::<gtk::Widget>() != child {
+                return None;
+            }
             let (_, natural) = child.preferred_size();
-            Some(gdk::Rectangle::new(at.x.round() as i32, at.y.round() as i32, natural.width(), natural.height()))
+            let tag = o.typing_tag()?;
+            let y = tag.mid_y() - f64::from(natural.height()) / 2.0;
+            Some(gdk::Rectangle::new(at.x.round() as i32, y.round() as i32, natural.width(), natural.height()))
         });
         w.set_child(Some(&self.root));
         let me = Rc::downgrade(self);
-        self.area.set_draw_func(move |_, cr, _, _| {
+        self.scene.set_draw(move |s| {
             if let Some(o) = me.upgrade() {
-                o.draw(cr);
+                o.draw(s);
             }
         });
         self.connect_mouse();
         self.connect_keys();
+        self.keep_keyboard();
+        self.scene.grab_focus();
+    }
+
+    /// A notice that opens over it can take the keyboard (it does with the helper of 0.9.6): Tab, Return and Esc would
+    /// do nothing until it is gone. The overlay asks for it back.
+    fn keep_keyboard(self: &Rc<Self>) {
+        let me = Rc::downgrade(self);
+        self.window.connect_is_active_notify(move |w| {
+            if w.is_active() {
+                return;
+            }
+            let me = me.clone();
+            // GTK tells who lost it before it tells who has it.
+            glib::timeout_add_local_once(Duration::from_millis(60), move || {
+                let is_notice = |w: &gtk::Widget| {
+                    w.downcast_ref::<gtk::Window>().is_some_and(|w| w.is_active() && w.title().is_some_and(|t| t == "capio:toast"))
+                };
+                if let Some(o) = me.upgrade().filter(|o| o.window.is_visible() && gtk::Window::list_toplevels().iter().any(is_notice)) {
+                    o.focus();
+                }
+            });
+        });
     }
 
     /// Full screen on its monitor; `key` also gets the keyboard (Wayland needs the helper for that).
     pub fn present(&self, key: bool) {
         self.window.fullscreen_on_monitor(&self.frozen.monitor);
+        self.fade(0.0, 1.0, 0.16, || {});
         self.window.present();
         if key {
             self.focus();
@@ -139,6 +168,32 @@ impl Overlay {
         self.window.set_visible(false);
         let w = self.window.clone();
         glib::idle_add_local_once(move || w.destroy());
+    }
+
+    /// The same when nothing behind it has to be photographed: the dim fades first.
+    pub fn close_softly(&self) {
+        if !moves() {
+            self.close();
+            return;
+        }
+        self.bar.hide();
+        self.model.show_colours(false);
+        self.set_reach(Some(&[]));
+        let w = self.window.clone();
+        self.fade(self.scene.opacity(), 0.0, 0.18, move || w.destroy());
+    }
+
+    fn fade(&self, from: f64, to: f64, seconds: f64, then: impl Fn() + 'static) {
+        let (scene, gone) = (self.scene.clone(), Cell::new(0.0));
+        scene.set_opacity(if moves() { from } else { to });
+        glass::animate(&self.scene, move |dt| {
+            gone.set(gone.get() + dt / seconds);
+            scene.set_opacity(from + (to - from) * gone.get().min(1.0));
+            if gone.get() >= 1.0 {
+                then();
+            }
+            gone.get() >= 1.0
+        });
     }
 
     fn connect_mouse(self: &Rc<Self>) {
@@ -160,41 +215,74 @@ impl Overlay {
             let (Some(o), Some((x, y))) = (me.upgrade(), g.start_point()) else { return };
             o.up(Point::new(x + dx, y + dy));
         });
-        self.area.add_controller(drag);
+        self.scene.add_controller(drag);
         let motion = gtk::EventControllerMotion::new();
+        let me = Rc::downgrade(self);
+        motion.connect_enter(move |_, x, y| {
+            if let Some(o) = me.upgrade() {
+                o.moved(Point::new(x, y));
+            }
+        });
         let me = Rc::downgrade(self);
         motion.connect_motion(move |_, x, y| {
             if let Some(o) = me.upgrade() {
                 o.moved(Point::new(x, y));
             }
         });
-        self.area.add_controller(motion);
+        let me = Rc::downgrade(self);
+        motion.connect_leave(move |_| {
+            if let Some(o) = me.upgrade()
+                && o.canvas.borrow_mut().leave()
+            {
+                o.redraw();
+            }
+        });
+        self.scene.add_controller(motion);
     }
 
     fn connect_keys(self: &Rc<Self>) {
         let keys = gtk::EventControllerKey::new();
+        // Before GTK takes Tab and the arrows to walk through the buttons.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let me = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, keyval, _, state| {
             let (Some(o), Some(key)) = (me.upgrade(), map_key(keyval, state)) else { return glib::Propagation::Proceed };
-            let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
-            let out = o.canvas.borrow_mut().key(key, shift);
-            o.after(out)
+            o.key(key, state.contains(gdk::ModifierType::SHIFT_MASK))
         });
         self.window.add_controller(keys);
+    }
+
+    fn key(&self, key: Key, shift: bool) -> glib::Propagation {
+        // Words are being typed (a mark, or the code of a colour), or a menu of the bar is open.
+        let is_elsewhere = |f: gtk::Widget| f.is::<gtk::Text>() || f.ancestor(gtk::Popover::static_type()).is_some();
+        if gtk::prelude::GtkWindowExt::focus(&self.window).is_some_and(is_elsewhere) {
+            return glib::Propagation::Proceed;
+        }
+        let draws = {
+            let c = self.canvas.borrow();
+            c.selection.is_some() && c.shows_marks() && !c.locked && !c.counting
+        };
+        if draws && self.model.key(key, shift) {
+            return glib::Propagation::Stop;
+        }
+        let out = self.canvas.borrow_mut().key(key, shift);
+        self.after(out)
     }
 
     // MARK: events
 
     fn down(&self, p: Point) {
         self.commit_text();
+        self.model.show_colours(false);
+        self.scene.grab_focus();
         let out = self.canvas.borrow_mut().mouse_down(p);
         match out {
             Down::Ignore => {}
-            Down::Redraw => self.redraw(),
-            Down::Layout => self.relayout(),
+            Down::Redraw => self.changed(),
+            Down::Layout => self.redraw(),
             Down::BeganSelection => {
-                super::began_selection(self.index);
-                self.relayout();
+                choosing::began(self.index);
+                self.changed();
             }
             Down::BeginText(at) => self.begin_text(at),
         }
@@ -202,45 +290,60 @@ impl Overlay {
     }
 
     fn dragged(&self, p: Point) {
-        if self.canvas.borrow_mut().mouse_dragged(p) {
-            self.redraw();
+        let moved = self.canvas.borrow_mut().mouse_dragged(p);
+        if moved {
+            self.changed();
         }
     }
 
     fn up(&self, p: Point) {
-        let selecting = matches!(self.canvas.borrow().drag, Drag::Selecting(_));
-        let window_at = if selecting { self.window_at_pointer() } else { None };
+        let window_at = if self.canvas.borrow().is_selecting() { self.window_at(p).map(|(r, _)| r) } else { None };
         let out = self.canvas.borrow_mut().mouse_up(p, window_at);
         self.after(out);
         self.update_cursor(p);
     }
 
-    /// While nothing is selected: the window under the mouse lights up, like on the Mac.
-    fn moved(&self, p: Point) {
-        let wants_hover = {
-            let c = self.canvas.borrow();
-            c.selection.is_none() && !c.locked && c.stage == Stage::Selecting && !c.is_dragging()
-        };
-        let due = self.last_hover.get().is_none_or(|t| t.elapsed() >= HOVER_EVERY);
-        if wants_hover && due && helper::available() {
-            self.last_hover.set(Some(Instant::now()));
-            let frame = self.window_at_pointer();
-            if self.canvas.borrow_mut().hover(frame) {
-                self.redraw();
-            }
-        }
+    /// While nothing is selected the edge goes to the window under the mouse, else round the whole screen.
+    fn moved(self: &Rc<Self>, p: Point) {
+        self.mouse.set(p);
         self.update_cursor(p);
+        if !self.canvas.borrow().wants_hover() || self.asks.replace(true) {
+            return;
+        }
+        self.look_under();
+        // Once more after a moment: the mouse may have gone on in the meantime.
+        let me = Rc::downgrade(self);
+        glib::timeout_add_local_once(HOVER_EVERY, move || {
+            if let Some(o) = me.upgrade() {
+                o.asks.set(false);
+                if o.mouse.get() != p {
+                    o.moved(o.mouse.get());
+                }
+            }
+        });
     }
 
-    /// The window under the mouse, on this monitor's coordinates.
-    fn window_at_pointer(&self) -> Option<Rect> {
-        helper::window_frame_under_pointer().map(|r| SelectionMath::local(&r, self.frozen.frame.origin()))
+    fn look_under(&self) {
+        let under = self.window_at(self.mouse.get());
+        if self.canvas.borrow_mut().hover(under) {
+            self.redraw();
+        }
+    }
+
+    /// The window at a point of this screen and the name of its app (a helper from before 1.0 has no names).
+    pub fn window_at(&self, p: Point) -> Option<(Rect, String)> {
+        let origin = self.frozen.frame.origin();
+        let (r, name) = match helper::window_at(p.x + origin.x, p.y + origin.y) {
+            Some((r, app)) => (r, app.name),
+            None => (helper::window_frame_under_pointer()?, String::new()),
+        };
+        Some((SelectionMath::local(&r, origin), name))
     }
 
     fn update_cursor(&self, p: Point) {
         let name = self.canvas.borrow().cursor(p);
         if self.cursor.replace(name) != name {
-            self.area.set_cursor_from_name(Some(name));
+            self.scene.set_cursor_from_name(Some(name));
         }
     }
 
@@ -248,64 +351,93 @@ impl Overlay {
     fn after(&self, out: Outcome) -> glib::Propagation {
         match out {
             Outcome::Ignored => return glib::Propagation::Proceed,
-            Outcome::Layout => self.relayout(),
-            Outcome::Finish(action) => self.finish(action),
-            Outcome::Stage(key) => super::stage_key(self.index, key),
+            Outcome::Layout => self.changed(),
+            Outcome::Go | Outcome::Back | Outcome::Kind(_) => {
+                self.commit_text();
+                self.redraw();
+                choosing::act(self.index, out);
+            }
         }
         glib::Propagation::Stop
     }
 
-    fn finish(&self, action: OverlayAction) {
-        self.commit_text();
-        super::finished(self.index, action);
-    }
-
-    fn bar_tapped(&self, action: BarAction) {
-        self.finish(match action {
-            BarAction::Screenshot => OverlayAction::Capture,
-            BarAction::Screencast => OverlayAction::Screencast,
-            BarAction::Gif => OverlayAction::Gif,
-            BarAction::Pin => OverlayAction::Pin,
-            BarAction::Settings => OverlayAction::Settings,
-        });
-    }
-
-    fn strip_picked(&self, pick: StripPick) {
-        let out = {
-            let mut c = self.canvas.borrow_mut();
-            match pick {
-                StripPick::Tool(t) => c.pick_tool(t),
-                StripPick::Color(color) => c.pick_color(color),
-                StripPick::Undo => c.undo_last(),
+    /// From the buttons and keys about drawing.
+    fn drawn(&self, model: &DrawModel, event: DrawEvent) {
+        match event {
+            DrawEvent::Tool(t) => {
+                self.commit_text();
+                self.canvas.borrow_mut().tool = t;
+                self.update_cursor(self.mouse.get());
             }
-        };
-        if let (StripPick::Color(color), Some((entry, _))) = (pick, self.text.borrow().as_ref()) {
-            entry.set_attributes(&style::entry_attributes(annotation::TEXT_SIZE, color));
+            DrawEvent::Color(Tool::Text, c) if self.text.borrow().is_some() => {
+                self.canvas.borrow_mut().inks = model.inks();
+                if let Some((entry, _)) = self.text.borrow().as_ref() {
+                    dress(entry, c);
+                }
+            }
+            DrawEvent::Color(tool, c) => self.canvas.borrow_mut().recolor(tool, c, model.inks()),
+            DrawEvent::Undo => {
+                self.canvas.borrow_mut().undo_last();
+                self.tell_undo();
+            }
         }
-        self.after(out);
+        self.redraw();
     }
 
     // MARK: state from the controller
 
+    /// Draws again, and lets the edge go on to where it has to be.
     pub fn redraw(&self) {
-        self.area.queue_draw();
+        self.scene.queue_draw();
+        if self.canvas.borrow().shown.is_at_rest() || self.runs.replace(true) {
+            return;
+        }
+        let Some(me) = super::overlay(self.index) else {
+            self.runs.set(false);
+            return;
+        };
+        let me = Rc::downgrade(&me);
+        glass::animate(&self.scene, move |dt| {
+            let Some(o) = me.upgrade() else { return true };
+            let rests = {
+                let mut c = o.canvas.borrow_mut();
+                c.shown = c.shown.stepped(dt);
+                c.shown.is_at_rest()
+            };
+            o.runs.set(!rests);
+            o.scene.queue_draw();
+            rests
+        });
     }
 
-    fn relayout(&self) {
+    fn changed(&self) {
+        self.tell_undo();
         self.redraw();
-        self.place_bar();
+        choosing::changed(self.index);
     }
 
+    fn tell_undo(&self) {
+        let can = self.canvas.borrow().can_undo();
+        self.model.set_can_undo(can);
+    }
+
+    /// Another screen has the selection now.
     pub fn clear_selection(&self) {
         self.drop_text();
         self.canvas.borrow_mut().clear_selection();
-        self.relayout();
+        self.model.show_colours(false);
+        self.bar.hide();
+        self.tell_undo();
+        self.redraw();
     }
 
-    pub fn set_stage(&self, stage: Stage) {
+    pub fn set_mode(&self, mode: Mode) {
         self.commit_text();
-        self.canvas.borrow_mut().set_stage(stage);
-        self.relayout();
+        self.canvas.borrow_mut().mode = mode;
+        self.model.show_colours(false);
+        self.model.pick(None);
+        self.bar.set_mode(mode);
+        self.redraw();
     }
 
     /// Live: the frozen picture goes, so the dim lies over the real screen (a recording shows what is there now).
@@ -314,39 +446,41 @@ impl Overlay {
     }
 
     pub fn set_locked(&self, locked: bool) {
+        self.commit_text();
         self.canvas.borrow_mut().locked = locked;
-        self.relayout();
     }
 
-    /// While the countdown runs the overlay lets every click through.
-    pub fn set_click_through(&self, on: bool) {
+    /// Only these places take the mouse, the rest lets it through; `None`: all of it does.
+    pub fn set_reach(&self, places: Option<&[Rect]>) {
         let Some(surface) = self.window.surface() else { return };
-        if on {
-            surface.set_input_region(Some(&cairo::Region::create()));
-        } else {
-            surface.set_input_region(None);
-        }
+        let region = places.map(|all| {
+            let whole = |r: &Rect| cairo::RectangleInt::new(r.x as i32, r.y as i32, r.w.ceil() as i32, r.h.ceil() as i32);
+            cairo::Region::create_rectangles(&all.iter().map(whole).collect::<Vec<_>>())
+        });
+        surface.set_input_region(region.as_ref());
+        self.scene.queue_draw(); // GTK only tells the shell with the next frame
     }
 
-    pub fn set_ready_bar(&self, bar: Option<gtk::Widget>) {
-        if let Some(old) = self.ready_bar.borrow_mut().take() {
+    /// Only the bar takes the mouse.
+    pub fn reach_bar(&self) {
+        self.set_reach(Some(&self.bar.widget.frames()));
+    }
+
+    /// Over the picture, under the bar.
+    pub fn set_bubble(&self, bubble: Option<&Bubble>) {
+        if let Some(old) = self.bubble.replace(bubble.cloned()) {
             self.root.remove_overlay(&old);
         }
-        if let Some(bar) = &bar {
-            bar.set_widget_name("ready");
-            self.root.add_overlay(bar);
+        if let Some(b) = bubble {
+            self.root.add_overlay(b);
+            b.insert_before(&self.root, Some(&self.bar.widget));
         }
-        *self.ready_bar.borrow_mut() = bar;
-        self.place_bar();
     }
 
-    pub fn set_countdown(&self, state: Option<(u32, f64)>) {
-        self.countdown.set(state);
+    pub fn set_countdown(&self, count: Option<Count>) {
+        self.count.set(count);
+        self.canvas.borrow_mut().counting = count.is_some();
         self.redraw();
-    }
-
-    pub fn set_on_place(&self, f: Option<Rc<dyn Fn(Option<Rect>)>>) {
-        *self.on_place.borrow_mut() = f;
     }
 
     /// The selection with its drawings, at full pixel size.
@@ -355,84 +489,28 @@ impl Overlay {
         self.canvas.borrow().export()
     }
 
-    // MARK: placement
-
-    /// The bar and strip where the selection is (or the ready bar while a recording is set up).
-    pub fn place_bar(&self) {
-        let selecting = self.canvas.borrow().stage == Stage::Selecting;
-        let selection = if selecting { self.place_tools() } else { self.place_ready() };
-        let hook = self.on_place.borrow().clone();
-        if let Some(f) = hook {
-            f(selection);
-        }
-    }
-
-    fn put(&self, name: &str, at: Point) {
-        self.spots.borrow_mut().insert(name.to_string(), at);
-        self.root.queue_allocate();
-    }
-
-    fn place_tools(&self) -> Option<Rect> {
-        if let Some(r) = self.ready_bar.borrow().as_ref() {
-            r.set_visible(false);
-        }
-        let c = self.canvas.borrow();
-        let Some(s) = c.selection.filter(|_| !c.is_dragging()) else {
-            self.bar.area.set_visible(false);
-            self.strip.area.set_visible(false);
-            return c.selection;
-        };
-        self.bar.layout(BarLayout::width(&s, &c.bounds));
-        let (bar_at, strip_at) = SelectionMath::tools(&s, self.bar.size(), tool_strip::size(), &c.bounds, 10.0);
-        self.bar.show_size(&size_text(&s));
-        self.strip.show(c.tool, c.color, c.can_undo());
-        self.put("bar", Point::new(bar_at.x - action_bar::MARGIN, bar_at.y - action_bar::MARGIN));
-        self.put("strip", Point::new(strip_at.x - tool_strip::MARGIN, strip_at.y - tool_strip::MARGIN));
-        self.bar.area.set_visible(true);
-        self.strip.area.set_visible(true);
-        Some(s)
-    }
-
-    /// The ready bar where the round buttons were (no tool strip); while counting down only the countdown.
-    fn place_ready(&self) -> Option<Rect> {
-        self.bar.area.set_visible(false);
-        self.strip.area.set_visible(false);
-        let c = self.canvas.borrow();
-        let resting = c.selection.filter(|_| !c.is_dragging());
-        if let Some(bar) = self.ready_bar.borrow().as_ref() {
-            bar.set_visible(c.stage == Stage::Ready && resting.is_some());
-            if let Some(s) = resting {
-                let (_, natural) = bar.preferred_size();
-                let size = Size::new(natural.width().into(), natural.height().into());
-                self.put("ready", SelectionMath::bar_origin(&s, size, &c.bounds, 8.0));
-            }
-        }
-        self.redraw();
-        c.selection
-    }
-
     // MARK: text
 
-    fn begin_text(self: &Self, at: Point) {
-        let color = self.canvas.borrow().color;
+    fn begin_text(&self, at: Point) {
+        let (_, high) = text_size("Hg", annotation::TEXT_SIZE, pango::Weight::Bold);
         let entry = gtk::Entry::new();
-        entry.set_widget_name("text");
         entry.add_css_class("capio-text");
         entry.set_has_frame(false);
-        entry.set_attributes(&style::entry_attributes(annotation::TEXT_SIZE, color));
-        entry.set_placeholder_text(Some("Type, then Return"));
-        entry.set_size_request(280, 32);
-        self.put("text", Point::new(at.x - 3.0, at.y - 3.0));
+        entry.set_placeholder_text(Some(PLACEHOLDER));
+        *self.text.borrow_mut() = Some((entry.clone(), Point::new(at.x, at.y - high / 2.0)));
+        self.fit_text();
         self.root.add_overlay(&entry);
-        let window = self.window.clone();
         let index = self.index;
         entry.connect_activate(move |_| {
             if let Some(o) = super::overlay(index) {
                 o.commit_text();
             }
-            gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
         });
-        entry.connect_changed(move |e| fit_entry(e, annotation::TEXT_SIZE));
+        entry.connect_changed(move |_| {
+            if let Some(o) = super::overlay(index) {
+                o.fit_text();
+            }
+        });
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         keys.connect_key_pressed(move |_, keyval, _, _| {
@@ -447,74 +525,60 @@ impl Overlay {
         });
         entry.add_controller(keys);
         entry.grab_focus();
-        *self.text.borrow_mut() = Some((entry, at));
+        self.redraw();
+    }
+
+    /// The tag the words that are being typed will have.
+    fn typing_tag(&self) -> Option<Rect> {
+        let (entry, at) = self.text.borrow().clone()?;
+        let words = entry.text();
+        let words = if words.is_empty() { PLACEHOLDER } else { words.as_str() };
+        Some(render::tag_rect(at, text_size(words, annotation::TEXT_SIZE, pango::Weight::Bold)))
+    }
+
+    fn fit_text(&self) {
+        let (Some(tag), Some((entry, _))) = (self.typing_tag(), self.text.borrow().clone()) else { return };
+        dress(&entry, self.canvas.borrow().inks.get(Tool::Text));
+        entry.set_size_request((tag.w - 2.0 * annotation::TAG_PADDING + 8.0).ceil() as i32, 28);
+        self.redraw();
     }
 
     fn commit_text(&self) {
         let Some((entry, anchor)) = self.text.borrow_mut().take() else { return };
         self.canvas.borrow_mut().commit_text(anchor, &entry.text());
-        self.root.remove_overlay(&entry);
-        gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
-        self.relayout();
+        self.end_text(&entry);
     }
 
     fn drop_text(&self) {
         let Some((entry, _)) = self.text.borrow_mut().take() else { return };
-        self.root.remove_overlay(&entry);
-        gtk::prelude::GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+        self.end_text(&entry);
     }
 
-    // MARK: drawing
+    fn end_text(&self, entry: &gtk::Entry) {
+        self.scene.grab_focus();
+        self.root.remove_overlay(entry);
+        self.tell_undo();
+        self.redraw();
+    }
 
-    fn draw(&self, cr: &cairo::Context) {
+    fn draw(&self, s: &gtk::Snapshot) {
         let c = self.canvas.borrow();
-        let b = c.bounds;
-        set(cr, DIM);
-        if c.locked && c.selection.is_none() {
-            cr.rectangle(b.x, b.y, b.w, b.h);
-            let _ = cr.fill();
-            return;
+        canvas_drawing::draw(s, &c, dim_alpha(&crate::prefs::get().dim), self.typing_tag());
+        if let Some((now, area)) = self.count.get().zip(c.selection) {
+            countdown::draw(s, &area, c.shown.corner(), &c.bounds, now, moves());
         }
-        cr.set_fill_rule(cairo::FillRule::EvenOdd);
-        cr.rectangle(b.x, b.y, b.w, b.h);
-        let Some(s) = c.selection else {
-            if let Some(w) = c.hover_window {
-                cr.rectangle(w.x, w.y, w.w, w.h);
-            }
-            let _ = cr.fill();
-            if let Some(w) = c.hover_window.map(|w| w.inset(1.5, 1.5)) {
-                set(cr, Palette::INDIGO);
-                cr.set_line_width(3.0);
-                cr.rectangle(w.x, w.y, w.w, w.h);
-                let _ = cr.stroke();
-            }
-            draw_hint(cr, &b, c.quick, c.hover_window.is_some());
-            return;
-        };
-        cr.rectangle(s.x, s.y, s.w, s.h);
-        let _ = cr.fill();
-        cr.set_fill_rule(cairo::FillRule::Winding);
-        if c.stage == Stage::Selecting {
-            let _ = cr.save();
-            cr.rectangle(s.x, s.y, s.w, s.h);
-            cr.clip();
-            render::draw_all(cr, &c.marks());
-            let _ = cr.restore();
-        }
-        set(cr, Rgba::gray(1.0, 0.95));
-        cr.set_line_width(1.0);
-        let edge = s.inset(-0.5, -0.5);
-        cr.rectangle(edge.x, edge.y, edge.w, edge.h);
-        let _ = cr.stroke();
-        if !matches!(c.drag, Drag::Selecting(_)) {
-            draw_handles(cr, &s);
-        }
-        if c.is_dragging() {
-            draw_size_label(cr, &s, &b);
-        }
-        if let Some((number, progress)) = self.countdown.get() {
-            countdown::draw(cr, &s, &b, number, progress);
-        }
+    }
+}
+
+/// The words in their colour. The hint keeps its own, light on the dark tag of a pale one.
+fn dress(entry: &gtk::Entry, color: Rgba) {
+    let hint = pango::AttrList::new();
+    hint.insert(pango::AttrFontDesc::new(&style::font(annotation::TEXT_SIZE, pango::Weight::Bold)));
+    entry.set_attributes(&if entry.text().is_empty() { hint } else { style::entry_attributes(annotation::TEXT_SIZE, color) });
+    if color.is_pale() {
+        entry.add_css_class("pale");
+    } else {
+        entry.remove_css_class("pale");
     }
 }
 
@@ -536,19 +600,11 @@ fn picture(frozen: &Frozen) -> gtk::Picture {
     picture
 }
 
-/// A text entry as wide as its text, never narrower than 120.
-pub fn fit_entry(entry: &gtk::Entry, size: f64) {
-    let layout = entry.create_pango_layout(Some(&entry.text()));
-    layout.set_font_description(Some(&style::font(size, pango::Weight::Bold)));
-    let (w, _) = style::size(&layout);
-    let (_, h) = entry.size_request();
-    entry.set_size_request(((w + 20.0).max(120.0)).ceil() as i32, h);
-}
-
 fn map_key(keyval: gdk::Key, state: gdk::ModifierType) -> Option<Key> {
     match keyval {
         gdk::Key::Escape => return Some(Key::Escape),
         gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::ISO_Enter => return Some(Key::Return),
+        gdk::Key::Tab | gdk::Key::ISO_Left_Tab => return Some(Key::Tab),
         gdk::Key::Left | gdk::Key::KP_Left => return Some(Key::Left),
         gdk::Key::Right | gdk::Key::KP_Right => return Some(Key::Right),
         gdk::Key::Up | gdk::Key::KP_Up => return Some(Key::Up),
@@ -565,72 +621,6 @@ fn map_key(keyval: gdk::Key, state: gdk::ModifierType) -> Option<Key> {
     Some(Key::Char(c))
 }
 
-fn set(cr: &cairo::Context, c: Rgba) {
-    cr.set_source_rgba(c.r, c.g, c.b, c.a);
-}
-
-/// White squares with a hairline.
-fn draw_handles(cr: &cairo::Context, s: &Rect) {
-    for h in Handle::ALL {
-        let p = SelectionMath::point(h, s);
-        let r = Rect::new(p.x - 4.0, p.y - 4.0, 8.0, 8.0);
-        set(cr, Rgba::gray(1.0, 1.0));
-        cr.rectangle(r.x, r.y, r.w, r.h);
-        let _ = cr.fill();
-        let e = r.inset(-0.5, -0.5);
-        set(cr, Rgba::gray(0.0, 0.35));
-        cr.set_line_width(1.0);
-        cr.rectangle(e.x, e.y, e.w, e.h);
-        let _ = cr.stroke();
-    }
-}
-
-/// Dark label above the top right corner while dragging: a frame glyph and the size in points.
-fn draw_size_label(cr: &cairo::Context, s: &Rect, bounds: &Rect) {
-    let layout = style::layout(cr, &size_text(s), &style::font(15.0, pango::Weight::Bold));
-    style::tabular(&layout);
-    let (tw, th) = style::size(&layout);
-    let glyph = 15.0;
-    let bw = tw + glyph + 8.0 + 28.0;
-    let y = if s.min_y() - 40.0 >= 4.0 { s.min_y() - 40.0 } else { s.min_y() + 10.0 };
-    let x = (s.max_x() - bw).max(4.0).min(bounds.max_x() - bw - 4.0);
-    icons::rounded(cr, x, y, bw, 30.0, 4.0);
-    set(cr, Rgba::new(0.227, 0.231, 0.247, 1.0));
-    let _ = cr.fill();
-    icons::draw(cr, icons::Icon::Viewfinder, x + 14.0, y + 15.0 - glyph / 2.0, glyph, Rgba::gray(1.0, 0.7), Palette::INDIGO);
-    cr.move_to(x + 14.0 + glyph + 8.0, y + 15.0 - th / 2.0);
-    set(cr, Rgba::gray(1.0, 1.0));
-    pangocairo::functions::show_layout(cr, &layout);
-}
-
-/// The start hint at the bottom: what a drag and a click do. Gone as soon as there is a selection.
-fn draw_hint(cr: &cairo::Context, bounds: &Rect, quick: bool, over_window: bool) {
-    let font = style::font(14.0, pango::Weight::Medium);
-    let sep = style::layout(cr, "    |    ", &font);
-    let parts: Vec<pango::Layout> = hint_parts(quick, over_window).iter().map(|t| style::layout(cr, t, &font)).collect();
-    let sep_w = style::size(&sep).0;
-    let total: f64 = parts.iter().map(|p| style::size(p).0).sum::<f64>() + sep_w * (parts.len() - 1) as f64;
-    let th = style::size(&parts[0]).1;
-    let r = Rect::new(bounds.mid_x() - total / 2.0 - 22.0, bounds.max_y() - 132.0, total + 44.0, 38.0);
-    icons::rounded(cr, r.x, r.y, r.w, r.h, 19.0);
-    set(cr, Rgba::new(0.12, 0.125, 0.14, 0.96));
-    let _ = cr.fill();
-    let mut x = r.x + 22.0;
-    let y = r.mid_y() - th / 2.0;
-    for (i, part) in parts.iter().enumerate() {
-        if i > 0 {
-            cr.move_to(x, y);
-            set(cr, Rgba::gray(1.0, 0.28));
-            pangocairo::functions::show_layout(cr, &sep);
-            x += sep_w;
-        }
-        cr.move_to(x, y);
-        set(cr, Rgba::gray(1.0, 1.0));
-        pangocairo::functions::show_layout(cr, part);
-        x += style::size(part).0;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +630,7 @@ mod tests {
         let none = gdk::ModifierType::empty();
         assert_eq!(map_key(gdk::Key::Escape, none), Some(Key::Escape));
         assert_eq!(map_key(gdk::Key::KP_Enter, none), Some(Key::Return));
+        assert_eq!(map_key(gdk::Key::ISO_Left_Tab, gdk::ModifierType::SHIFT_MASK), Some(Key::Tab));
         assert_eq!(map_key(gdk::Key::A, none), Some(Key::Char('a')));
         assert_eq!(map_key(gdk::Key::z, gdk::ModifierType::CONTROL_MASK), Some(Key::Ctrl('z')));
         assert_eq!(map_key(gdk::Key::_3, none), Some(Key::Char('3')));

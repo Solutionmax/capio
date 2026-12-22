@@ -3,7 +3,7 @@
 //! here, so what you see is what you get. Cairo has no shadows; `with_shadow` blurs the shape's alpha instead.
 use super::{export, style};
 use crate::core::annotation::{self, Annotation, Palette, Rgba, Tool};
-use crate::core::geometry::Point;
+use crate::core::geometry::{Point, Rect};
 use gtk::{cairo, pango};
 
 type Draw<'a> = &'a dyn Fn(&cairo::Context) -> Result<(), cairo::Error>;
@@ -28,49 +28,25 @@ fn draw_one(cr: &cairo::Context, a: &Annotation) -> Result<(), cairo::Error> {
             let Some(r) = a.rect() else { return Ok(()) };
             cr.set_operator(cairo::Operator::Multiply);
             set(cr, a.color.with_alpha(0.45));
-            cr.rectangle(r.x, r.y, r.w, r.h);
+            rounded(cr, &r, 3.0);
             cr.fill()
         }
         Tool::Obfuscate => draw_patch(cr, a),
         Tool::Rectangle => {
             let Some(r) = a.rect() else { return Ok(()) };
-            let color = a.color;
-            mark_shadow(cr, &move |cr: &cairo::Context| {
-                super::icons::rounded(cr, r.x, r.y, r.w, r.h, 4.0);
-                set(cr, color);
-                cr.set_line_width(annotation::LINE_WIDTH);
-                cr.stroke()
-            })
+            line(cr, a.color, &|cr| rounded(cr, &r, 7.0))
         }
         Tool::Arrow => {
             let (Some(p), Some(q)) = (a.points.first(), a.points.last()) else { return Ok(()) };
-            let outline = annotation::arrow_outline(*p, *q);
-            let color = a.color;
-            mark_shadow(cr, &move |cr: &cairo::Context| {
-                polygon(cr, &outline);
-                set(cr, color);
-                cr.fill_preserve()?;
-                set(cr, Rgba::gray(1.0, 1.0));
-                cr.set_line_width(1.5);
-                cr.set_line_join(cairo::LineJoin::Round);
-                cr.stroke()
+            let head = annotation::arrow_head(*p, *q);
+            line(cr, a.color, &|cr| {
+                cr.move_to(p.x, p.y);
+                cr.line_to(q.x, q.y);
+                cr.move_to(head[0].x, head[0].y);
+                head[1..].iter().for_each(|h| cr.line_to(h.x, h.y));
             })
         }
-        Tool::Pen => {
-            if a.points.is_empty() {
-                return Ok(());
-            }
-            let (points, color) = (a.points.clone(), a.color);
-            mark_shadow(cr, &move |cr: &cairo::Context| {
-                cr.move_to(points[0].x, points[0].y);
-                points.iter().skip(1).for_each(|p| cr.line_to(p.x, p.y));
-                set(cr, color);
-                cr.set_line_width(annotation::LINE_WIDTH);
-                cr.set_line_cap(cairo::LineCap::Round);
-                cr.set_line_join(cairo::LineJoin::Round);
-                cr.stroke()
-            })
-        }
+        Tool::Pen => line(cr, a.color, &|cr| pen_path(cr, &a.points)),
         Tool::Number => match a.points.first() {
             Some(c) => draw_number(cr, a.number, *c, a.color),
             None => Ok(()),
@@ -82,21 +58,48 @@ fn draw_one(cr: &cairo::Context, a: &Annotation) -> Result<(), cairo::Error> {
     }
 }
 
-/// The soft shadow under every mark: 1.5 up, blur 4, black at 35 percent (CGContext.setShadow, whose offset runs
-/// upwards in a flipped view).
-fn mark_shadow(cr: &cairo::Context, shape: Draw) -> Result<(), cairo::Error> {
-    with_shadow(cr, (0.0, -1.5), 4.0, Rgba::gray(0.0, 0.35), shape)
+/// What goes around a mark so it reads on any picture: white, or dark under a pale colour.
+fn around(color: Rgba) -> Rgba {
+    if color.is_pale() { Palette::OUTLINE } else { Rgba::gray(1.0, 1.0) }
+}
+
+/// A line in its colour with an edge around it.
+fn line(cr: &cairo::Context, color: Rgba, path: &dyn Fn(&cairo::Context)) -> Result<(), cairo::Error> {
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    for (width, c) in [(annotation::EDGE_WIDTH, around(color).with_alpha(0.94)), (annotation::LINE_WIDTH, color)] {
+        cr.new_path();
+        path(cr);
+        cr.set_line_width(width);
+        set(cr, c);
+        cr.stroke()?;
+    }
+    Ok(())
+}
+
+/// A rounded rectangle whose corners never ask for more than there is.
+pub fn rounded(cr: &cairo::Context, r: &Rect, radius: f64) {
+    super::icons::rounded(cr, r.x, r.y, r.w, r.h, radius.min(r.w / 2.0).min(r.h / 2.0));
+}
+
+/// The stroke of the pen, with the corners between the points of the mouse taken off.
+fn pen_path(cr: &cairo::Context, points: &[Point]) {
+    let (Some(first), Some(last)) = (points.first(), points.last()) else { return };
+    cr.move_to(first.x, first.y);
+    let mut from = *first;
+    for w in points.windows(2) {
+        let (c, to) = (w[0], Point::new((w[0].x + w[1].x) / 2.0, (w[0].y + w[1].y) / 2.0));
+        // Cairo only has cubic curves: the control points of the same quadratic one.
+        let part = |a: Point| Point::new(a.x + (c.x - a.x) * 2.0 / 3.0, a.y + (c.y - a.y) * 2.0 / 3.0);
+        let (c1, c2) = (part(from), part(to));
+        cr.curve_to(c1.x, c1.y, c2.x, c2.y, to.x, to.y);
+        from = to;
+    }
+    cr.line_to(last.x, last.y);
 }
 
 fn set(cr: &cairo::Context, c: Rgba) {
     cr.set_source_rgba(c.r, c.g, c.b, c.a);
-}
-
-fn polygon(cr: &cairo::Context, outline: &[Point]) {
-    for (i, p) in outline.iter().enumerate() {
-        if i == 0 { cr.move_to(p.x, p.y) } else { cr.line_to(p.x, p.y) }
-    }
-    cr.close_path();
 }
 
 /// Draws `shape` with a blurred copy of its alpha under it, moved by `offset` and tinted `color`. Offset and blur
@@ -151,9 +154,11 @@ fn draw_patch(cr: &cairo::Context, a: &Annotation) -> Result<(), cairo::Error> {
     let Some(r) = a.rect() else { return Ok(()) };
     let Some(img) = a.image.as_ref().filter(|i| i.width() > 0 && i.height() > 0) else {
         set(cr, Rgba::gray(0.55, 1.0));
-        cr.rectangle(r.x, r.y, r.w, r.h);
+        rounded(cr, &r, 4.0);
         return cr.fill();
     };
+    rounded(cr, &r, 4.0);
+    cr.clip();
     let surface = export::to_surface(img)?;
     cr.translate(r.x, r.y);
     cr.scale(r.w / f64::from(img.width()), r.h / f64::from(img.height()));
@@ -164,38 +169,40 @@ fn draw_patch(cr: &cairo::Context, a: &Annotation) -> Result<(), cairo::Error> {
 }
 
 fn draw_number(cr: &cairo::Context, n: u32, c: Point, color: Rgba) -> Result<(), cairo::Error> {
-    let r = annotation::NUMBER_RADIUS;
-    mark_shadow(cr, &move |cr: &cairo::Context| {
-        cr.new_path();
-        cr.arc(c.x, c.y, r, 0.0, std::f64::consts::TAU);
-        set(cr, color);
-        cr.fill()
-    })?;
     cr.new_path();
-    cr.arc(c.x, c.y, r - 1.0, 0.0, std::f64::consts::TAU);
+    cr.arc(c.x, c.y, annotation::NUMBER_RADIUS, 0.0, std::f64::consts::TAU);
+    set(cr, color);
+    cr.fill_preserve()?;
     set(cr, Rgba::gray(1.0, 1.0));
-    cr.set_line_width(2.0);
+    cr.set_line_width(2.5);
     cr.stroke()?;
-    let layout = style::layout(cr, &n.to_string(), &style::font(13.0, pango::Weight::Bold));
+    let layout = style::layout(cr, &n.to_string(), &style::font(if n < 100 { 15.0 } else { 12.0 }, pango::Weight::Bold));
     let (ink, logical) = layout.extents();
     let unit = f64::from(pango::SCALE);
     let x = c.x - f64::from(logical.width()) / unit / 2.0;
     let y = c.y - (f64::from(ink.y()) + f64::from(ink.height()) / 2.0) / unit;
     cr.move_to(x, y);
-    set(cr, Rgba::gray(1.0, 1.0));
+    set(cr, around(color));
     pangocairo::functions::show_layout(cr, &layout);
     Ok(())
 }
 
+/// The tag of a text mark whose words start at `anchor` (top left of the words), for words of `size`.
+pub fn tag_rect(anchor: Point, size: (f64, f64)) -> Rect {
+    let (pad, high) = (annotation::TAG_PADDING, annotation::TAG_HEIGHT);
+    Rect::new(anchor.x - pad, anchor.y + size.1 / 2.0 - high / 2.0, size.0 + 2.0 * pad, high)
+}
+
 fn draw_text(cr: &cairo::Context, text: &str, anchor: Point, color: Rgba) -> Result<(), cairo::Error> {
     let layout = style::layout(cr, text, &style::font(annotation::TEXT_SIZE, pango::Weight::Bold));
-    cr.set_line_join(cairo::LineJoin::Round);
-    cr.set_line_width(5.0);
-    // A light halo under dark text and a dark one under light text, so it reads on any picture.
-    set(cr, if color.luminance() < 0.5 { Rgba::gray(1.0, 1.0) } else { Palette::OUTLINE });
-    cr.move_to(anchor.x, anchor.y);
-    pangocairo::functions::layout_path(cr, &layout);
-    cr.stroke()?;
+    let tag = tag_rect(anchor, style::size(&layout));
+    let paper = around(color);
+    with_shadow(cr, (0.0, 2.0), 8.0, Rgba::hex(0x08161E).with_alpha(0.26), &move |cr: &cairo::Context| {
+        cr.new_path();
+        rounded(cr, &tag, annotation::TAG_RADIUS);
+        set(cr, paper);
+        cr.fill()
+    })?;
     set(cr, color);
     cr.move_to(anchor.x, anchor.y);
     pangocairo::functions::show_layout(cr, &layout);
@@ -229,7 +236,7 @@ mod tests {
         assert_eq!(pixel(&img, 35, 25), [255, 255, 255, 255], "rectangle is not filled");
         let hl = pixel(&img, 150, 75);
         assert!(hl[0] > 230 && hl[2] < 200, "highlight tints yellow (got {hl:?})");
-        let ring = pixel(&img, 150, 13);
+        let ring = pixel(&img, 150, 10);
         assert!(ring[0] > 200 && ring[1] > 200, "number has a white ring (got {ring:?})");
         let dot = pixel(&img, 142, 25);
         assert!(dot[2] > 200 && dot[0] < 140, "number disc is indigo (got {dot:?})");
@@ -243,16 +250,19 @@ mod tests {
     }
 
     #[test]
-    fn a_shadow_falls_around_the_mark() {
-        let clear = image::RgbaImage::new(60, 60);
-        let mut surface = export::to_surface(&clear).expect("surface");
+    fn a_line_has_an_edge_and_words_have_a_tag() {
+        let grey = image::RgbaImage::from_pixel(160, 90, image::Rgba([90, 90, 90, 255]));
+        let mut surface = export::to_surface(&grey).expect("surface");
         {
             let cr = cairo::Context::new(&surface).expect("context");
-            draw(&cr, &Annotation::new(Tool::Rectangle, Palette::INDIGO, vec![Point::new(15.0, 15.0), Point::new(45.0, 45.0)]));
+            draw(&cr, &Annotation::new(Tool::Arrow, Palette::INDIGO, vec![Point::new(20.0, 20.0), Point::new(120.0, 20.0)]));
+            draw(&cr, &Annotation::text(Palette::YELLOW, Point::new(30.0, 50.0), "Hi"));
         }
         surface.flush();
         let img = export::from_surface(&mut surface).expect("image");
-        assert!(img.get_pixel(30, 10).0[3] > 0, "shadow reaches outside the stroke");
-        assert_eq!(img.get_pixel(30, 30).0[3], 0, "the middle stays clear");
+        assert_eq!(pixel(&img, 60, 20)[..3], [0x5B, 0x5C, 0xF0], "the shaft in its colour");
+        assert!(pixel(&img, 60, 16)[0] > 230, "white around it (got {:?})", pixel(&img, 60, 16));
+        assert_eq!(pixel(&img, 60, 30)[..3], [90, 90, 90], "and nothing more");
+        assert!(pixel(&img, 24, 62)[0] < 40, "a pale colour gets a dark tag (got {:?})", pixel(&img, 24, 62));
     }
 }

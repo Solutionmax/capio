@@ -51,7 +51,8 @@ public struct AmforaUpload: Equatable, Sendable {
 
 /// The requests, kept pure so the self test can check them without a server.
 public enum AmforaAPI {
-    static let userAgent = "Capio/0.5 (macOS)"
+    /// The version of the app that asks; the self test is not one.
+    static let userAgent = "Capio/\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev") (macOS)"
 
     static func request(_ cfg: AmforaConfig, _ method: String, _ path: String,
                         query: [URLQueryItem] = [], json: [String: Any]? = nil) -> URLRequest {

@@ -32,8 +32,6 @@ pub enum SystemAudio {
 }
 
 impl SystemAudio {
-    pub const ALL: [SystemAudio; 3] = [SystemAudio::Off, SystemAudio::All, SystemAudio::App];
-
     /// Nothing stored, or something unknown, is off: a screencast never gets sound nobody asked for.
     pub fn from_stored(stored: Option<&str>) -> SystemAudio {
         match stored {
@@ -104,14 +102,6 @@ pub mod countdown {
         stored.filter(|s| CHOICES.contains(s)).unwrap_or(STANDARD)
     }
 
-    /// The clock chip in the ready bar: Off, 3, 5, 10 and round again.
-    pub fn next(after: u32) -> u32 {
-        match CHOICES.iter().position(|&c| c == after) {
-            Some(i) => CHOICES[(i + 1) % CHOICES.len()],
-            None => STANDARD,
-        }
-    }
-
     /// "Off" or "3 s", for the chip.
     pub fn title(seconds: u32) -> String {
         if seconds == 0 { "Off".into() } else { format!("{seconds} s") }
@@ -171,9 +161,10 @@ mod tests {
         assert_eq!(SystemAudio::from_stored(Some("loud")), SystemAudio::Off);
         assert_eq!(SystemAudio::from_stored(Some("all")), SystemAudio::All);
         assert_eq!(SystemAudio::from_stored(Some("app")), SystemAudio::App);
-        let titles: Vec<&str> = SystemAudio::ALL.iter().map(|s| s.title()).collect();
+        let all = [SystemAudio::Off, SystemAudio::All, SystemAudio::App];
+        let titles: Vec<&str> = all.iter().map(|s| s.title()).collect();
         assert_eq!(titles, ["Off", "All apps", "One app"]);
-        for s in SystemAudio::ALL {
+        for s in all {
             assert_eq!(SystemAudio::from_stored(Some(s.stored())), s);
         }
     }
@@ -193,9 +184,6 @@ mod tests {
         assert_eq!(countdown::value(Some(7)), 3);
         assert_eq!(countdown::value(Some(0)), 0);
         assert_eq!(countdown::value(Some(10)), 10);
-        let cycle: Vec<u32> = countdown::CHOICES.iter().map(|&c| countdown::next(c)).collect();
-        assert_eq!(cycle, [3, 5, 10, 0]);
-        assert_eq!(countdown::next(4), 3);
         assert_eq!(countdown::title(0), "Off");
         assert_eq!(countdown::title(10), "10 s");
     }

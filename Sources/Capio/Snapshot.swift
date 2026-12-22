@@ -56,84 +56,66 @@ enum Snapshot {
         NSApp.appearance = NSAppearance(named: .aqua)
         let scale: CGFloat = 2
         guard let screen = NSScreen.main, let desktop = drawDesktop(scale: scale) else { throw SnapshotError("no screen or desktop") }
-        let frozen = FrozenScreen(screen: screen, image: desktop, scale: scale, windows: [window])
-        let size = CGSize(width: 1440, height: 900)
+        let frozen = FrozenScreen(screen: screen, image: desktop, scale: scale, windows: [window], names: ["Ledger"])
+        let choosing = choose(on: frozen), canvas = choosing.windows[0].canvas, tools = choosing.bar.model.tools
 
-        let canvas = CanvasView(frozen: frozen)
-        let root = OverlayRoot(frozen: frozen, canvas: canvas)
-        root.frame = CGRect(origin: .zero, size: size)
-        let host = offscreenWindow(size: size)
-        host.contentView = root
-
-        canvas.demo(selection: nil, annotations: [], tool: nil, hover: window)
-        try save(overlay(root, frozen: frozen), dir, "1-idle")
+        canvas.demo(selection: nil, annotations: [], hover: window, name: "Ledger")
+        try await shoot(choosing, dir, "1-idle")
         canvas.quick = true
-        canvas.demo(selection: nil, annotations: [], tool: nil, hover: nil)
-        try save(overlay(root, frozen: frozen), dir, "1-idle-quick")
+        canvas.demo(selection: nil, annotations: [])
+        try await shoot(choosing, dir, "1-idle-quick")
         canvas.quick = false
-        canvas.demo(selection: selection, annotations: [], tool: nil)
-        try save(overlay(root, frozen: frozen), dir, "2-selected")
-        canvas.demo(selection: selection, annotations: marks, tool: .arrow)
-        try save(overlay(root, frozen: frozen), dir, "3-drawn")
+        canvas.demo(selection: selection, annotations: [])
+        try await shoot(choosing, dir, "2-selected")
+        canvas.demo(selection: selection, annotations: marks)
+        tools.pick(.arrow)
+        try await shoot(choosing, dir, "3-drawn")
+        tools.pick(nil)
 
         guard let exported = canvas.export() else { throw SnapshotError("export gave nothing") }
         try save(exported, dir, "4-export")
         let text = OCR.text(in: exported)
         try text.write(to: dir.appendingPathComponent("4-export-ocr.txt"), atomically: true, encoding: .utf8)
-        // Bar check: a selection down to the bottom (the bar must go above) and a thin one at the top (menu bar).
-        canvas.demo(selection: CGRect(x: 172, y: 420, width: 596, height: 470), annotations: [], tool: nil)
-        try save(overlay(root, frozen: frozen), dir, "2-selected-low")
-        canvas.demo(selection: CGRect(x: 0, y: 0, width: 1440, height: 24), annotations: [], tool: nil)
-        try save(overlay(root, frozen: frozen), dir, "2-selected-thin")
+        // A selection down to the bottom (the bar must go above), a thin one at the top (menu bar) and the whole screen (inside it).
+        canvas.demo(selection: CGRect(x: 172, y: 420, width: 596, height: 470), annotations: [])
+        try await shoot(choosing, dir, "2-selected-low")
+        canvas.demo(selection: CGRect(x: 0, y: 0, width: 1440, height: 24), annotations: [])
+        try await shoot(choosing, dir, "2-selected-thin")
+        canvas.demo(selection: canvas.bounds, annotations: [])
+        try await shoot(choosing, dir, "2-selected-screen")
 
         let thumb = Exporter.nsImage(exported, scale: scale)
-        let local = CaptureRecord(fileName: "Capio demo.png", kind: .screenshot, createdAt: Date(), bytes: 1, pixelWidth: 1, pixelHeight: 1)
+        let local = CaptureRecord(fileName: "Capio demo.png", kind: .screenshot, createdAt: Date(), bytes: 1_200_000, pixelWidth: exported.width, pixelHeight: exported.height)
         Toast.shared.demo(.saved("Screenshot saved", "On this Mac, copied to the clipboard."), thumbnail: thumb, record: local)
-        try save(try await render(ToastView(model: Toast.shared)), dir, "5-toast-saved")
-        Toast.shared.demo(.uploading(.screenshot, 0.64), thumbnail: thumb)
-        try save(try await render(ToastView(model: Toast.shared)), dir, "5-toast-uploading")
-        Toast.shared.demo(.link("https://files.example.net/v/k3x9m2p7qa"), thumbnail: thumb)
-        try save(try await render(ToastView(model: Toast.shared)), dir, "6-toast-link")
+        try save(try await render(ToastView(model: Toast.shared)), dir, "5-card")
+        Toast.shared.demo(.uploading(.screenshot, 0.64), thumbnail: thumb, record: local)
+        try save(try await render(ToastView(model: Toast.shared)), dir, "5-card-uploading")
+        Toast.shared.demo(.link("https://files.example.net/v/k3x9m2p7qa"), thumbnail: thumb, record: local)
+        try save(try await render(ToastView(model: Toast.shared)), dir, "6-card-link")
         Toast.shared.demo(.error("Upload failed", "Amfora answered 401: Invalid API key. The file is saved and on your clipboard."), thumbnail: nil)
-        try save(try await render(ToastView(model: Toast.shared)), dir, "7-toast-error")
+        try save(try await render(ToastView(model: Toast.shared)), dir, "7-notice-error")
 
         try seedHistory(exported: exported, scale: scale)
-        let library = Library()
-        let noop: (CaptureRecord) -> Void = { _ in }
-        let actions = HistoryActions(open: noop, reveal: noop, copyFile: noop, copyLink: noop, openLink: noop, upload: noop,
-                                     pin: noop, copyText: noop, delete: noop, deleteUpload: noop, openFolder: {}, settings: {})
-        try save(try await render(HistoryView(library: library, actions: actions), settle: 1.5), dir, "8-history")
-        try save(try await render(HistoryView(library: library, actions: actions, filter: .shared), settle: 1.5), dir, "8-history-public")
+        try await panes(desktop: desktop, scale: scale, into: dir)
         try await editing(into: dir, exported: exported, scale: scale)
         try await settingsWindow(into: dir)
 
         Toast.shared.demo(.updated("0.7.1"), thumbnail: nil)
-        try save(try await render(ToastView(model: Toast.shared)), dir, "11-toast-updated")
-        let update = UpdateInfo(version: "0.7.1", notes: ["Captures you throw away in Finder leave the overview right away.",
-                                                           "GIFs longer than a minute no longer stutter at the end."],
-                                archive: URL(fileURLWithPath: "/"), signature: "", size: 2_100_000)
-        let phases: [(String, UpdateController.Phase)] = [("available", .available(update)), ("downloading", .downloading(update, 0.62)),
-                                                          ("ready", .ready(update)), ("uptodate", .upToDate),
-                                                          ("failed", .failed("Could not check for updates", UpdateFailure.unavailable.localizedDescription))]
-        for (name, phase) in phases {
-            UpdateController.shared.demo(phase)
-            try save(try await render(UpdateView(model: UpdateController.shared)), dir, "11-update-\(name)")
-        }
+        try save(try await render(ToastView(model: Toast.shared)), dir, "11-notice-updated")
+        try await updateWindow(into: dir)
 
-        let recording = RecordingModel(kind: .screencast)
-        recording.elapsed = 12
-        recording.level = 0.6
-        try save(try await render(RecordingBar(model: recording, mic: {}, camera: {}, pause: {}, stop: {})), dir, "10-recording-bar")
         try await checkGIF(into: dir)
         try checkFormats(exported, scale: scale, into: dir)
-        try checkSelecting(canvas, in: host, into: dir)
+        try checkSelecting(canvas, in: choosing.windows[0], into: dir)
+        try await checkBarGoes()
+        try await checkKeys(frozen: frozen, into: dir)
+        choosing.bar.hide()
         try await checkToastPanel(into: dir)
         try await recordingScenes(frozen: frozen, into: dir)
         try await clipboardScenes(desktop: desktop, into: dir)
         try "ok \(Date())\n".write(to: dir.appendingPathComponent("DONE.txt"), atomically: true, encoding: .utf8)
     }
 
-    /// The real settings window, toolbar and all, one picture per tab; the window must resize with the pane.
     /// The real panel, first with a short text and then with a long one: the card has to stay 12 points under the
     /// menu bar and the panel has to hold all of its content, also when the text grows while it is on screen.
     static func checkToastPanel(into dir: URL) async throws {
@@ -147,94 +129,20 @@ enum Snapshot {
             ("long", { Toast.shared.showError("Upload failed", detail: "Amfora answered 401: Invalid API key. The file is saved and on your clipboard. Open Settings, Sharing, and paste a new key to try again.") }),
             ("short again", { Toast.shared.showInfo("Short", detail: "One line.") }),
         ]
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         for (name, show) in steps {
             show()
             try await Task.sleep(nanoseconds: 900_000_000)
             guard let frame = Toast.shared.panelFrame, let fit = Toast.shared.panelFit else { throw SnapshotError("toast panel is not there") }
             lines.append("\(name): top \(frame.maxY) height \(frame.height) content \(fit.height)")
             if abs(frame.maxY - want) > 0.5 { wrong.append("\(name): top \(frame.maxY), wanted \(want)") }
+            if NSApp.windows.contains(where: { $0.frame == frame && ($0.isKeyWindow || $0.canBecomeKey) }) { wrong.append("\(name): the notice can take the keyboard") }
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier != front { wrong.append("\(name): another app came to the front") }
             if frame.height + 0.5 < fit.height { wrong.append("\(name): panel \(frame.height) high, content needs \(fit.height)") }
         }
         Toast.shared.hide()
-        try lines.joined(separator: "\n").write(to: dir.appendingPathComponent("13-toast-panel.txt"), atomically: true, encoding: .utf8)
+        try lines.joined(separator: "\n").write(to: dir.appendingPathComponent("13-notice-panel.txt"), atomically: true, encoding: .utf8)
         guard wrong.isEmpty else { throw SnapshotError("toast panel: " + wrong.joined(separator: "; ")) }
-    }
-
-    /// Real mouse events on the canvas: a drag selects, a click picks the window or the screen, and after such a click
-    /// a drag still draws a selection of one's own (it used to move the picked one, which on a whole screen does nothing).
-    static func checkSelecting(_ canvas: CanvasView, in host: NSWindow, into dir: URL) throws {
-        func mouse(_ type: NSEvent.EventType, _ p: CGPoint) throws -> NSEvent {
-            // The canvas is flipped and fills the window: window coordinates count from the bottom.
-            guard let e = NSEvent.mouseEvent(with: type, location: CGPoint(x: p.x, y: canvas.bounds.height - p.y), modifierFlags: [], timestamp: 0,
-                                             windowNumber: host.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
-            else { throw SnapshotError("no mouse event") }
-            return e
-        }
-        func drag(_ a: CGPoint, _ b: CGPoint) throws {
-            canvas.mouseDown(with: try mouse(.leftMouseDown, a))
-            if a != b { canvas.mouseDragged(with: try mouse(.leftMouseDragged, b)) }
-            canvas.mouseUp(with: try mouse(.leftMouseUp, b))
-        }
-        var lines: [String] = []
-        var wrong: [String] = []
-        func expect(_ name: String, _ want: CGRect) {
-            lines.append("\(name): \(canvas.selection.map { "\($0)" } ?? "none")")
-            if canvas.selection != want { wrong.append("\(name): \(String(describing: canvas.selection)), wanted \(want)") }
-        }
-        let own = CGRect(x: 300, y: 200, width: 400, height: 250)
-        let inWindow = CGPoint(x: window.midX, y: window.midY)
-        let onDesktop = CGPoint(x: 6, y: canvas.bounds.height - 6)
-        guard !window.contains(onDesktop) else { throw SnapshotError("demo window covers the corner") }
-
-        canvas.demo(selection: nil, annotations: [], tool: nil)
-        try drag(own.origin, CGPoint(x: own.maxX, y: own.maxY))
-        expect("drag on a fresh overlay", own)
-        try drag(CGPoint(x: own.midX, y: own.midY), CGPoint(x: own.midX + 50, y: own.midY + 30))
-        expect("drag inside an own selection moves it", own.offsetBy(dx: 50, dy: 30))
-
-        canvas.demo(selection: nil, annotations: [], tool: nil)
-        try drag(inWindow, inWindow)
-        expect("click on a window", window)
-        try drag(own.origin, CGPoint(x: own.maxX, y: own.maxY))
-        expect("drag after a window click", own)
-
-        canvas.demo(selection: nil, annotations: [], tool: nil)
-        try drag(onDesktop, onDesktop)
-        expect("click on the desktop", canvas.bounds)
-        try drag(own.origin, CGPoint(x: own.maxX, y: own.maxY))
-        expect("drag after a whole screen click", own)
-
-        canvas.demo(selection: nil, annotations: [], tool: nil)
-        try lines.joined(separator: "\n").write(to: dir.appendingPathComponent("14-selecting.txt"), atomically: true, encoding: .utf8)
-        guard wrong.isEmpty else { throw SnapshotError("selecting: " + wrong.joined(separator: "; ")) }
-    }
-
-    static func settingsWindow(into dir: URL) async throws {
-        let (w, tabs) = SettingsWindow.make()
-        w.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
-        w.orderFront(nil)
-        defer { w.orderOut(nil) }
-        var heights: [CGFloat] = []
-        for tab in SettingsTab.allCases {
-            tabs.selectedTabViewItemIndex = tab.rawValue
-            try await Task.sleep(nanoseconds: 700_000_000)
-            guard let chrome = w.contentView?.superview, let image = try cache(chrome).cgImage else { throw SnapshotError("settings window has no frame view") }
-            try save(image, dir, "9-settings-\(tab.rawValue + 1)-\(tab.title.lowercased())")
-            heights.append(w.frame.height)
-        }
-        try "tabs \(tabs.tabViewItems.count) heights \(heights.map { Int($0) })\n".write(to: dir.appendingPathComponent("9-settings.txt"), atomically: true, encoding: .utf8)
-        // Opened straight on Sharing (no key yet), the window must already have that pane's size.
-        let (direct, _) = SettingsWindow.make(initial: .sharing)
-        direct.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
-        direct.orderFront(nil)
-        try await Task.sleep(nanoseconds: 400_000_000)
-        let born = direct.frame.height
-        direct.orderOut(nil)
-        try "opened on sharing \(Int(born))\n".write(to: dir.appendingPathComponent("9-settings-direct.txt"), atomically: true, encoding: .utf8)
-        guard abs(born - heights[SettingsTab.sharing.rawValue]) < 2 else { throw SnapshotError("opened on Sharing at \(born), pane is \(heights[SettingsTab.sharing.rawValue])") }
-        guard tabs.tabViewItems.count == SettingsTab.allCases.count, Set(heights).count > 1, heights.allSatisfy({ $0 > 150 && $0 < 800 }) else {
-            throw SnapshotError("settings window does not follow its panes: \(heights)")
-        }
     }
 
     /// Writes a 2 s test video (a square moving across) and turns it into a GIF: 30 frames at 15 a second, and again at 480 wide.
@@ -381,6 +289,29 @@ enum Snapshot {
         NSAttributedString(string: s, attributes: [.font: NSFont.systemFont(ofSize: size, weight: weight), .foregroundColor: color]).draw(at: p)
     }
 
+    /// The overlay with its bar as they are in the app, at a place where no screen is.
+    static func choose(on frozen: FrozenScreen, mode: CaptureMode = .capture) -> Choosing {
+        Choosing(shots: [frozen], mode: mode, frames: [CGRect(x: -20_000, y: -20_000, width: 1440, height: 900)])
+    }
+
+    /// The overlay over the desktop with the bar on it, after SwiftUI has had a moment to lay out.
+    static func shoot(_ c: Choosing, _ dir: URL, _ name: String, with more: [NSWindow] = []) async throws {
+        try await Task.sleep(nanoseconds: 350_000_000)
+        let w = c.windows[0], under = try overlay(w.root, frozen: w.canvas.frozen)
+        guard let ctx = CGContext(data: nil, width: under.width, height: under.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw SnapshotError("no bitmap") }
+        ctx.draw(under, in: CGRect(x: 0, y: 0, width: under.width, height: under.height))
+        let k = CGFloat(under.width) / w.frame.width
+        for panel in more + (c.bar.model.isShown ? [c.bar.panel] : []) + [ColourPanel.window].compactMap({ $0 }) {
+            guard let view = panel.contentView, let image = try cache(view).cgImage else { throw SnapshotError("no picture of a panel for \(name)") }
+            let f = panel.frame.offsetBy(dx: -w.frame.minX, dy: -w.frame.minY)
+            ctx.draw(image, in: CGRect(x: f.minX * k, y: f.minY * k, width: f.width * k, height: f.height * k))
+        }
+        guard let out = ctx.makeImage() else { throw SnapshotError("no image") }
+        try save(out, dir, name)
+    }
+
     static func offscreenWindow(size: CGSize) -> NSWindow {
         let w = NSWindow(contentRect: CGRect(origin: CGPoint(x: -20_000, y: -20_000), size: size), styleMask: .borderless,
                          backing: .buffered, defer: false)
@@ -391,6 +322,8 @@ enum Snapshot {
     /// The canvas and bar drawn over the frozen desktop.
     static func overlay(_ root: OverlayRoot, frozen: FrozenScreen) throws -> CGImage {
         root.layoutSubtreeIfNeeded()
+        let wasHidden = root.subviews.first?.isHidden ?? false
+        defer { root.subviews.first?.isHidden = wasHidden }
         let rep = try cache(root, hiding: root.subviews.first)
         let size = CGSize(width: rep.pixelsWide, height: rep.pixelsHigh)
         guard let top = rep.cgImage,
@@ -459,7 +392,7 @@ enum Snapshot {
                                      pixelWidth: exported.width, pixelHeight: exported.height)
             try store.add(seed.1.map { base.uploaded(link: $0, fileId: "f\(i)", shareId: "s\(i)", at: date) } ?? base)
         }
-        // Thrown away in Finder: must not show in 8-history (footer stays "4 captures · 2 public").
+        // Thrown away in Finder: the overview must not show it.
         try store.add(CaptureRecord(fileName: "Capio gone.png", kind: .screenshot, createdAt: now, bytes: 1,
                                     pixelWidth: exported.width, pixelHeight: exported.height))
     }

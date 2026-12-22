@@ -19,7 +19,20 @@ impl Tool {
     pub const ALL: [Tool; 7] =
         [Tool::Arrow, Tool::Rectangle, Tool::Pen, Tool::Text, Tool::Highlight, Tool::Number, Tool::Obfuscate];
 
-    /// Single letter shortcut, as in the tool menu.
+    /// The name in Settings, the same as on the Mac.
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Arrow => "arrow",
+            Tool::Rectangle => "rectangle",
+            Tool::Pen => "pen",
+            Tool::Text => "text",
+            Tool::Highlight => "highlight",
+            Tool::Number => "number",
+            Tool::Obfuscate => "obfuscate",
+        }
+    }
+
+    /// Single letter shortcut, as in the tool tip.
     pub fn key(self) -> char {
         match self {
             Tool::Arrow => 'a',
@@ -28,7 +41,7 @@ impl Tool {
             Tool::Text => 't',
             Tool::Highlight => 'h',
             Tool::Number => 'n',
-            Tool::Obfuscate => 'o',
+            Tool::Obfuscate => 'b',
         }
     }
 
@@ -40,7 +53,7 @@ impl Tool {
             Tool::Text => "Text",
             Tool::Highlight => "Highlight",
             Tool::Number => "Number",
-            Tool::Obfuscate => "Obfuscate",
+            Tool::Obfuscate => "Blur",
         }
     }
 
@@ -50,7 +63,8 @@ impl Tool {
         if chars.next().is_some() {
             return None;
         }
-        Tool::ALL.into_iter().find(|t| t.key() == c)
+        // O is what blur was called before 1.0 (obfuscate); it keeps working.
+        if c == 'o' { Some(Tool::Obfuscate) } else { Tool::ALL.into_iter().find(|t| t.key() == c) }
     }
 }
 
@@ -90,6 +104,10 @@ impl Rgba {
         0.299 * self.r + 0.587 * self.g + 0.114 * self.b
     }
 
+    /// So light that white next to it can not be read: such a mark gets dark around it.
+    pub fn is_pale(&self) -> bool {
+        self.luminance() > 0.647
+    }
 }
 
 pub struct Palette;
@@ -169,44 +187,22 @@ impl Annotation {
 }
 
 /// Sizes the drawing uses, the same on screen and in the exported picture.
-pub const LINE_WIDTH: f64 = 4.0;
-pub const TEXT_SIZE: f64 = 22.0;
-pub const NUMBER_RADIUS: f64 = 13.0;
+pub const LINE_WIDTH: f64 = 5.0;
+/// The white around a line, seen as half of what is left on both sides.
+pub const EDGE_WIDTH: f64 = 10.0;
+pub const TEXT_SIZE: f64 = 20.0;
+pub const NUMBER_RADIUS: f64 = 15.0;
+/// Around the words of a text mark.
+pub const TAG_PADDING: f64 = 11.0;
+pub const TAG_HEIGHT: f64 = 32.0;
+pub const TAG_RADIUS: f64 = 12.0;
 
-/// A tapered arrow pointing from `p` to `q`: thin tail, solid head. The outline, closed.
-pub fn arrow_outline(p: Point, q: Point) -> Vec<Point> {
-    let length = (q.x - p.x).hypot(q.y - p.y).max(1.0);
-    let head = (length * 0.4).max(12.0).min(26.0);
-    let half = head * 0.52;
-    let neck = 4.0;
-    let shape = [
-        (0.0, -1.5),
-        (length - head + 3.0, -neck),
-        (length - head, -half),
-        (length, 0.0),
-        (length - head, half),
-        (length - head + 3.0, neck),
-        (0.0, 1.5),
-    ];
-    let angle = (q.y - p.y).atan2(q.x - p.x);
-    let (sin, cos) = angle.sin_cos();
-    shape.iter().map(|(x, y)| Point::new(p.x + x * cos - y * sin, p.y + x * sin + y * cos)).collect()
-}
-
-#[cfg(test)]
-/// Whether `p` lies inside a closed outline (non zero winding, like CGPath.contains).
-pub fn outline_contains(outline: &[Point], p: Point) -> bool {
-    let mut winding = 0i32;
-    for (i, a) in outline.iter().enumerate() {
-        let b = outline[(i + 1) % outline.len()];
-        let side = (b.x - a.x) * (p.y - a.y) - (p.x - a.x) * (b.y - a.y);
-        if a.y <= p.y && b.y > p.y && side > 0.0 {
-            winding += 1;
-        } else if a.y > p.y && b.y <= p.y && side < 0.0 {
-            winding -= 1;
-        }
-    }
-    winding != 0
+/// The open head of an arrow from `p` to `q`: one wing, the point, the other wing. The shaft runs from `p` to `q`.
+pub fn arrow_head(p: Point, q: Point) -> [Point; 3] {
+    let (length, angle) = ((q.x - p.x).hypot(q.y - p.y), (q.y - p.y).atan2(q.x - p.x));
+    let head = (8.0 + length * 0.14).min(24.0);
+    let wing = |turn: f64| Point::new(q.x - (angle + turn).cos() * head, q.y - (angle + turn).sin() * head);
+    [wing(0.56), q, wing(-0.56)]
 }
 
 #[cfg(test)]
@@ -220,9 +216,10 @@ mod tests {
     #[test]
     fn letter_shortcuts() {
         assert_eq!(Tool::for_key("O"), Some(Tool::Obfuscate));
+        assert_eq!(Tool::for_key("b"), Some(Tool::Obfuscate));
         assert_eq!(Tool::for_key("x"), None);
         assert_eq!(Tool::for_key("ar"), None);
-        assert_eq!(Tool::ALL.map(Tool::key).iter().collect::<String>(), "arpthno");
+        assert_eq!(Tool::ALL.map(Tool::key).iter().collect::<String>(), "arpthnb");
     }
 
     #[test]
@@ -237,16 +234,18 @@ mod tests {
     }
 
     #[test]
-    fn arrow_tip_ends_at_the_target_with_a_wide_head() {
-        let arrow = arrow_outline(p(10.0, 10.0), p(110.0, 10.0));
-        assert!(outline_contains(&arrow, p(108.0, 10.0)) && !outline_contains(&arrow, p(115.0, 10.0)));
-        assert!(outline_contains(&arrow, p(90.0, 16.0)) && !outline_contains(&arrow, p(50.0, 18.0)));
+    fn arrow_ends_at_the_target_with_a_wide_open_head() {
+        let [a, tip, b] = arrow_head(p(10.0, 10.0), p(110.0, 10.0));
+        assert_eq!(tip, p(110.0, 10.0));
+        assert!(a.x < 95.0 && b.x < 95.0 && (a.y - b.y).abs() > 20.0 && (a.y + b.y - 20.0).abs() < 1e-9);
+        let short = arrow_head(p(0.0, 0.0), p(20.0, 0.0));
+        assert!(short[0].x > 5.0, "a short arrow keeps a shaft");
     }
 
     #[test]
-    fn text_halo_is_light_under_dark_colours() {
-        assert!(Palette::INDIGO.luminance() < 0.5 && Palette::RED.luminance() < 0.5);
-        assert!(Palette::YELLOW.luminance() > 0.5 && Palette::GREEN.luminance() > 0.5);
+    fn pale_colours_get_dark_around_them() {
+        assert!(!Palette::INDIGO.is_pale() && !Palette::RED.is_pale() && !Palette::GREEN.is_pale() && !Palette::PINK.is_pale());
+        assert!(Palette::YELLOW.is_pale() && Rgba::hex(0xFFFFFF).is_pale());
         assert_eq!(Palette::stored(9), Palette::INDIGO);
     }
 
