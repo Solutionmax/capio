@@ -8,7 +8,7 @@ use crate::core::geometry::{Point, Rect, Size};
 use crate::core::place::bar;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
-use gtk::{cairo, gdk, glib, graphene, pango};
+use gtk::{cairo, gdk, glib, graphene, gsk, pango};
 use std::cell::RefCell;
 
 type Draw = Box<dyn Fn(&gtk::Snapshot)>;
@@ -96,8 +96,15 @@ pub fn strips(r: &Rect, out: f64, within: f64, bounds: &Rect) -> (Rect, Vec<Rect
     (outer, around(&outer, &inner))
 }
 
-/// `typing`: the tag round the words that are being typed.
-pub fn draw(s: &gtk::Snapshot, c: &Canvas, dim: f64, typing: Option<Rect>) {
+/// The words that were read, for Text. Made once and kept: a whole screen of them is too much to draw for every frame.
+pub fn words(c: &Canvas) -> Option<gsk::RenderNode> {
+    let s = gtk::Snapshot::new();
+    c.draw_words(&s.append_cairo(&graphene(&c.bounds)), style::accent(), 0.31);
+    s.to_node()
+}
+
+/// `typing`: the tag round the words that are being typed. `words`: see above.
+pub fn draw(s: &gtk::Snapshot, c: &Canvas, dim: f64, typing: Option<Rect>, words: Option<&gsk::RenderNode>) {
     let dim = Rgba::new(4.0 / 255.0, 12.0 / 255.0, 18.0 / 255.0, if c.counting { dim.min(0.34) } else { dim });
     let card = gdk::RGBA::new(dim.r as f32, dim.g as f32, dim.b as f32, dim.a as f32);
     // Nothing of interest on this screen: the pointer or the selection is on another one.
@@ -111,11 +118,16 @@ pub fn draw(s: &gtk::Snapshot, c: &Canvas, dim: f64, typing: Option<Rect>) {
     for part in around(&c.bounds, &outer) {
         s.append_color(&card, &graphene(&part));
     }
-    if c.shows_marks() && c.selection.is_some() && (c.can_undo() || c.current.is_some() || typing.is_some()) {
+    let is_drawn = c.can_undo() || c.current.is_some() || typing.is_some() || c.hide.is_seen();
+    if c.shows_marks() && c.selection.is_some() && is_drawn {
         let cr = s.append_cairo(&graphene(&r.intersection(&c.bounds)));
         icons::rounded(&cr, r.x, r.y, r.w, r.h, corner);
         cr.clip();
-        render::draw_all(&cr, &c.marks());
+        // While it counts down the real screen is there, and what stood under a cover may be somewhere else by now.
+        render::draw_over(&cr, &c.marks(), |cr| if !c.counting { c.hide.draw_covers(cr) });
+        if !c.counting {
+            c.hide.draw_light(&cr, &r, 1.0, style::accent());
+        }
         if let Some(tag) = typing {
             draw_typing_tag(&cr, &tag, c.inks.get(Tool::Text));
         }
@@ -134,6 +146,9 @@ pub fn draw(s: &gtk::Snapshot, c: &Canvas, dim: f64, typing: Option<Rect>) {
     }
     if c.counting {
         return;
+    }
+    if let Some(node) = words {
+        s.append_node(node);
     }
     draw_tag(s, c, &r);
     if c.selection.is_none() && !c.is_selecting() {
@@ -223,14 +238,23 @@ fn paper(cr: &cairo::Context, r: &Rect) {
     let _ = cr.fill();
 }
 
-/// What is selected and how large it is, going along with the edge.
-fn draw_tag(s: &gtk::Snapshot, c: &Canvas, shown: &Rect) {
+/// The words in the tag, how high they are, and where it is when the edge is at `shown`.
+fn tag(c: &Canvas, shown: &Rect) -> (String, f64, Rect) {
     let (name, size) = c.tag();
     let text = if name.is_empty() { size } else { format!("{name}  {size}") };
     let (w, h) = text_size(&text, TAG_FONT, pango::Weight::Semibold);
     let size = Size::new(w.ceil() + 22.0, 28.0);
     let r = Rect::at(bar::tag(size, shown, &c.bounds, bar::TOP).0, size);
-    let r = Rect::new(r.x.round(), r.y.round(), r.w, r.h);
+    (text, h, Rect::new(r.x.round(), r.y.round(), r.w, r.h))
+}
+
+pub fn tag_frame(c: &Canvas, shown: &Rect) -> Rect {
+    tag(c, shown).2
+}
+
+/// What is selected and how large it is, going along with the edge.
+fn draw_tag(s: &gtk::Snapshot, c: &Canvas, shown: &Rect) {
+    let (text, h, r) = tag(c, shown);
     let cr = s.append_cairo(&graphene(&r));
     paper(&cr, &r);
     write(&cr, &text, TAG_FONT, pango::Weight::Semibold, Point::new(r.x + 11.0, r.mid_y() - h / 2.0), Rgba::gray(1.0, 1.0));

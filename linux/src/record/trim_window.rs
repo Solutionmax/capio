@@ -61,7 +61,7 @@ pub fn open(record: &CaptureRecord) {
         window.set_default_size(SIZE.0, SIZE.1);
         window.add_css_class("capio-trimmer");
         let wishes = me.clone();
-        let film = Film::new(&path, record.duration.unwrap_or(0.0), STRIP, move |wish| {
+        let film = Film::new(&path, record.duration.unwrap_or(0.0), STRIP, None, move |wish| {
             let Some(t) = wishes.upgrade() else { return };
             match wish {
                 Wish::Save => t.save(),

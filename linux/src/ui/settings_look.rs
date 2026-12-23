@@ -1,5 +1,6 @@
 //! Mirrors Capio/SettingsLook.swift: the pages Appearance and Screenshots.
 use crate::core::look::{Accent, hex_text};
+use crate::core::private_details::{CoverChoice, PrivateChoice};
 use crate::core::quality::{ImageFormat, ImageSize};
 use crate::ui::settings_parts::{choices, melt, note, row, rows, say, set_note, switch_row};
 use crate::ui::{quality_hints, scenery, settings_inks};
@@ -173,10 +174,26 @@ pub fn screenshots_page() -> gtk::Box {
             set_note(&line, size_hint(s), false);
         })
     };
+    let details = PrivateChoice::ALL.map(|c| (c, c.title().to_string()));
+    let covers = CoverChoice::ALL.map(|c| (c, c.title().to_string()));
+    let cover = CoverChoice::from_stored(&p.covers);
+    let cover_line = note(cover_hint(cover));
+    let details_choices = choices("Private details", &details, &PrivateChoice::from_stored(&p.private_details), |c| {
+        prefs::set(|p| p.private_details = c.stored().to_string())
+    });
+    let cover_choices = {
+        let line = cover_line.clone();
+        choices("What covers them", &covers, &cover, move |c| {
+            prefs::set(|p| p.covers = c.stored().to_string());
+            set_note(&line, cover_hint(c), false);
+        })
+    };
     rows(
         &[
             row("Save as", Some(&format_line), &[&format_choices]),
             row("Size", Some(&size_line), &[&size_choices]),
+            row("Private details", Some(&note("Addresses, numbers and keys in your picture")), &[&details_choices]),
+            row("What covers them", Some(&cover_line), &[&cover_choices]),
             row("Colours for drawing", Some(&note("Every tool keeps its own")), &[&settings_inks::wells()]),
             switch_row("Window shadow", "Around one window. In a JPEG it lies on white", p.window_shadow, |on| {
                 prefs::set(|p| p.window_shadow = on)
@@ -186,6 +203,10 @@ pub fn screenshots_page() -> gtk::Box {
         false,
         0,
     )
+}
+
+fn cover_hint(cover: CoverChoice) -> &'static str {
+    if cover == CoverChoice::Label { "A label says what was there" } else { "Nothing says what was there" }
 }
 
 fn size_hint(size: ImageSize) -> &'static str {

@@ -231,11 +231,18 @@ final class PageRun {
         let from = panels.stripRect
         let stitcher = stitcher
         if isKept { model.note = nil }
-        let picture = isKept ? await Task.detached(priority: .userInitiated) { stitcher.picture(isLast: true) }.value : nil
+        let hides = Prefs.privateDetails == .hide, scale = scale, turn = Clipboard.turn
+        // With Hide at once a page never exists uncovered, not even for the moment that it flies.
+        let made = isKept ? await Task.detached(priority: .userInitiated) { () -> (CGImage, CGImage, Bool)? in
+            guard !hides, let small = stitcher.picture(maxPixelWidth: PageStitcher.previewWidth) else {
+                return stitcher.picture(isLast: true).flatMap { Exporter.covered($0, scale: scale) }.map { ($0.image, Exporter.small($0.image, width: PageStitcher.previewWidth), $0.isRead) }
+            }
+            return stitcher.picture(isLast: true).map { ($0, small, true) }
+        }.value : nil
         panels.hide()
-        if let picture, let small = stitcher.picture(maxPixelWidth: PageStitcher.previewWidth) {
+        if let (picture, small, isRead) = made {
             Flight.launch(small, from: from, radius: 12)
-            library.saveScreenshot(picture, scale: scale, app: app)
+            library.saveScreenshot(picture, scale: scale, app: app, isRead: isRead, turn: turn)
         } else if wish != .cancel {
             Toast.shared.showError("Could not take the full page", detail: problem ?? "The picture could not be made.")
         }

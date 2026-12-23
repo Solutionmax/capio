@@ -77,6 +77,23 @@ pub mod bar {
         let beside = if right + size.w <= bounds.max_x() - 8.0 { right } else { left.max(bounds.min_x() + 8.0) };
         (Point::new(beside, s.min_y().max(bounds.min_y() + 6.0).min(bounds.max_y() - size.h - 6.0)), false)
     }
+
+    /// The pill about private details: at the other corner of the selection, on the line of the tag. Never over the tag.
+    pub fn pill(size: Size, s: &Rect, tag: &Rect, bounds: &Rect) -> Point {
+        // Outside, next to the tag, or under it when the selection is too narrow for the two.
+        let is_inside = tag.min_y() >= s.min_y() && tag.min_x() >= s.min_x() && tag.max_x() <= s.max_x();
+        let y = tag.mid_y() - size.h / 2.0;
+        let right = s.max_x() - if is_inside { 14.0 } else { 0.0 } - size.w;
+        if is_inside && right < tag.max_x() + 10.0 {
+            return Point::new(right.max(bounds.min_x() + 10.0), tag.max_y() + 8.0);
+        }
+        let (x, last) = (right.max(tag.max_x() + 10.0), bounds.max_x() - size.w - 10.0);
+        if x <= last {
+            return Point::new(x, y);
+        }
+        // Against the side of the screen the tag has the last word: then the pill is on its left.
+        Point::new(if last >= tag.max_x() + 10.0 { last } else { (tag.min_x() - 10.0 - size.w).max(bounds.min_x() + 10.0) }, y)
+    }
 }
 
 /// How large the webcam bubble is and where it goes in the recorded area.
@@ -228,6 +245,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_pill_is_free_of_the_tag_and_on_the_screen() {
+        let screen = Rect::new(0.0, 0.0, 1440.0, 900.0);
+        let (pill, tag) = (Size::new(210.0, 34.0), Size::new(86.0, 28.0));
+        let area = Rect::new(84.0, 239.0, 426.0, 366.0);
+        for (x, y, w, h) in [
+            (84.0, 239.0, 426.0, 366.0), (0.0, 0.0, 1440.0, 900.0), (0.0, 0.0, 300.0, 200.0), (1380.0, 400.0, 60.0, 60.0), (0.0, 300.0, 40.0, 40.0),
+            (100.0, 780.0, 200.0, 120.0), (100.0, 700.0, 600.0, 200.0), (1200.0, 20.0, 240.0, 300.0), (600.0, 100.0, 80.0, 700.0),
+        ] {
+            let s = Rect::new(x, y, w, h);
+            let t = Rect::at(bar::tag(tag, &s, &screen, bar::TOP).0, tag);
+            let r = Rect::at(bar::pill(pill, &s, &t, &screen), pill);
+            assert!(holds(&screen, &r) && !r.intersects(&t), "{s:?}: pill {r:?} tag {t:?}");
+        }
+        assert_eq!(bar::pill(pill, &area, &Rect::new(84.0, 199.0, 86.0, 28.0), &screen), Point::new(300.0, 196.0));
     }
 
     #[test]

@@ -45,6 +45,8 @@ final class ClearWindow: NSWindow {
     private var home: NSRect?
     /// Told when it can be seen and when it can not: closed, in the Dock, or all of it behind something else.
     var onSeen: ((Bool) -> Void)?
+    /// Asked before it closes, whichever way: false when there is something to ask first.
+    var mayClose: () -> Bool = { true }
 
     /// `size` is the largest it gets. `lights`: with the three buttons of macOS; without them the content has a button that closes it.
     init<Content: View>(title: String, size: CGSize, radius: CGFloat, lights: Bool, content: Content) {
@@ -122,6 +124,7 @@ final class ClearWindow: NSWindow {
 
     /// Back to where it came from. The delegate hears of it when it is gone.
     override func close() {
+        guard mayClose() else { return }
         guard isVisible, !isMiniaturized, !Theme.isCalm else { leave(); return }
         guard !isLeaving else { return }
         isLeaving = true
@@ -193,6 +196,8 @@ final class ClearWindow: NSWindow {
 
     private func move(_ dt: CGFloat) -> Bool {
         place = place.stepped(dt)
+        // Exactly there: a scale of almost 1 puts text fields half a point off.
+        if place.isAtRest { place = SpringRect(place.target, radius: place.radius.target) }
         put()
         if !isLeaving, abs(place.rect.width - model.width) < model.width * 0.1 { lights(shown: true, slowly: true) }
         isMoving = !place.isAtRest
@@ -278,7 +283,7 @@ private final class ClearModel: ObservableObject {
 
     func set(radius r: CGFloat, scale k: CGFloat) {
         if abs(r - radius) > 0.1 { radius = r }
-        if abs(k - scale) > 0.0005 { scale = k }
+        if abs(k - scale) > 0.0005 || k == 1 && scale != 1 { scale = k }
     }
 
     func set(isIn on: Bool) {

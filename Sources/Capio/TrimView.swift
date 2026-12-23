@@ -52,7 +52,7 @@ struct TrimView: View {
     private func value(_ s: String) -> Text { Text(s).foregroundStyle(.primary).fontWeight(.semibold) }
 }
 
-/// Play, the film strip and the time | delete | Save.
+/// Play, the film strip and the time | the zoom, when there were clicks | delete | Save.
 struct TrimPods: View {
     @ObservedObject var model: TrimModel
     var stripWidth: CGFloat = 430
@@ -60,6 +60,8 @@ struct TrimPods: View {
     var hasKeys = false
     let delete: () -> Void
     let save: () -> Void
+    /// What the switch adds to the width.
+    static let zoomWidth: CGFloat = 178 + BarPlace.podGap
 
     var body: some View {
         HStack(spacing: BarPlace.podGap) {
@@ -70,6 +72,7 @@ struct TrimPods: View {
                     .frame(minWidth: 44).padding(.leading, 20).padding(.trailing, 8)
                     .accessibilityLabel("Length \(CaptureNaming.duration(model.range.length))")
             }
+            if model.zoom != nil { Pod { zoom } }
             Pod { GlassButton(symbol: "trash", tip: "Delete", action: delete) }
             GoButton(title: model.isSaving ? "Saving" : "Save", key: model.isSaving ? nil : "⏎", height: BarPlace.height, action: save)
                 .keyboardShortcut(hasKeys ? .defaultAction : nil).tip("Keep what is between the grips (Return)")
@@ -79,9 +82,36 @@ struct TrimPods: View {
         .environment(\.colorScheme, .dark)
     }
 
+    private var zoom: some View {
+        Toggle(isOn: Binding(get: { model.isZoomed }, set: { model.set(zoom: $0) })) {
+            Text("Zoom to clicks").font(.system(size: 14, weight: .semibold)).fixedSize()
+        }
+        .toggleStyle(HUDSwitch()).padding(.leading, 12).padding(.trailing, 2)
+        .tip(model.isZoomed ? "The video goes closer to where you clicked (Z)" : "Go closer to where you clicked (Z)")
+    }
+
     private var play: some View {
         GlassButton(symbol: model.isPlaying ? "pause.fill" : "play.fill", tip: model.isPlaying ? "Pause (Space)" : "Play (Space)") { model.pressPlay() }
             .keyboardShortcut(hasKeys ? KeyboardShortcut(.space, modifiers: []) : nil)
+    }
+}
+
+/// A switch on dark glass: the words are part of it, and on is the accent.
+private struct HUDSwitch: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button { configuration.isOn.toggle() } label: {
+            HStack(spacing: 11) {
+                configuration.label
+                Capsule().fill(configuration.isOn ? Theme.accentColor : .white.opacity(0.2)).frame(width: 40, height: 24)
+                    .overlay(alignment: configuration.isOn ? .trailing : .leading) {
+                        Circle().fill(.white).frame(width: 19, height: 19).padding(2.5).shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+                    }
+            }
+            .frame(minHeight: HUD.button).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .animation(Theme.spring(0.3, damping: 0.7), value: configuration.isOn)
+        .accessibilityRepresentation { Toggle(isOn: configuration.$isOn) { configuration.label } }
     }
 }
 

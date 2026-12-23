@@ -1,6 +1,6 @@
 [package]
 name = "capio"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Screenshots, screencasts and GIFs, with links through your own Amfora"
 license = "MIT"
@@ -20,6 +20,7 @@ ureq = { version = "3", features = ["json"] }
 ed25519-dalek = "3"
 sha2 = "0.11"
 png = "0.18"
+rqrr = { version = "0.11", default-features = false }
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1", features = ["derive"] }
@@ -29,6 +30,8 @@ chrono = { version = "0.4", features = ["serde"] }
 async-channel = "2"
 glib-unix = "0.22"
 pangocairo = "0.22"
+# Only for the feature: GTK brings the crate itself. A step guide is saved as PDF with it.
+cairo-rs = { version = "0.22", features = ["pdf", "v1_16"] }
 
 [profile.release]
 opt-level = 3

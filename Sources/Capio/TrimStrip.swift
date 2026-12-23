@@ -14,11 +14,11 @@ enum TrimStrip {
 
     private(set) static var current: TrimStage?
 
-    /// `area`: what was recorded, in Cocoa screen coordinates. `onDone` always comes, once.
-    static func show(video: URL, area: CGRect, screen: NSScreen, onDone: @escaping (TrimStrip.Result) -> Void) {
+    /// `area`: what was recorded, in Cocoa screen coordinates. `zoom`: the way to the clicks, when there were any. `onDone` always comes, once.
+    static func show(video: URL, area: CGRect, screen: NSScreen, zoom: VideoZoom? = nil, onDone: @escaping (TrimStrip.Result) -> Void) {
         // One at a time: an older one keeps what it has.
         current?.finish(.keep(nil))
-        let stage = TrimStage(video: video, area: area, screen: screen) { result in
+        let stage = TrimStage(video: video, area: area, screen: screen, zoom: zoom) { result in
             current = nil
             onDone(result)
         }
@@ -43,10 +43,10 @@ final class TrimStage {
     /// Whether the buttons are in view.
     final class Shown: ObservableObject { @Published var isOn = false }
 
-    init(video: URL, area: CGRect, screen: NSScreen, onDone: @escaping (TrimStrip.Result) -> Void) {
+    init(video: URL, area: CGRect, screen: NSScreen, zoom: VideoZoom? = nil, onDone: @escaping (TrimStrip.Result) -> Void) {
         self.area = area
         self.onDone = onDone
-        model = TrimModel(url: video)
+        model = TrimModel(url: video, zoom: zoom)
         model.loops = true
         picture = AVPlayerLayer(player: model.player)
         veil = NSPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -73,7 +73,7 @@ final class TrimStage {
         pods.contentView = host
         pods.setAccessibilityLabel("Capio trim")
         let selection = CGRect(x: area.minX - screen.frame.minX, y: screen.frame.maxY - area.maxY, width: area.width, height: area.height)
-        let bar = BarPlace.frame(selection: selection, width: width + 325, in: CGRect(origin: .zero, size: screen.frame.size), top: screen.safeAreaInsets.top)
+        let bar = BarPlace.frame(selection: selection, width: width + 325 + (zoom == nil ? 0 : TrimPods.zoomWidth), in: CGRect(origin: .zero, size: screen.frame.size), top: screen.safeAreaInsets.top)
         pods.setFrame(NSRect(x: screen.frame.minX + bar.minX - Self.room, y: screen.frame.maxY - bar.maxY - Self.room,
                              width: bar.width + 2 * Self.room, height: bar.height + 2 * Self.room), display: false)
     }
@@ -106,6 +106,7 @@ final class TrimStage {
         case 124: model.step(0.1)
         case 34: model.cutHere(start: true) // I
         case 31: model.cutHere(start: false) // O
+        case 6 where model.zoom != nil: model.set(zoom: !model.isZoomed) // Z
         case 51 where e.modifierFlags.contains(.command): finish(.delete)
         default: return false
         }

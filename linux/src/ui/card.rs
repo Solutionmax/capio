@@ -3,7 +3,7 @@
 use super::sheet::{self, Paint};
 use super::style;
 use super::toast::{self, Phase};
-use crate::capture::icons;
+use crate::capture::{again, icons};
 use crate::core::annotation::Rgba;
 use crate::core::geometry::Rect;
 use crate::core::history::{CaptureKind, CaptureRecord, naming};
@@ -16,7 +16,7 @@ pub const WIDTH: i32 = 300;
 pub const RADIUS: f64 = 22.0;
 /// The white edge around the picture.
 pub const EDGE: f64 = 3.0;
-const BAR: i32 = 46;
+pub const BAR: i32 = 46;
 const NOTICE: i32 = 330;
 /// A picture dragged out hangs under the pointer this wide.
 const DRAGGED: f64 = 180.0;
@@ -25,6 +25,9 @@ const CSS: &str = r#"
 .capio-card { font-family: Inter, "Adwaita Sans", Cantarell, Ubuntu, sans-serif; }
 .capio-card .shot { opacity: 0; }
 .capio-card.landed .shot { opacity: 1; }
+.capio-card .earlier { opacity: 0; transition: opacity 200ms ease-out 120ms, transform 460ms cubic-bezier(0.3, 1.5, 0.5, 1) 120ms; }
+.capio-card.landed .earlier { opacity: 1; transform: translate(-13px, 9px) rotate(-3.5deg); }
+.calm .capio-card .earlier { transition: none; }
 .capio-card .tag { font-size: 12px; font-weight: 600; color: white; background-color: rgba(12,18,25,0.84);
   border-radius: 13px; padding: 4px 10px; margin: 9px; font-feature-settings: "tnum"; }
 .capio-card .tag .ok { color: @hud_ok; }
@@ -42,6 +45,11 @@ button.capio-link:hover { filter: brightness(1.06); }
 button.capio-link:active { filter: brightness(0.94); }
 button.capio-link:focus-visible { outline: 2px solid @accent_lit; outline-offset: 2px; }
 button.capio-link .rim { border-radius: 23px; box-shadow: inset 0 1px 0 rgba(255,255,255,0.5), inset 0 0 0 1px rgba(255,255,255,0.14); }
+.capio-card .capio-hud.pair { padding: 0; }
+.shown .capio-card .drop.pair { transition-delay: 260ms; }
+button.capio-pair { all: unset; min-height: 46px; border-radius: 23px; font-size: 14px; font-weight: 600; }
+button.capio-pair:hover { background-color: rgba(255,255,255,0.12); }
+button.capio-pair:focus-visible { outline: 2px solid @accent_lit; outline-offset: 2px; }
 button.capio-link.done { color: #0C5A2A; background: linear-gradient(#DDF6E5, #BFEACB); box-shadow: 0 6px 18px rgba(18,115,56,0.24); }
 button.capio-link.plain { background: #333D4A; box-shadow: 0 6px 18px rgba(0,0,0,0.3); }
 .capio-notice { border-radius: 22px; padding: 13px 18px 14px 14px; }
@@ -58,6 +66,7 @@ pub type Glyph = &'static [(&'static str, bool)];
 const LINK: Glyph = &[("M8.5 11.5a3 3 0 0 0 4.3 0l2.5-2.5a3 3 0 0 0-4.3-4.3l-1 1M11.5 8.5a3 3 0 0 0-4.3 0L4.7 11a3 3 0 0 0 4.3 4.3l1-1", false)];
 const CHECK: Glyph = &[("M4.5 10.5l3.7 3.7 7.3-8", false)];
 const PENCIL: &str = "M4 16l.8-3.5L13 4.3l2.7 2.7-8.2 8.2z";
+const PAIR: Glyph = &[("M4.8 3.4h10.4a1.3 1.3 0 0 1 1.3 1.3v2.9a1.3 1.3 0 0 1-1.3 1.3H4.8a1.3 1.3 0 0 1-1.3-1.3V4.7a1.3 1.3 0 0 1 1.3-1.3zM4.8 11.1h10.4a1.3 1.3 0 0 1 1.3 1.3v2.9a1.3 1.3 0 0 1-1.3 1.3H4.8a1.3 1.3 0 0 1-1.3-1.3v-2.9a1.3 1.3 0 0 1 1.3-1.3z", false)];
 const DRAW: Glyph = &[(PENCIL, true), (PENCIL, false)];
 const TRIM: Glyph = &[("M4 14.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0M12 14.5a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7.2 12.9 13.5 4M12.8 12.9 6.5 4", false)];
 const FOLDED: &str = "M3 6.3a1.8 1.8 0 0 1 1.8-1.8h3l1.8 2h5.6A1.8 1.8 0 0 1 17 8.3v5.4a1.8 1.8 0 0 1-1.8 1.8H4.8A1.8 1.8 0 0 1 3 13.7z";
@@ -145,12 +154,19 @@ impl Card {
         shot.add_overlay(&said);
         connect_drag(&shot, record, picture);
         connect_menu(&shot, record);
-        widget.append(&shot);
+        let before = again::shot_before(record.id).map(|b| b.picture);
+        match before.as_ref().zip(picture) {
+            Some((before, picture)) => widget.append(&over(&shot, before, picture)),
+            None => widget.append(&shot),
+        }
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 7);
         let link = LinkButton::new(record);
         row.append(&link.button);
         row.append(&others(record));
         widget.append(&row);
+        if before.is_some() {
+            widget.append(&pair_button(record));
+        }
         let card = Card { widget, said, link };
         card.set(phase, record);
         card
@@ -164,10 +180,7 @@ impl Card {
         if let Phase::TrimmedLink(_, detail) = phase {
             self.said.append(&gtk::Label::new(Some(detail)));
         } else {
-            let check = glyph(CHECK, 14, 2.6);
-            check.add_css_class("ok");
-            self.said.append(&check);
-            self.said.append(&gtk::Label::new(Some("Copied")));
+            fill_copied(&self.said);
         }
         let spoken = match phase {
             Phase::Saved(title, detail) | Phase::TrimmedLink(title, detail) => format!("{title}. {detail}"),
@@ -180,6 +193,51 @@ impl Card {
     pub fn progress(&self, p: f64, record: &CaptureRecord) {
         self.link.progress(p, record);
     }
+}
+
+/// The picture of this area before this one peeks out behind it, a little turned.
+fn over(shot: &gtk::Overlay, before: &gdk::Texture, picture: &gdk::Texture) -> gtk::Overlay {
+    let (w, h) = size_of(picture.width().into(), picture.height().into());
+    let before = before.clone();
+    let earlier = Paint::new(w, h, move |s, w, h| sheet::sheet(s, &before, &Rect::new(0.0, 0.0, w, h), RADIUS, EDGE, 0.3));
+    earlier.add_css_class("earlier");
+    let both = gtk::Overlay::new();
+    both.set_child(Some(&earlier));
+    both.add_overlay(shot);
+    both
+}
+
+/// The whole width of the card: what changed, in one picture.
+fn pair_button(record: &CaptureRecord) -> gtk::Box {
+    let words = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    words.set_halign(gtk::Align::Center);
+    words.append(&glyph(PAIR, 18, 1.6));
+    words.append(&gtk::Label::new(Some("Before and after")));
+    let b = gtk::Button::builder().child(&words).hexpand(true).build();
+    b.add_css_class("capio-pair");
+    b.set_tooltip_text(Some("Both pictures of this area in one, as a new screenshot"));
+    b.update_property(&[gtk::accessible::Property::Label("Before and after")]);
+    let r = record.clone();
+    b.connect_clicked(move |_| again::pair(crate::library::record(r.id).as_ref().unwrap_or(&r)));
+    let pod = gtk::Box::default();
+    ["capio-hud", "drop", "pair"].iter().for_each(|c| pod.add_css_class(c));
+    pod.append(&b);
+    pod
+}
+
+fn fill_copied(tag: &gtk::Box) {
+    let check = glyph(CHECK, 14, 2.6);
+    check.add_css_class("ok");
+    tag.append(&check);
+    tag.append(&gtk::Label::new(Some("Copied")));
+}
+
+/// It is on the clipboard.
+pub fn copied_tag() -> gtk::Box {
+    let tag = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+    tag.add_css_class("tag");
+    fill_copied(&tag);
+    tag
 }
 
 fn size_text(r: &CaptureRecord) -> String {

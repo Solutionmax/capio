@@ -8,7 +8,8 @@ use super::{Mode, colour_panel, tools};
 use crate::core::annotation::Tool;
 use crate::core::geometry::Rect;
 use crate::core::history::CaptureKind;
-use crate::core::recording_choices::{MicChoice, SystemAudio};
+use crate::core::recording_choices::{KeysChoice, MicChoice, SystemAudio};
+use crate::helper::watch::KeysReach;
 use crate::record::bar::{Actions, BarState, RecordingRows};
 use gtk::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
@@ -105,6 +106,7 @@ fn preview_bar() {
         toggle_mic: run.clone(),
         toggle_computer: run.clone(),
         toggle_camera: run.clone(),
+        toggle_keys: run.clone(),
         choose_mic: choose.clone(),
         choose_computer: choose.clone(),
         choose_camera: choose.clone(),
@@ -120,6 +122,9 @@ fn preview_bar() {
         computer_note: Some("Not playing now".into()),
         cam_note: None,
         countdown: 3,
+        keys: KeysChoice::Shortcuts,
+        keys_reach: KeysReach::All,
+        keys_note: None,
     }, None);
     bar.set_sources("video", Some(sources.widget.clone().upcast()));
     wait(100);

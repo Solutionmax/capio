@@ -11,6 +11,10 @@ final class LookModel: ObservableObject {
     let tools = DrawModel()
     let player = LookPlayer()
     @Published var hasMarks = false
+    let background = BackgroundModel()
+    @Published var hasBackground = false
+    /// The picture has see through edges of its own.
+    @Published var isCut = false
     /// The marks are on the clipboard: closing loses nothing the user did not take along.
     @Published var isCopied = false
     /// "Discard your drawings?" instead of the buttons.
@@ -30,7 +34,9 @@ final class LookModel: ObservableObject {
         self.url = url
     }
 
-    var hasUnsaved: Bool { hasMarks && !isCopied }
+    /// Something that is not in the file.
+    var hasChanges: Bool { hasMarks || hasBackground }
+    var hasUnsaved: Bool { hasChanges && !isCopied }
 
     /// Copied: a tick for a moment.
     func tick() {
@@ -45,13 +51,25 @@ final class LookModel: ObservableObject {
 /// The groups of glass under the picture.
 struct LookPods: View {
     @ObservedObject var model: LookModel
+    @ObservedObject var background: BackgroundModel
     @State private var isIn = Theme.isCalm
+    static let gap: CGFloat = 10
+
+    init(model: LookModel) {
+        self.model = model
+        background = model.background
+    }
 
     private var kind: CaptureKind { model.record.kind }
 
     var body: some View {
-        HStack(spacing: 8) {
-            if model.asks { question } else { buttons }
+        VStack(spacing: Self.gap) {
+            if background.showsPanel, !model.asks {
+                BackgroundPanel(model: background, isCut: model.isCut).transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
+            }
+            HStack(spacing: 8) {
+                if model.asks { question } else { buttons }
+            }
         }
         .fixedSize()
         .padding(HUD.room)
@@ -59,7 +77,9 @@ struct LookPods: View {
         .animation(Theme.spring(0.36, damping: 0.74), value: isIn)
         .animation(Theme.isCalm ? nil : .easeOut(duration: 0.14), value: model.isGone)
         .animation(Theme.spring(0.3), value: model.asks)
-        .animation(Theme.spring(0.3), value: model.hasMarks)
+        .animation(Theme.spring(0.3), value: model.hasChanges)
+        .animation(Theme.spring(0.32, damping: 0.82), value: background.showsPanel)
+        .frame(maxHeight: .infinity, alignment: .bottom)
         .task {
             try? await Task.sleep(for: .seconds(0.12))
             isIn = true
@@ -73,17 +93,18 @@ struct LookPods: View {
         case .gif: EmptyView()
         }
         Pod {
+            if kind == .screenshot { GlassButton(symbol: "photo.artframe", tip: "Background  G", isOn: background.showsPanel, soft: true, action: background.toggle) }
             GlassButton(symbol: model.isTicked ? "checkmark" : "square.on.square", tip: "Copy  ⌘C", action: model.onCopy)
             if kind == .screencast { GlassButton(symbol: "scissors", tip: "Trim", action: model.onTrim) }
             GlassButton(symbol: "trash", tip: "Delete  ⌘⌫", action: model.onDelete)
         }
-        GoButton(title: model.hasMarks ? "Save" : "Done", key: "⏎", height: HUD.pod, action: model.onDone)
-            .tip(model.hasMarks ? "Save as a new screenshot, the original stays as it is" : "Close  esc")
+        GoButton(title: model.hasChanges ? "Save" : "Done", key: "⏎", height: HUD.pod, action: model.onDone)
+            .tip(model.hasChanges ? "Save as a new screenshot, the original stays as it is" : "Close  esc")
     }
 
     @ViewBuilder private var question: some View {
         Pod {
-            Text("Discard your drawings?").font(.system(size: 14.5, weight: .semibold)).padding(.horizontal, 12)
+            Text(model.hasMarks ? "Discard your drawings?" : "Discard the background?").font(.system(size: 14.5, weight: .semibold)).padding(.horizontal, 12)
             GlassButton(title: "Discard", tip: "Discard  ⌘D", action: model.onDiscard)
         }
         GoButton(title: "Keep editing", key: "⏎", height: HUD.pod) { model.asks = false }

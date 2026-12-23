@@ -1,5 +1,5 @@
-//! Mirrors Capio/Countdown.swift: a large number in a dark circle, and a red line that runs round the area once while it
-//! counts, so you see the time without looking at the number. The numbers themselves (choices, words, where a running
+//! Mirrors Capio/Countdown.swift: a large number in a dark circle, and a line that runs round the area once while it
+//! counts (red for a recording, the accent for a screenshot), so you see the time without looking at the number. The numbers themselves (choices, words, where a running
 //! countdown is) are in `core::recording_choices::countdown`.
 use super::canvas_drawing::{graphene, set, strips};
 use super::{icons, style};
@@ -8,7 +8,7 @@ use crate::core::geometry::Rect;
 use gtk::prelude::*;
 use gtk::{cairo, pango};
 
-const RED: Rgba = Rgba::hex(0xF0372F);
+pub const RED: Rgba = Rgba::hex(0xF0372F);
 const DISC: Rgba = Rgba::new(10.0 / 255.0, 20.0 / 255.0, 28.0 / 255.0, 0.62);
 
 /// A running countdown: the number, how far its second is, and how far all of it is (0 to 1).
@@ -17,6 +17,7 @@ pub struct Count {
     pub number: u32,
     pub second: f64,
     pub all: f64,
+    pub line: Rgba,
 }
 
 /// How large and how clear a number is: it comes in large, falls into place and fades at the end of its second.
@@ -32,7 +33,7 @@ pub fn draw(s: &gtk::Snapshot, area: &Rect, radius: f64, bounds: &Rect, now: Cou
     let r = area.inset(-2.0, -2.0).intersection(&bounds.inset(2.5, 2.5));
     let corner = (radius + 2.0).min(r.w / 2.0).min(r.h / 2.0).max(0.0);
     for part in strips(&r, 6.0, 6.0 + corner, bounds).1 {
-        draw_line(&s.append_cairo(&graphene(&part)), &r, corner, now.all.clamp(0.0, 1.0));
+        draw_line(&s.append_cairo(&graphene(&part)), &r, corner, now);
     }
     // It is over: the line is all the way round, the recording starts.
     if now.number == 0 {
@@ -53,12 +54,13 @@ pub fn draw(s: &gtk::Snapshot, area: &Rect, radius: f64, bounds: &Rect, now: Cou
     pangocairo::functions::show_layout(&cr, &digits);
 }
 
-fn draw_line(cr: &cairo::Context, r: &Rect, corner: f64, all: f64) {
+fn draw_line(cr: &cairo::Context, r: &Rect, corner: f64, now: Count) {
     use std::f64::consts::{FRAC_PI_2, TAU};
     icons::rounded(cr, r.x, r.y, r.w, r.h, corner);
     cr.set_line_width(2.0);
     set(cr, Rgba::gray(1.0, 0.55));
     let _ = cr.stroke();
+    let all = now.all.clamp(0.0, 1.0);
     if all <= 0.0 {
         return;
     }
@@ -74,7 +76,7 @@ fn draw_line(cr: &cairo::Context, r: &Rect, corner: f64, all: f64) {
     cr.set_dash(&[length * all, length * 2.0], 0.0);
     cr.set_line_width(5.0);
     cr.set_line_cap(cairo::LineCap::Round);
-    set(cr, RED);
+    set(cr, now.line);
     let _ = cr.stroke();
 }
 

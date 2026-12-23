@@ -76,7 +76,7 @@ fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
 
 /// True while the user selects an area, records or draws, or while something is being saved; nothing pops up or restarts then.
 fn is_busy() -> bool {
-    crate::record::is_recording() || crate::capture::is_busy() || crate::library::is_busy() || crate::ui::look::has_unsaved()
+    crate::record::is_recording() || crate::capture::is_busy() || crate::library::is_busy() || crate::ui::look::has_unsaved() || crate::ui::guide::is_busy()
 }
 
 fn window_open() -> bool {

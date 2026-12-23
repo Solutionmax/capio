@@ -21,7 +21,7 @@ install -Dm644 packaging/net.solutionmax.capio.install-update.policy "$root/usr/
 install -Dm644 packaging/icons/net.solutionmax.capio-symbolic.svg "$root/usr/share/icons/hicolor/symbolic/apps/net.solutionmax.capio-symbolic.svg"
 ext="$root/usr/share/gnome-shell/extensions/capio@solutionmax.net"
 install -Dm644 helper/capio@solutionmax.net/metadata.json "$ext/metadata.json"
-install -Dm644 helper/capio@solutionmax.net/extension.js "$ext/extension.js"
+for f in extension watch keys; do install -Dm644 "helper/capio@solutionmax.net/$f.js" "$ext/$f.js"; done
 install -Dm644 helper/capio@solutionmax.net/icons/capio-symbolic.svg "$ext/icons/capio-symbolic.svg"
 sed -i "s/\"version-name\": \"[^\"]*\"/\"version-name\": \"$version\"/" "$ext/metadata.json"
 size="$(du -sk --apparent-size "$root/usr" | cut -f1)"

@@ -28,11 +28,14 @@ const GNOME_SCHEMAS: [&str; 3] =
     ["org.gnome.desktop.wm.keybindings", "org.gnome.shell.keybindings", "org.gnome.settings-daemon.plugins.media-keys"];
 
 /// The order of the bar; the clipboard last.
-const ORDER: [ShortcutAction; 7] = [
+const ORDER: [ShortcutAction; ShortcutAction::COUNT] = [
     ShortcutAction::Area,
     ShortcutAction::Quick,
     ShortcutAction::Window,
+    ShortcutAction::Again,
     ShortcutAction::FullPage,
+    ShortcutAction::Text,
+    ShortcutAction::Guide,
     ShortcutAction::Screencast,
     ShortcutAction::Gif,
     ShortcutAction::Clipboard,
@@ -72,7 +75,9 @@ fn fixed() -> Vec<gtk::Widget> {
         row("Drawing tools", Some(&line_under("Again puts the tool away")), &[key_caps(&tools).upcast_ref()]),
         one("Colours", "C opens the panel", &["1", "2", "3", "4", "5", "C"]),
         one("Undo the last drawing", "", &["Ctrl", "Z"]),
-        one("Screenshot, full page, video or GIF", "The next one, with Shift the one before", &["Tab"]),
+        one("Hide private details", "Again opens the list of what is hidden", &["X"]),
+        one("Timer for a screenshot", "3, 5 or 10 seconds, then none again", &["W"]),
+        one("Screenshot, full page, text, video or GIF", "The next one, with Shift the one before", &["Tab"]),
         one("Move the area", "A point at a time, with Shift ten", &["←", "↓", "↑", "→"]),
         one("Take or record", "", &["Return"]),
         one("Cancel", "", &["Esc"]),

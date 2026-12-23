@@ -273,3 +273,16 @@ public final class ClipStore {
         items = next
     }
 }
+
+/// A picture that is taken now and goes on the clipboard a moment later, because it is still read or written.
+public struct CopyTurn: Equatable, Sendable {
+    /// The change count of the clipboard when it was taken, and the time.
+    public let change: Int
+    public let time: TimeInterval
+
+    public init(change: Int, time: TimeInterval) { self.change = change; self.time = time }
+
+    /// Not over what was copied after it was taken. An older picture that took longer has to make place. `own`: the change
+    /// count after Capio's own last copy, of something taken at `ownTime`.
+    public func mayCopy(change now: Int, own: Int, ownTime: TimeInterval) -> Bool { now == change || (now == own && ownTime <= time) }
+}

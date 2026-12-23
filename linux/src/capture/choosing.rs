@@ -1,18 +1,23 @@
 //! Mirrors Capio/Choosing.swift: from the shortcut until something is made, over all screens. Which kind is picked, which
 //! overlay has the selection, and what the bar, the big button and the keys do with it. The overlays themselves are in the
 //! state of `capture`; the bar is one per screen, they all show the same kind.
-use super::bar::Press;
+use super::bar::{Bar, Press, Stage};
 use super::canvas::{OverlayAction, Outcome};
-use super::countdown::Count;
+use super::countdown::{Count, RED};
+use super::frozen::{Frozen, GrabError};
 use super::overlay::Overlay;
 use super::ready::ReadyStep;
+use super::timed_shot::TimedShot;
 use super::{Mode, overlay, overlays};
 use crate::core::geometry::{Point, Rect};
 use crate::core::history::CaptureKind;
 use crate::core::place::page_around;
 use crate::{helper, record};
+use gtk::glib;
+use gtk::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 /// What was selected before Full page took the window around it, and that window.
 struct BeforePage {
@@ -28,7 +33,11 @@ struct Choice {
     active: Option<usize>,
     before_page: Option<BeforePage>,
     ready: Option<Rc<ReadyStep>>,
+    timed: Option<Rc<TimedShot>>,
 }
+
+/// So long you see where the same area is before it is taken.
+const SEEN: Duration = Duration::from_millis(420);
 
 thread_local! {
     static NOW: RefCell<Choice> = RefCell::new(Choice::default());
@@ -74,6 +83,7 @@ pub fn changed(index: usize) {
         let c = o.canvas.borrow();
         (c.selection, c.is_selecting(), c.quick, c.bounds)
     };
+    o.follow();
     let Some(selection) = selection.filter(|_| !is_drawn) else {
         if NOW.with_borrow(|n| n.active.is_none_or(|a| a == index)) {
             o.bar.hide();
@@ -110,6 +120,7 @@ pub fn act(index: usize, outcome: Outcome) {
             let is_shut = next == Mode::FullPage && !helper::can_scroll();
             switch(if is_shut { next.next(step) } else { next });
         }
+        Outcome::Timer => with_bar(|bar| bar.set_timer(bar.next_timer())),
         Outcome::Kind(_) | Outcome::Ignored | Outcome::Layout => {}
     }
 }
@@ -119,6 +130,20 @@ pub fn press(what: Press) {
         Press::Kind(mode) => switch(mode),
         Press::Go => go(),
         Press::Back => back(),
+        Press::Timer => with_bar(|bar| bar.open_timer()),
+        Press::Wait(seconds) => {
+            with_bar(|bar| bar.set_timer(seconds));
+            if let Some(o) = active() {
+                o.focus();
+            }
+        }
+    }
+}
+
+/// The bar at the selection, while it is there.
+fn with_bar(f: impl FnOnce(&Bar)) {
+    if let Some(o) = active().filter(|o| o.bar.is_shown()) {
+        f(&o.bar);
     }
 }
 
@@ -167,7 +192,7 @@ fn set_up_recording(mode: Mode) {
     let kind = match mode {
         Mode::Screencast => Some(CaptureKind::Screencast),
         Mode::Gif => Some(CaptureKind::Gif),
-        Mode::Capture | Mode::FullPage => None,
+        Mode::Capture | Mode::FullPage | Mode::Text => None,
     };
     let now = ready();
     if now.as_ref().map(|s| (s.kind, s.overlay.index)) == kind.map(|k| (k, o.index)) {
@@ -194,12 +219,93 @@ fn go() {
         step.go();
         return;
     }
-    let full = NOW.with_borrow(|n| n.mode) == Mode::FullPage;
-    super::finished(o.index, if full { OverlayAction::FullPage } else { OverlayAction::Capture });
+    if let Some(shot) = timed() {
+        shot.take();
+        return;
+    }
+    let action = match NOW.with_borrow(|n| n.mode) {
+        Mode::FullPage => OverlayAction::FullPage,
+        Mode::Text => OverlayAction::Text,
+        _ if o.bar.timer() > 0 => return count(&o),
+        _ => OverlayAction::Capture,
+    };
+    super::finished(o.index, action);
+}
+
+/// The same area as last time: it snaps in from a little outside, and is taken as soon as you have seen where.
+pub fn again(screen: &str, area: Rect) {
+    let Some(o) = overlays().into_iter().find(|o| super::again::name_of(&o.frozen.monitor) == screen) else {
+        super::close_softly();
+        return;
+    };
+    NOW.with_borrow_mut(|n| n.active = Some(o.index));
+    o.snap(area);
+    o.read();
+    let me = Rc::downgrade(&o);
+    glib::timeout_add_local_once(SEEN, move || {
+        let is_here = |o: &Rc<Overlay>| active().is_some_and(|a| Rc::ptr_eq(&a, o));
+        if me.upgrade().as_ref().is_some_and(is_here) {
+            go();
+        }
+    });
+}
+
+// MARK: timer
+
+fn timed() -> Option<Rc<TimedShot>> {
+    NOW.with_borrow(|n| n.timed.clone())
+}
+
+/// The real screen comes back and answers to clicks. What is under a cover may move by then, so covers are looked for again
+/// in the picture that is taken at the end.
+fn count(o: &Rc<Overlay>) {
+    o.model.pick(None);
+    let is_live = helper::shows_live();
+    if is_live {
+        overlays().iter().for_each(|w| w.set_live(true));
+        o.bar.set_stage(Stage::Counting);
+    } else {
+        overlays().iter().for_each(|w| w.window.set_visible(false));
+    }
+    let shot = TimedShot::new(o.bar.timer(), o.clone(), is_live);
+    NOW.with_borrow_mut(|n| n.timed = Some(shot));
+    if is_live {
+        let_clicks_through(true);
+    }
+}
+
+/// The picture at the end of the timer, or why there is none.
+pub fn was_timed(fresh: Result<Frozen, GrabError>) {
+    let Some(shot) = NOW.with_borrow_mut(|n| n.timed.take()) else { return };
+    match fresh {
+        Ok(fresh) => {
+            shot.overlay.refreeze(&fresh);
+            super::finished(shot.overlay.index, OverlayAction::Capture);
+        }
+        Err(e) => {
+            super::close();
+            if let GrabError::Failed(e) = e {
+                crate::ui::toast::error("Could not capture the screen", &e);
+            }
+        }
+    }
+}
+
+/// Esc while it counts: back to the selection, with the picture as it was.
+fn stop_timer(shot: &TimedShot) {
+    let_clicks_through(false);
+    overlays().iter().for_each(|w| w.set_live(false));
+    shot.overlay.bar.set_stage(Stage::Choosing);
+    shot.stop();
+    shot.overlay.focus();
 }
 
 /// Esc: out of the countdown, else out of everything.
 fn back() {
+    if let Some(shot) = NOW.with_borrow_mut(|n| n.timed.take()) {
+        stop_timer(&shot);
+        return;
+    }
     let step = NOW.with_borrow_mut(|n| n.ready.take_if(|s| !s.is_counting()));
     if let Some(step) = step {
         step.shut_down();
@@ -210,9 +316,14 @@ fn back() {
     super::close_softly();
 }
 
-/// While the countdown runs everything but the bar lets clicks through.
+/// While the countdown runs everything but the bar lets clicks through. The app that gets one comes to the front, but not
+/// over the count.
 pub fn let_clicks_through(on: bool) {
-    overlays().iter().for_each(|o| if on { o.reach_bar() } else { o.set_reach(None) });
+    for o in overlays() {
+        if on { o.reach_bar() } else { o.set_reach(None) }
+        helper::keep_above(&o.window, on);
+        helper::look_again_under_the_mouse(&o.window);
+    }
 }
 
 /// The countdown is over. The overlays stay until the recording has a window of its own on the screen, so the bar and the
@@ -220,7 +331,10 @@ pub fn let_clicks_through(on: bool) {
 pub fn recording_starts(step: &Rc<ReadyStep>) {
     let Some(rect) = step.selection() else { return };
     let o = step.overlay.clone();
-    o.set_countdown(Some(Count { number: 0, second: 1.0, all: 1.0 }));
+    if let Some(area) = o.canvas.borrow().selection {
+        super::again::keep(&area, &o.frozen.monitor);
+    }
+    o.set_countdown(Some(Count { number: 0, second: 1.0, all: 1.0, line: RED }));
     let kept = step.clone();
     record::start(record::Request {
         kind: step.kind,

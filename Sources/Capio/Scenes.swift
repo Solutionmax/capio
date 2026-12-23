@@ -27,8 +27,11 @@ enum Scenes {
                 let stage = SceneStage(screen: screen, dir: dir, only: argument("--only").map { Set($0.split(separator: ",").map(String.init)) })
                 try await BarScenes.play(stage)
                 try await CaptureScenes.play(stage)
+                try await RecordingScenes.play(stage)
                 try await PaneScenes.play(stage)
                 try await SettingsScenes.play(stage)
+                try await GuideScenes.play(stage)
+                try await MoreScenes.play(stage)
                 try "ok\n".write(to: dir.appendingPathComponent("DONE.txt"), atomically: true, encoding: .utf8)
                 exit(0)
             } catch {
@@ -44,6 +47,11 @@ enum Scenes {
 
     /// Only Capio and the stage tool are in the pictures, never what else happens to be open on that Mac.
     static func belongs(_ app: SCRunningApplication) -> Bool { app.processID == getpid() || app.applicationName == "stage" }
+
+    /// The same for a window of another app from `CGWindowListCopyWindowInfo`. The wallpaper of the stage is a window too, but nothing to click in.
+    static func belongs(_ window: [String: Any]) -> Bool {
+        window[kCGWindowOwnerName as String] as? String == "stage" && window[kCGWindowName as String] as? String != "wall.png"
+    }
 
     private static func argument(_ name: String) -> String? {
         let args = CommandLine.arguments
@@ -81,6 +89,9 @@ final class SceneStage {
     func note(_ text: String, _ name: String) throws {
         try (text + "\n").write(to: dir.appendingPathComponent(name + ".txt"), atomically: true, encoding: .utf8)
     }
+
+    /// A file a scene made, next to the pictures.
+    func keep(_ data: Data, _ file: String) throws { try data.write(to: dir.appendingPathComponent(file)) }
 
     /// The whole screen with Capio's own windows in it, saved as `<name>.png`.
     func shoot(_ name: String, cursor: Bool = false) async throws {

@@ -58,6 +58,24 @@ impl SystemAudio {
     }
 }
 
+/// Which keys are shown in a video, stored in `Prefs::show_keys`. What is typed is never shown on Ubuntu: a terminal asks
+/// for a password without telling anyone, so there is no "All keys" here as on the Mac.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeysChoice {
+    Off,
+    Shortcuts,
+}
+
+impl KeysChoice {
+    pub fn from_stored(stored: &str) -> KeysChoice {
+        if matches!(stored, "shortcuts" | "all") { KeysChoice::Shortcuts } else { KeysChoice::Off }
+    }
+
+    pub fn stored(self) -> &'static str {
+        if self == KeysChoice::Shortcuts { "shortcuts" } else { "off" }
+    }
+}
+
 /// What the ready bar settled on, handed to the recording.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordingOptions {
@@ -66,6 +84,7 @@ pub struct RecordingOptions {
     pub computer: SystemAudio,
     pub computer_app: String,
     pub computer_muted: bool,
+    pub keys: KeysChoice,
 }
 
 impl RecordingOptions {
@@ -77,6 +96,7 @@ impl RecordingOptions {
             computer: SystemAudio::from_stored(Some(&p.system_audio)),
             computer_app: p.system_audio_app.clone(),
             computer_muted: false,
+            keys: KeysChoice::from_stored(&p.show_keys),
         }
     }
 }

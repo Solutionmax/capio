@@ -15,6 +15,7 @@ mod trim_strip;
 pub mod trim_window;
 pub mod webcam;
 pub mod windows;
+mod zoom;
 
 pub(crate) use session::tell_later;
 pub use trimmer::tidy;

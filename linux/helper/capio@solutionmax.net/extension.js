@@ -15,6 +15,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {ClickWatch, KeyPill, KeyWatch, stepFrame, windowsAt, writePiece} from './watch.js';
 
 const APP_ID = 'net.solutionmax.capio';
 const APP_PATH = '/net/solutionmax/capio';
@@ -27,12 +28,13 @@ const POLL_MS = 15;
 
 const ACTION_ITEMS = [
     ['Select an Area', 'area'], ['Quick Screenshot', 'quick'], ['Window Screenshot', 'window'],
-    ['Full Page', 'full-page'],
+    ['Same Area Again', 'again'], ['Full Page', 'full-page'], ['Copy Text', 'text'], ['Make a Step Guide', 'guide'],
     ['Record Screencast', 'screencast'], ['Record GIF', 'gif'],
 ];
 const ACTION_NAMES = new Set(ACTION_ITEMS.map(([, name]) => name));
 // The clipboard list has a shortcut and no place in the menu: it only opens with the keys.
-const SHORTCUT_NAMES = new Set([...ACTION_NAMES, 'clipboard']);
+// Esc only belongs to Capio while it counts the clicks of a step guide.
+const SHORTCUT_NAMES = new Set([...ACTION_NAMES, 'clipboard', 'guide-escape']);
 // A picture bigger than this is not kept in the clipboard list; nor is longer text.
 const CLIP_MAX_BYTES = 10 * 1024 * 1024;
 const CLIP_MAX_TEXT = 1024 * 1024;
@@ -126,6 +128,18 @@ const IFACE = `
       <arg type="i" direction="out"/><arg type="i" direction="out"/><arg type="i" direction="out"/>
     </method>
     <method name="ClickRings"><arg type="b" direction="in"/></method>
+    <method name="WatchClicks"><arg type="b" direction="in"/><arg type="b" direction="in"/></method>
+    <signal name="Clicked"><arg type="u"/><arg type="i"/><arg type="i"/><arg type="u"/><arg type="d"/></signal>
+    <signal name="Dragged"><arg type="i"/><arg type="i"/><arg type="d"/></signal>
+    <signal name="Pictured">
+      <arg type="u"/><arg type="s"/><arg type="i"/><arg type="i"/><arg type="i"/><arg type="i"/><arg type="s"/>
+    </signal>
+    <method name="Pop"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/></method>
+    <method name="KeysReach"><arg type="s" direction="out"/></method>
+    <method name="ShowKeys">
+      <arg type="b" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/>
+      <arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="s" direction="out"/>
+    </method>
     <method name="Screenshot"><arg type="s" direction="in"/></method>
     <method name="ScreenshotArea">
       <arg type="s" direction="in"/><arg type="i" direction="in"/><arg type="i" direction="in"/>
@@ -162,7 +176,7 @@ function isCapio(win) {
 }
 
 /// The titles of the windows that open in the middle.
-const CENTRED = ['Software Update', 'Capio Settings'];
+const CENTRED = ['Software Update', 'Capio Settings', 'Step guide'];
 
 function capioWindow(title) {
     return global.get_window_actors()
@@ -424,8 +438,9 @@ export default class CapioHelper extends Extension {
         this._watchId = Gio.bus_watch_name(Gio.BusType.SESSION, APP_ID, Gio.BusNameWatcherFlags.NONE,
             (_c, _n, owner) => (this._capioOwner = owner), () => {
                 this._capioOwner = null;
-                // Capio may have stopped in the middle of a recording.
-                this.ClickRings(false);
+                // Capio may have stopped in the middle of a recording, or of a guide: other apps get their Esc back.
+                this._stopWatching();
+                this._ungrab(name => name === 'guide-escape');
                 this._button?.setRecording(false);
             });
         this._dbus = exportForCapio(this, () => this._capioOwner, owner => this._trusted(owner));
@@ -456,10 +471,10 @@ export default class CapioHelper extends Extension {
             a.disconnectObject(this);
             a.meta_window?.disconnectObject(this);
         });
-        this.ClickRings(false);
+        this._stopWatching();
         this.WatchClipboard(false);
         this._keyboard = this._mouse = null;
-        this._ungrabAll();
+        this._ungrab();
         global.display.disconnect(this._acceleratorId);
         Gio.bus_unown_name(this._nameId);
         Gio.bus_unwatch_name(this._watchId);
@@ -628,7 +643,7 @@ export default class CapioHelper extends Extension {
     }
 
     SetShortcuts(pairs) {
-        this._ungrabAll();
+        this._ungrab();
         this._button.showKeys(pairs);
         return pairs.map(([name, accel]) => {
             if (!SHORTCUT_NAMES.has(name))
@@ -666,7 +681,8 @@ export default class CapioHelper extends Extension {
     _without(titles, take) {
         const own = global.get_window_actors().filter(a =>
             isCapio(a.meta_window) && titles.test(a.meta_window.get_title() ?? ''));
-        const were = own.map(a => a.opacity);
+        // A window that is just fading in ends its fade here: it is then fully there, not as clear as it was at that moment.
+        const were = own.map(a => a.get_transition('opacity') ? 255 : a.opacity);
         own.forEach(a => (a.opacity = 0));
         try {
             return take();
@@ -719,7 +735,7 @@ export default class CapioHelper extends Extension {
 
     // The buttons are all of Capio's page window that takes the mouse.
     _overButtons() {
-        let actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, ...global.get_pointer());
+        let actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, ...global.get_pointer().slice(0, 2));
         while (actor && !(actor instanceof Meta.WindowActor))
             actor = actor.get_parent();
         const win = actor?.meta_window;
@@ -851,6 +867,119 @@ export default class CapioHelper extends Extension {
         });
     }
 
+    _stopWatching() {
+        this.ClickRings(false);
+        this.WatchClicks(false);
+        this.ShowKeys(false);
+    }
+
+    // Tells Capio about every click that is not on Capio itself: `Clicked` at once (number, place, button, time in ms), `Dragged`
+    // where a drag ended, and with `pictures` a moment later `Pictured`: the window that was clicked in, as it was right before the click, as PNG in
+    // Capio's runtime folder, with its place and its app. No path when that failed.
+    WatchClicks(on, pictures) {
+        this._clicks?.stop();
+        this._clicks = null;
+        if (!on)
+            return;
+        let count = 0;
+        const tell = (name, variant) => this._capioOwner &&
+            Gio.DBus.session.emit_signal(this._capioOwner, BUS_PATH, BUS_NAME, name, variant);
+        this._pops = new Set();
+        const unseen = take => {
+            this._pops.forEach(b => (b.visible = false));
+            try {
+                return this._without(/^capio:/, take);
+            } finally {
+                this._pops.forEach(b => (b.visible = true));
+            }
+        };
+        this._clicks = new ClickWatch(pictures, unseen, click => {
+            if (this._isOwnSpot())
+                return true;
+            const n = ++count;
+            tell('Clicked', new GLib.Variant('(uiiud)', [n, ...toPoints(click.x, click.y).slice(0, 2), click.button, click.time]));
+            if (pictures)
+                this._pictureStep(n, click).catch(e => {
+                    logError(e, 'Capio: the window of a step');
+                    return ['', 0, 0, 0, 0, ''];
+                }).then(step => tell('Pictured', new GLib.Variant('(usiiiis)', [n, ...step])));
+            return false;
+        }, ({x, y, time}) => tell('Dragged', new GLib.Variant('(iid)', [...toPoints(x, y).slice(0, 2), time])));
+    }
+
+    async _pictureStep(n, {x, y, look}) {
+        const isDesktop = w => [w.get_gtk_application_id?.(), w.get_wm_class()].includes(DESKTOP_ICONS);
+        const [win, popups] = windowsAt([x, y], isCapio, isDesktop);
+        const monitor = monitorAt(x, y, () => 1);
+        const frame = stepFrame(win, popups, [x, y], monitor, pixelsPerPoint(monitor));
+        const app = win && Shell.WindowTracker.get_default().get_window_app(win);
+        const about = [...framePoints(frame, monitor), app?.get_name() ?? win?.get_wm_class() ?? ''];
+        const path = `${GLib.get_user_runtime_dir()}/capio/step-${n}.png`;
+        try {
+            if (!look)
+                throw new Error('no look at the screen yet');
+            await this._write(path, stream => writePiece(look, frame, stream));
+            return [path, ...about];
+        } catch (e) {
+            logError(e, 'Capio: the picture of a step');
+            return ['', ...about];
+        }
+    }
+
+    // Whether the mouse is on one of Capio's own windows, its button in the top bar, or the menu of that.
+    _isOwnSpot() {
+        let actor = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, ...global.get_pointer().slice(0, 2));
+        for (; actor; actor = actor.get_parent()) {
+            if (actor === this._button || actor === this._button?.menu?.actor || (actor instanceof Meta.WindowActor && isCapio(actor.meta_window)))
+                return true;
+        }
+        return false;
+    }
+
+    // A round number in the accent that jumps up where you clicked: this click is a step.
+    Pop(x, y, text, accent) {
+        const [px, py, k] = toPixels(x, y);
+        const size = Math.round(34 * k);
+        const [r, g, b] = rgb(accent).map(v => Math.round(v * 255));
+        const badge = new St.Label({
+            text, reactive: false, x: px - size / 2, y: py - size / 2, width: size, height: size,
+            style: `background-color: rgb(${r}, ${g}, ${b}); color: white; border: ${Math.round(2.5 * k)}px solid white; border-radius: ${size}px;
+                font-size: ${Math.round(15 * k)}px; font-weight: 700; text-align: center; padding-top: ${Math.round(4 * k)}px;`,
+        });
+        Main.layoutManager.uiGroup.add_child(badge);
+        // Not in the picture of the next step.
+        this._pops?.add(badge);
+        badge.connect('destroy', () => this._pops?.delete(badge));
+        badge.set_pivot_point(0.5, 0.5);
+        badge.set_scale(0.4, 0.4);
+        badge.ease({scale_x: 1, scale_y: 1, duration: 260, mode: Clutter.AnimationMode.EASE_OUT_BACK});
+        // A timer and not a delay: without animations a delay is skipped, and the number would be gone at once.
+        GLib.timeout_add(GLib.PRIORITY_DEFAULT, 580, () => {
+            badge.ease({opacity: 0, translation_y: -10 * k, duration: 200, mode: Clutter.AnimationMode.EASE_IN_QUAD, onComplete: () => badge.destroy()});
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // How much of the shortcuts it can see: see `KeyWatch.reach`.
+    KeysReach() {
+        return KeyWatch.reach();
+    }
+
+    // Shows the shortcuts you press at the bottom of an area, for as long as it is recorded. They stay in here: Capio does
+    // not hear about them, and nothing else you type is looked at. Answers what `KeysReach` does.
+    ShowKeys(on, x, y, width, height) {
+        this._keys?.stop();
+        this._pill?.stop();
+        this._keys = this._pill = null;
+        const reach = KeyWatch.reach();
+        if (!on || reach === 'no')
+            return reach;
+        const [px, py, k] = toPixels(x, y, width, height);
+        this._pill = new KeyPill({x: px, y: py, width: width * k, height: height * k}, k);
+        this._keys = new KeyWatch(caps => this._pill?.show(caps));
+        return reach;
+    }
+
     _ring(x, y) {
         const size = RING_SIZE * toPoints(x, y)[2];
         const half = size / 2;
@@ -882,11 +1011,14 @@ export default class CapioHelper extends Extension {
     }
 
     // When the trim strip goes, GNOME hands the keyboard to the newest window: the card, which only shows. It goes
-    // on to the app under it, unless the card was clicked.
+    // on to the app under it, unless the card was clicked. The bar of a step guide never needs it: you are busy in another app.
     _keepOffCard() {
-        const quiet = win => isCapio(win) && /^capio:(toast|overlay-flight)/.test(win.get_title() ?? '');
-        const buttons = Clutter.ModifierType.BUTTON1_MASK | Clutter.ModifierType.BUTTON3_MASK;
-        if (!global.display.focus_window || !quiet(global.display.focus_window) || global.get_pointer()[2] & buttons)
+        const is = (win, what) => isCapio(win) && what.test(win.get_title() ?? '');
+        const quiet = win => is(win, /^capio:(toast|overlay-flight|guide-bar|overlay-guide)/);
+        const {BUTTON1_MASK, BUTTON2_MASK, BUTTON3_MASK} = Clutter.ModifierType;
+        const buttons = BUTTON1_MASK | BUTTON2_MASK | BUTTON3_MASK;
+        const now = global.display.focus_window;
+        if (!now || !quiet(now) || (global.get_pointer()[2] & buttons && !is(now, /^capio:guide-bar/)))
             return;
         const here = global.workspace_manager.get_active_workspace();
         const next = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, here).find(win => !quiet(win) && !win.minimized);
@@ -950,11 +1082,11 @@ export default class CapioHelper extends Extension {
         this._overlays = (this._overlays ?? 0) + (on ? 1 : -1);
     }
 
-    _ungrabAll() {
-        for (const action of this._grabs?.keys() ?? []) {
+    _ungrab(which = () => true) {
+        for (const [action, name] of [...this._grabs ?? []].filter(([, name]) => which(name))) {
             global.display.ungrab_accelerator(action);
             Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action), Shell.ActionMode.NONE);
+            this._grabs.delete(action);
         }
-        this._grabs?.clear();
     }
 }

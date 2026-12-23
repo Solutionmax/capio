@@ -16,12 +16,15 @@ extension CanvasView {
         ctx.addRect(bounds)
         ctx.addPath(hole)
         ctx.fillPath(using: .evenOdd)
+        if mode == .text { drawWords(in: ctx, hole: hole) }
         if showsMarks, selection != nil {
             ctx.saveGState()
             ctx.addPath(hole)
             ctx.clip()
-            AnnotationRenderer.draw(annotations + (current.map { [$0] } ?? []), in: ctx)
+            // While it counts down the real screen is there, and what stood under a cover may be somewhere else by now.
+            AnnotationRenderer.draw(annotations + (current.map { [$0] } ?? []), over: { if !isCounting { hide.drawCovers(in: $0) } }, in: ctx)
             drawTypingTag(in: ctx)
+            if !isCounting { hide.drawLight(in: ctx, area: r) }
             ctx.restoreGState()
         }
         guard !isCounting else { return } // the countdown draws its own edge
@@ -67,7 +70,8 @@ extension CanvasView {
 
     private var tagText: NSAttributedString {
         let size = selection ?? hover?.rect ?? shown.rect
-        let name = mode == .fullPage && selection != nil ? "Full page" : selection == nil && !isSelecting ? hover?.name ?? "" : ""
+        let isAiming = selection == nil && !isSelecting
+        let name = isAiming ? hover?.name ?? "" : mode == .fullPage ? "Full page" : mode == .text ? "Text" : isAgain ? "Same area" : ""
         let text = NSMutableAttributedString(string: name.isEmpty ? "" : name + "  ", attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white])
         text.append(NSAttributedString(string: "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))",
                                        attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white]))
@@ -75,9 +79,12 @@ extension CanvasView {
     }
 
     /// Where the tag is now; it goes along with the edge.
-    var tagFrame: CGRect {
+    var tagFrame: CGRect { tagFrame(at: shown.rect) }
+
+    /// Where it will be when the edge has arrived there.
+    func tagFrame(at r: CGRect) -> CGRect {
         let t = tagText.size(), size = CGSize(width: ceil(t.width) + 22, height: 28)
-        return CGRect(origin: BarPlace.tag(size: size, selection: shown.rect, in: bounds, top: safeAreaInsets.top).origin, size: size)
+        return CGRect(origin: BarPlace.tag(size: size, selection: r, in: bounds, top: safeAreaInsets.top).origin, size: size)
     }
 
     private func drawTag(in ctx: CGContext) {
@@ -91,7 +98,8 @@ extension CanvasView {
     /// At the bottom while nothing is selected: what a drag and a click do.
     private func drawHint() {
         let target = hover?.isWindow == true ? "this window" : "the whole screen"
-        let parts = [quick ? "Drag to capture an area" : "Drag to select an area", "Click to \(quick ? "capture" : "take") \(target)", "Esc to cancel"]
+        let parts = mode == .text ? textHint(target)
+            : [quick ? "Drag to capture an area" : "Drag to select an area", "Click to \(quick ? "capture" : "take") \(target)", "Esc to cancel"]
         let font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
         let text = NSMutableAttributedString()
         for part in parts {

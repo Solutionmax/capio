@@ -250,6 +250,20 @@ impl Recorder {
         Some(end.saturating_sub(first) as f64 / 1e9)
     }
 
+    /// Where a moment (in milliseconds on the clock of `glib::monotonic_time`, which is the clock of the pipeline) is in the
+    /// recording, in seconds. None during a pause.
+    pub fn clock(&self) -> impl Fn(f64) -> Option<f64> + use<> {
+        let base = self.pipeline.base_time().map_or(0, |t| t.nseconds());
+        let (timeline, first) = {
+            let c = lock(&self.clocked);
+            (c.timeline.clone(), c.first_video)
+        };
+        move |ms| {
+            let t = ((ms * 1e6) as u64).checked_sub(base)?;
+            Some((t - timeline.offset(t)?) as f64 / 1e9 - first? as f64 / 1e9)
+        }
+    }
+
     /// Stops everything at once (after Done, or when giving up).
     pub fn shut_down(&self) {
         let _ = self.pipeline.set_state(gst::State::Null);

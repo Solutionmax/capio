@@ -15,7 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var updateWaits: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if Snapshot.runIfAsked() || Scenes.runIfAsked() || RecordCheck.runIfAsked() || PageCheck.runIfAsked() || ClipboardCheck.runIfAsked() { return }
+        if Snapshot.runIfAsked() || Scenes.runIfAsked() || RecordCheck.runIfAsked() || PageCheck.runIfAsked() || ClipboardCheck.runIfAsked() || ZoomCheck.runIfAsked() { return }
         Task {
             await Self.quitOthers()
             start()
@@ -54,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         UpdateController.shared.isBusy = { [weak self] in
-            self.map { $0.capture.isBusy || $0.library.isBusy || Look.current?.model.hasUnsaved == true } ?? false
+            self.map { $0.capture.isBusy || $0.library.isBusy || Look.current?.model.hasUnsaved == true || StepGuide.isBusy } ?? false
         }
         RecordingPreview.isFree = { [weak self] in self?.capture.isBusy == false }
         UpdateController.shared.start()
@@ -98,7 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// First what would be lost: marks that are not saved are asked about, and a recording is saved, all of it.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isQuitting else { return .terminateLater }
-        guard Look.leave() else { return .terminateCancel }
+        guard Look.leave(), StepGuide.leave() else { return .terminateCancel }
         capture.finishForQuit()
         shelf.model.flush() // a delete that still offers Undo is done now
         let start = Date()
@@ -149,10 +149,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !capture.isBusy || capture.isRecording { ClipboardKeeper.shared.togglePanel() }
             return
         }
+        // While it counts your clicks nothing else starts; the same keys end it.
+        if StepGuide.isRunning {
+            if action == .guide { StepGuide.finish() }
+            return
+        }
         // Marks that are not saved come first: the large view asks what to do with them.
-        guard Look.leave() else { return }
+        guard Look.leave(), StepGuide.leave() else { return }
         shelf.close()
-        if !capture.isRecording { Toast.shared.hide() }
+        if !capture.isRecording { Toast.shared.hide(); TextCard.shared.hide() }
         switch action {
         case .area: capture.start(mode: .capture)
         case .quick: capture.start(mode: .capture, quick: true)
@@ -160,6 +165,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .screencast: capture.start(mode: .screencast)
         case .gif: capture.start(mode: .gif)
         case .fullPage: capture.start(mode: .fullPage)
+        case .text: capture.grabText()
+        case .again: capture.sameArea()
+        case .guide: if capture.canStart() { StepGuide.start(library: library) }
         case .clipboard: break
         }
     }
@@ -265,7 +273,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             delete: { [weak self] r in self?.library.delete(r) },
             deleteLink: { [weak self] r in self?.library.deleteUpload(r) },
-            reveal: { [weak self] r in self?.reveal(r) }
+            reveal: { [weak self] r in self?.reveal(r) },
+            pair: { [weak self] r in
+                guard let self, Look.leave() else { return }
+                var place: CGRect? = Toast.shared.pictureRect
+                self.library.pair(r) { [library = self.library] made in
+                    Toast.shared.hide()
+                    _ = Look.open(made, library: library, home: LookHome(place: { defer { place = nil }; return place }, delete: { library.delete($0) }))
+                }
+            }
         )
     }
 

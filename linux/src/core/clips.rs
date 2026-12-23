@@ -2,6 +2,7 @@
 //! Only the list and its rules live here; reading the clipboard and the files on disk are in `crate::clips`.
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +117,12 @@ impl Clips {
         }
     }
 
+    /// Text that is not wanted any more, unless it was pinned.
+    pub fn forget(&mut self, text: &str) -> Option<Clip> {
+        let i = self.items.iter().position(|c| c.kind == ClipKind::Text && !c.pinned && c.text == text)?;
+        Some(self.items.remove(i))
+    }
+
     /// Drops what is older than `days` (0: never) and what is beyond `keep` items. Pinned clips always stay and
     /// do not count. Returns what went.
     pub fn trim(&mut self, keep: usize, days: u32, now: DateTime<Utc>) -> Vec<Clip> {
@@ -154,6 +161,22 @@ impl Clips {
     }
 }
 
+/// A picture that is taken now and goes on the clipboard a moment later, because it is still read or written.
+#[derive(Clone, Copy, Debug)]
+pub struct CopyTurn {
+    /// How often something else than Capio had copied when it was taken, and the time.
+    pub others: u64,
+    pub time: Instant,
+}
+
+impl CopyTurn {
+    /// Not over what was copied after it was taken. An older picture that took longer has to make place. `own`: when what
+    /// Capio copied last was taken.
+    pub fn may_copy(&self, others: u64, own: Option<Instant>) -> bool {
+        others == self.others && own.is_none_or(|t| t <= self.time)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,6 +203,27 @@ mod tests {
         assert_eq!(clips.add(picture("aa")).map(|c| c.sum).as_deref(), Some("aa"));
         clips.add(picture("bb"));
         assert_eq!(clips.items.len(), 4);
+    }
+
+    #[test]
+    fn a_slow_picture_does_not_go_over_what_was_copied_after_it() {
+        let time = Instant::now();
+        let (turn, second) = (CopyTurn { others: 5, time }, std::time::Duration::from_secs(1));
+        assert!(turn.may_copy(5, None) && turn.may_copy(5, Some(time)), "nothing came after it");
+        assert!(!turn.may_copy(6, None), "what was copied in another app stays");
+        assert!(!turn.may_copy(5, Some(time + second)), "a newer picture of Capio stays");
+        let newer = CopyTurn { others: 5, time: time + second };
+        assert!(newer.may_copy(5, Some(time)), "an older picture that took longer makes place");
+    }
+
+    #[test]
+    fn what_is_not_wanted_any_more_goes_unless_it_was_pinned() {
+        let mut clips = Clips::default();
+        clips.add(text("one", 1));
+        clips.add(text("two", 0));
+        clips.toggle_pin(clips.items[0].id);
+        assert_eq!(clips.forget("one").map(|c| c.text).as_deref(), Some("one"));
+        assert!(clips.forget("two").is_none() && clips.forget("three").is_none() && clips.items.len() == 1);
     }
 
     #[test]

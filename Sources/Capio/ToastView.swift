@@ -13,7 +13,7 @@ struct ToastView: View {
         Group {
             if model.isCard { CardView(model: model) } else { NoticeView(model: model) }
         }
-        .overlay(alignment: .topLeading) { close }
+        .overlay(alignment: .topLeading) { CloseButton(isShown: hover) { model.hide() } }
         // It comes out of the icon in the menu bar and goes back into it.
         .scaleEffect(model.isShown || Theme.isCalm ? 1 : 0.72, anchor: UnitPoint(x: 0.6, y: -0.08))
         .opacity(model.isShown ? 1 : 0)
@@ -22,15 +22,54 @@ struct ToastView: View {
         .padding(Self.inset)
         .environment(\.colorScheme, .dark)
     }
+}
 
-    /// Always in the tree, so the keyboard and VoiceOver can reach it; only shown under the pointer.
-    private var close: some View {
-        Button { model.hide() } label: {
+/// Takes a card away. Always in the tree, so the keyboard and VoiceOver can reach it; only shown under the pointer.
+struct CloseButton: View {
+    let isShown: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
             Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(.white)
-                .frame(width: 24, height: 24).background(Color(red: 12 / 255, green: 18 / 255, blue: 25 / 255).opacity(0.84), in: Circle())
+                .frame(width: 24, height: 24).background(CardNote.fill, in: Circle())
                 .overlay(Circle().strokeBorder(.white.opacity(0.3), lineWidth: 0.5))
         }
-        .buttonStyle(PressStyle()).tip("Close").accessibilityLabel("Close").offset(x: -9, y: -9).opacity(hover ? 1 : 0)
+        .buttonStyle(PressStyle()).tip("Close").accessibilityLabel("Close").offset(x: -9, y: -9).opacity(isShown ? 1 : 0)
+    }
+}
+
+/// A few words in a corner of a card.
+struct CardNote: View {
+    let text: String
+    static let fill = Color(red: 12 / 255, green: 18 / 255, blue: 25 / 255).opacity(0.84)
+
+    var body: some View {
+        Text(text).font(.rounded(12)).foregroundStyle(.white).lineLimit(1)
+            .padding(.horizontal, 10).padding(.vertical, 4.5).background(Self.fill, in: Capsule())
+    }
+}
+
+/// It is on the clipboard.
+struct CopiedTag: View {
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "checkmark").font(.system(size: 11, weight: .heavy)).foregroundStyle(HUD.ok)
+            Text("Copied").font(.rounded(13)).foregroundStyle(.white)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 4).background(CardNote.fill, in: Capsule())
+    }
+}
+
+/// The white edge of a card and its shadow.
+struct CardShadow: View {
+    var body: some View {
+        RoundedRectangle(cornerRadius: CardView.radius + 3, style: .continuous).fill(.white).padding(-3)
+            .overlay { RoundedRectangle(cornerRadius: CardView.radius + 3, style: .continuous).stroke(.black.opacity(0.25), lineWidth: 0.5).padding(-3) }
+            .shadow(color: .black.opacity(0.36), radius: 24, y: 14)
+            // Gone at the menu bar: when that hides itself the shadow would end in a line there.
+            .mask { VStack(spacing: 0) { LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 9); Color.black }
+                .padding(EdgeInsets(top: -ToastPlacement.cardInset, leading: -HUD.room, bottom: -HUD.room, trailing: -HUD.room)) }
     }
 }
 
@@ -40,7 +79,6 @@ struct CardView: View {
     @State private var pan: CGFloat = 0
 
     static let width: CGFloat = 300, radius: CGFloat = 22, bar: CGFloat = 46
-    private static let label = Color(red: 12 / 255, green: 18 / 255, blue: 25 / 255).opacity(0.84)
 
     /// The size on the card of a picture this large.
     static func size(of picture: CGSize) -> CGSize {
@@ -55,6 +93,10 @@ struct CardView: View {
                 LinkButton(model: model).frame(maxWidth: .infinity)
                     .modifier(DropIn(isOpen: model.isShown, x: 40, delay: 0.16))
                 others.modifier(DropIn(isOpen: model.isShown, x: -40, delay: 0.21))
+            }
+            if before != nil {
+                PairButton { if let r = model.record { model.actions.pair(r) } }.padding(.top, -4)
+                    .modifier(DropIn(isOpen: model.isShown, x: 0, delay: 0.26))
             }
         }
         .frame(width: Self.width)
@@ -79,18 +121,28 @@ struct CardView: View {
         }
         .frame(width: size.width, height: size.height, alignment: .top)
         .clipShape(shape)
-        .overlay(alignment: isVideo ? .topTrailing : .bottomTrailing) { tag(sizeText).padding(9) }
+        .overlay(alignment: isVideo ? .topTrailing : .bottomTrailing) { CardNote(text: sizeText).padding(9) }
         .overlay(alignment: .bottomLeading) { said.padding(9) }
-        .background { RoundedRectangle(cornerRadius: Self.radius + 3, style: .continuous).fill(.white).padding(-3)
-            .overlay { RoundedRectangle(cornerRadius: Self.radius + 3, style: .continuous).stroke(.black.opacity(0.25), lineWidth: 0.5).padding(-3) }
-            .shadow(color: .black.opacity(0.36), radius: 24, y: 14)
-            // Gone at the menu bar: when that hides itself the shadow would end in a line there.
-            .mask { VStack(spacing: 0) { LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 9); Color.black }
-                .padding(EdgeInsets(top: -ToastPlacement.cardInset, leading: -HUD.room, bottom: -HUD.room, trailing: -HUD.room)) } }
+        .background { CardShadow() }
+        .background { if let before { earlier(before.picture, size) } }
         .overlay { CardDrag(model: model) }
         .opacity(model.isLanded ? 1 : 0)
         .task(id: model.record?.id) { await look(down: natural.height * k - size.height) }
         .accessibilityElement(children: .ignore).accessibilityLabel(spoken)
+    }
+
+    /// The picture of the same area before this one.
+    private var before: Again.Shot? { model.record.flatMap { Again.shot(before: $0.id) } }
+
+    /// It peeks out behind the new one, a little turned.
+    private func earlier(_ picture: NSImage, _ size: CGSize) -> some View {
+        let isOut = model.isShown && model.isLanded, shape = RoundedRectangle(cornerRadius: Self.radius, style: .continuous)
+        return Image(nsImage: picture).resizable().interpolation(.high).aspectRatio(contentMode: .fill)
+            .frame(width: size.width, height: size.height, alignment: .top).clipShape(shape)
+            .overlay { shape.inset(by: -1.5).stroke(.white, lineWidth: 3) }
+            .shadow(color: .black.opacity(0.3), radius: 12, y: 8)
+            .rotationEffect(.degrees(isOut ? -3.5 : 0)).offset(x: isOut ? -13 : 0, y: isOut ? 9 : 0).opacity(isOut ? 1 : 0)
+            .animation(Theme.spring(0.46, damping: 0.68)?.delay(isOut ? 0.12 : 0), value: isOut)
     }
 
     private var isVideo: Bool { model.record?.kind != .screenshot }
@@ -114,19 +166,8 @@ struct CardView: View {
         return "\(r.isLong ? "Full page  " : "")\(r.pixelWidth) × \(r.pixelHeight) \(type == "JPEG" ? "JPG" : type)"
     }
 
-    private func tag(_ text: String) -> some View {
-        Text(text).font(.rounded(12)).foregroundStyle(.white).lineLimit(1)
-            .padding(.horizontal, 10).padding(.vertical, 4.5).background(Self.label, in: Capsule())
-    }
-
     @ViewBuilder private var said: some View {
-        if case .trimmedLink(_, let detail) = model.phase { tag(detail) } else {
-            HStack(spacing: 5) {
-                Image(systemName: "checkmark").font(.system(size: 11, weight: .heavy)).foregroundStyle(HUD.ok)
-                Text("Copied").font(.rounded(13)).foregroundStyle(.white)
-            }
-            .padding(.horizontal, 10).padding(.vertical, 4).background(Self.label, in: Capsule())
-        }
+        if case .trimmedLink(_, let detail) = model.phase { CardNote(text: detail) } else { CopiedTag() }
     }
 
     private var spoken: String {
@@ -239,6 +280,26 @@ private struct LinkButton: View {
         case .trimmedLink: model.actions.deleteLink(r)
         default: model.actions.link(r)
         }
+    }
+}
+
+/// The whole width of the card: what changed, in one picture.
+private struct PairButton: View {
+    let action: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "rectangle.grid.1x2").font(.system(size: 14, weight: .medium))
+                Text("Before and after").font(.system(size: 14, weight: .semibold))
+            }
+            .frame(maxWidth: .infinity).frame(height: CardView.bar)
+            .background(Capsule().fill(.white.opacity(hover ? 0.12 : 0)))
+            .hudGlass(radius: CardView.bar / 2).contentShape(Capsule())
+        }
+        .buttonStyle(PressStyle()).onHover { hover = $0 }
+        .tip("Both pictures of this area in one, as a new screenshot")
     }
 }
 

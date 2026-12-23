@@ -98,6 +98,8 @@ struct ScreenshotsPage: View {
     let settings: SettingsModel
     @AppStorage(Prefs.Key.imageFormat) private var format = ImageFormat.png
     @AppStorage(Prefs.Key.imageSize) private var size = ImageSize.retina
+    @AppStorage(Prefs.Key.privateDetails) private var details = PrivateChoice.offer
+    @AppStorage(Prefs.Key.covers) private var covers = CoverChoice.label
     @AppStorage(Prefs.Key.windowShadow) private var shadow = true
     @AppStorage(Prefs.Key.screenshotSound) private var sound = false
 
@@ -108,6 +110,12 @@ struct ScreenshotsPage: View {
             }
             SettingRow(title: "Size", note: size == .retina ? "Retina keeps every pixel, Normal is half" : "Half as wide, a little soft when you zoom in") {
                 SettingChoices("Size", ImageSize.allCases, selection: $size) { $0 == .retina ? "Retina" : "Normal" }
+            }
+            SettingRow(title: "Private details", note: "Addresses, numbers and keys in your picture") {
+                SettingChoices("Private details", PrivateChoice.allCases, selection: $details) { $0.title }
+            }
+            SettingRow(title: "What covers them", note: covers == .label ? "A label says what was there" : "Nothing says what was there") {
+                SettingChoices("What covers them", CoverChoice.allCases, selection: $covers) { $0.title }
             }
             SettingRow(title: "Colours for drawing", note: "Every tool keeps its own") { ColourWells(settings: settings) }
             SettingSwitch(title: "Window shadow", note: "Around one window. In a JPEG it lies on white", isOn: $shadow)

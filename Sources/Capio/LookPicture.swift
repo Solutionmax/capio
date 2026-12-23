@@ -13,7 +13,10 @@ final class LookPicture: NSView {
     let tools: DrawModel
     /// Nil until it is read; until then a small version stands in for it.
     private(set) var image: CGImage?
-    private(set) var annotations: [Annotation] = [] { didSet { tools.canUndo = !annotations.isEmpty; onChange() } }
+    private(set) var annotations: [Annotation] = [] { didSet { changed() } }
+    /// What is private in it. Covers that were saved before are part of the picture, like marks.
+    let hide = HideModel()
+    let reader = PictureReader()
     private(set) var current: Annotation?
     /// How far a long picture is scrolled, in picture points.
     private(set) var scrolled: CGFloat = 0
@@ -50,7 +53,18 @@ final class LookPicture: NSView {
         tools.onTool = { [weak self] _ in self?.commitText(); self?.updateCursor() }
         tools.onColor = { [weak self] tool, color in self?.recolour(tool, color) }
         tools.onUndo = { [weak self] in self?.undo() }
+        hide.view = self
+        hide.onDraw = { [weak self] in self?.redrawMarks() }
+        hide.onChange = { [weak self] in self?.changed() }
     }
+
+    private func changed() {
+        tools.canUndo = !annotations.isEmpty || hide.isOn
+        onChange()
+    }
+
+    /// Hide, and X.
+    func hidePrivate() { hide.hide(marks: annotations.count) }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
@@ -137,14 +151,16 @@ final class LookPicture: NSView {
     override func mouseExited(with e: NSEvent) { NSCursor.arrow.set() }
 
     private func updateCursor() {
-        guard isLive, let tool = tools.tool, let window, bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) else { NSCursor.arrow.set(); return }
+        guard isLive, let window, case let p = convert(window.mouseLocationOutsideOfEventStream, from: nil), bounds.contains(p) else { NSCursor.arrow.set(); return }
+        guard let tool = tools.tool else { (hide.isOver(toPicture(p)) ? NSCursor.pointingHand : .arrow).set(); return }
         (tool == .text ? NSCursor.iBeam : NSCursor.crosshair).set()
     }
 
     override func mouseDown(with e: NSEvent) {
         commitText()
         tools.showsColours = false
-        guard isLive, let tool = tools.tool else { return }
+        guard isLive else { return }
+        guard let tool = tools.tool else { _ = hide.toggle(at: toPicture(convert(e.locationInWindow, from: nil))); return }
         let p = SelectionMath.clamp(toPicture(convert(e.locationInWindow, from: nil)), to: visiblePart)
         switch tool {
         case .number:
@@ -184,6 +200,7 @@ final class LookPicture: NSView {
     }
 
     private func undo() {
+        if hide.undo(marks: annotations.count) { return }
         guard !annotations.isEmpty else { return }
         annotations.removeLast()
         marks.needsDisplay = true
@@ -210,14 +227,16 @@ final class LookPicture: NSView {
         marks.needsDisplay = true
     }
 
-    /// Something to save: a mark, or text still being typed.
-    var hasMarks: Bool { !annotations.isEmpty || !(textField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+    /// Something to save: a mark, a cover, or text still being typed.
+    var hasMarks: Bool { !annotations.isEmpty || !hide.covered.isEmpty || !(textField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
 
-    /// The picture with the new marks burnt in, at full pixel size.
+    /// The picture with the new marks and covers burnt in, at full pixel size.
     func export() -> CGImage? {
         commitText()
         guard let image else { return nil }
-        return annotations.isEmpty ? image : Exporter.render(image, selection: pictureBounds, scale: scale, annotations: annotations)
+        let covers = hide.covered
+        return annotations.isEmpty && covers.isEmpty ? image
+            : Exporter.render(image, selection: pictureBounds, scale: scale, annotations: annotations, covers: covers, style: hide.style)
     }
 
     // MARK: parts
@@ -257,8 +276,9 @@ final class LookPicture: NSView {
             let o = owner.toView(.zero)
             ctx.translateBy(x: o.x, y: o.y)
             ctx.scaleBy(x: owner.zoom, y: owner.zoom)
-            AnnotationRenderer.draw(owner.annotations + (owner.current.map { [$0] } ?? []), in: ctx)
+            AnnotationRenderer.draw(owner.annotations + (owner.current.map { [$0] } ?? []), over: owner.hide.drawCovers, in: ctx)
             owner.drawTypingTag(in: ctx)
+            owner.hide.drawLight(in: ctx, area: owner.pictureBounds, line: 1 / owner.zoom)
         }
     }
 }

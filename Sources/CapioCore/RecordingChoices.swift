@@ -109,3 +109,18 @@ public enum SoundMatch {
         return playing.contains(bundleID) || playing.contains { $0.hasPrefix(bundleID + ".") }
     }
 }
+
+/// Which keys are shown in a video. What is typed stays out of it unless the user asks for it.
+public enum KeysChoice: String, CaseIterable, Sendable {
+    case off, shortcuts, all
+
+    public init(stored: String?) { self = stored.flatMap(KeysChoice.init) ?? .off }
+
+    public var title: String {
+        switch self {
+        case .off: return "Off"
+        case .shortcuts: return "Shortcuts"
+        case .all: return "All keys"
+        }
+    }
+}

@@ -24,6 +24,7 @@ struct RecordingOptions {
     var computer: SystemAudio = .off
     var computerApp = ""
     var computerMuted = false
+    var keys: KeysChoice = .off
 }
 
 /// One video or GIF: the red edge round the area, the bar that came along from choosing, the webcam bubble and the click
@@ -54,11 +55,11 @@ final class RecordingSession {
     private var nearAt = Date()
     private static let miniAfter: TimeInterval = 2.6
     private var camera: CameraBubble?
-    private var clicks: ClickLayer?
+    private(set) var clicks: ClickWatch?
+    private var keys: KeysOverlay?
     /// The window numbers the stream's filter lets through, and a count that tells overlapping updates apart.
     private var filtered: Set<Int> = []
     private var pictureRun = 0
-    private var clickMonitor: Any?
     private var timer: Timer?
     private var ticks = 0
     private var startedAt = Date()
@@ -103,7 +104,8 @@ final class RecordingSession {
         showFrame()
         camera?.show(level: .statusBar)
         showBar()
-        if Prefs.clickRings { showClickLayer() }
+        clicks = ClickWatch(area: cocoaRect, hasRings: Prefs.clickRings) { [weak bar] in bar?.isNear($0) ?? false }
+        if options.keys != .off { showKeys() }
         do {
             try await startRecorder(filter: try await pictureFilter(), micDevice: micDevice, computer: computer)
         } catch {
@@ -111,8 +113,8 @@ final class RecordingSession {
         }
     }
 
-    /// The windows of Capio that belong in the video: the webcam bubble and the click rings.
-    private var inPicture: [NSWindow] { [camera, clicks].compactMap { $0 } }
+    /// The windows of Capio that belong in the video: the webcam bubble, the click rings and the keys.
+    private var inPicture: [NSWindow] { [camera, clicks?.rings, keys?.panel].compactMap { $0 } }
 
     /// The filter for the windows that belong in the picture right now; `filtered` remembers which those were.
     private func pictureFilter() async throws -> SCContentFilter {
@@ -269,6 +271,7 @@ final class RecordingSession {
     private func togglePause() {
         model.paused.toggle()
         recorder?.setPaused(model.paused)
+        keys?.isPaused = model.paused
         if model.paused {
             pausedSince = Date()
         } else if let since = pausedSince {
@@ -282,6 +285,7 @@ final class RecordingSession {
     /// written is saved; only a recording without a single frame is thrown away.
     func stop(early: Error? = nil) {
         guard let recorder, !isSaving else { return }
+        let log = clicks?.log
         endPicture()
         bar.model.set(stage: .saving)
         Task {
@@ -296,7 +300,7 @@ final class RecordingSession {
                 let later = lines.isEmpty ? nil : (early != nil ? "The recording stopped early" : "The video has no sound", lines.joined(separator: " "))
                 bar.hide()
                 // Something went wrong: save it first, cutting can wait.
-                if early != nil || isQuitting { await save(file, seconds: result.seconds, cut: nil, tell: later) } else { trim(file, seconds: result.seconds, tell: later) }
+                if early != nil || isQuitting { await save(file, seconds: result.seconds, cut: nil, tell: later) } else { trim(file, seconds: result.seconds, zoom: zoom(log, in: result), tell: later) }
             } catch {
                 let detail = early.map { "\($0.localizedDescription) " } ?? ""
                 Toast.shared.showError(early != nil ? "Recording stopped" : "Recording failed", detail: detail + error.localizedDescription)
@@ -346,31 +350,58 @@ final class RecordingSession {
         onStop = nil
     }
 
+    /// The way the picture can go to the clicks; nil when there were none.
+    private func zoom(_ log: ClickLog?, in result: ScreenRecorder.Result) -> VideoZoom? {
+        let path = ZoomPath(clicks: log?.clicks(on: result.timeline, from: result.first) ?? [], duration: result.seconds)
+        guard !path.isEmpty, let recorder else { return nil }
+        return VideoZoom(path: path, rate: kind == .gif ? gifRate : recorder.rate, isOn: Prefs.autoZoom)
+    }
+
     /// The film strip where the bar was: what to keep, or nothing at all.
-    private func trim(_ file: URL, seconds: Double, tell: (String, String)?) {
-        TrimStrip.show(video: file, area: cocoaRect, screen: screen) { [self] result in
+    private func trim(_ file: URL, seconds: Double, zoom: VideoZoom?, tell: (String, String)?) {
+        TrimStrip.show(video: file, area: cocoaRect, screen: screen, zoom: zoom) { [self] result in
             switch result {
-            case .keep(let range): Task { await save(file, seconds: seconds, cut: range, tell: tell) }
+            case .keep(let range): Task { await save(file, seconds: seconds, cut: range, zoom: zoom, tell: tell) }
             case .delete: throwAway(file); close()
             }
         }
     }
 
-    private func save(_ file: URL, seconds: Double, cut: ClosedRange<Double>?, tell: (String, String)?) async {
+    private func save(_ file: URL, seconds: Double, cut: ClosedRange<Double>?, zoom: VideoZoom? = nil, tell: (String, String)?) async {
         defer { close() }
-        var seconds = seconds, problem = tell
-        if let cut {
-            do { seconds = try await VideoTrimmer.trim(file, to: TrimRange(start: cut.lowerBound, end: cut.upperBound)).duration } catch {
-                problem = ("The video could not be cut", "\(error.localizedDescription) All of it is saved.")
+        var seconds = seconds, problem = tell, range = cut.map { TrimRange(start: $0.lowerBound, end: $0.upperBound) }
+        // Without a movement in what stays, everything goes as if there is no zoom: no frame is made again.
+        let zoom = zoom.flatMap { $0.isOn && !$0.path.isStill(from: range?.start ?? 0, to: range?.end ?? seconds) ? $0 : nil }
+        if let zoom, kind == .screencast {
+            Toast.shared.showWorking("Zooming to your clicks…")
+            do {
+                seconds = try await VideoTrimmer.trim(file, to: range, zoom: zoom).duration
+                range = nil
+            } catch {
+                log.error("zoom failed: \(error.localizedDescription)")
+                problem = ("The video has no zoom", "\(error.localizedDescription) It is saved without it.")
             }
         }
+        /// False when it could not be cut: all of it stays then.
+        func shorten() async -> Bool {
+            guard let part = range else { return true }
+            range = nil
+            do { seconds = try await VideoTrimmer.trim(file, to: part).duration; return true } catch {
+                problem = ("The video could not be cut", "\(error.localizedDescription) All of it is saved.")
+                return false
+            }
+        }
+        // A GIF with a zoom is cut while it is made.
+        if kind == .screencast || zoom == nil { _ = await shorten() }
         // When the folder refuses it, that notice must stay.
         if kind == .gif {
             do {
-                if try await saveGIF(file, seconds: seconds), let problem { tellLater(problem.0, problem.1) }
+                if try await saveGIF(file, seconds: seconds, range: range, zoom: zoom), let problem { tellLater(problem.0, problem.1) }
                 return
             } catch {
-                problem = ("Could not make the GIF", "\(error.localizedDescription) The recording is saved as a video instead.")
+                // What was cut off is not in the video either.
+                let isCut = await shorten()
+                problem = ("Could not make the GIF", "\(error.localizedDescription) The recording is saved as a video instead.\(isCut ? "" : " It could not be cut: all of it is in there.")")
             }
         }
         let isSaved = library.saveRecording(from: file, kind: .screencast, duration: seconds, pixelSize: recorder?.pixelSize ?? (0, 0))
@@ -383,13 +414,13 @@ final class RecordingSession {
     }
 
     /// The recording turned into a GIF, and whether that is saved. It throws when there is no GIF; the video is still there.
-    private func saveGIF(_ file: URL, seconds: Double) async throws -> Bool {
+    private func saveGIF(_ file: URL, seconds: Double, range: TrimRange?, zoom: VideoZoom?) async throws -> Bool {
         Toast.shared.showWorking("Making your GIF…")
         let gif = temp.deletingPathExtension().appendingPathExtension("gif")
         do {
             let width = Quality.gifMaxWidth(choice: Prefs.gifWidth, areaPoints: rect.width)
-            let size = try await GIFMaker.make(from: file, to: gif, fps: Double(gifRate), maxWidth: CGFloat(width))
-            let isSaved = library.saveRecording(from: gif, kind: .gif, duration: seconds, pixelSize: size)
+            let size = try await GIFMaker.make(from: file, to: gif, fps: Double(gifRate), maxWidth: CGFloat(width), range: range, zoom: zoom)
+            let isSaved = library.saveRecording(from: gif, kind: .gif, duration: range?.length ?? seconds, pixelSize: size)
             try? FileManager.default.removeItem(at: file)
             return isSaved
         } catch {
@@ -527,27 +558,25 @@ final class RecordingSession {
         if isMini != bar.model.isMini { bar.model.set(mini: isMini) }
     }
 
-    private func showClickLayer() {
-        let layer = ClickLayer(frame: cocoaRect)
-        layer.orderFrontRegardless()
-        clicks = layer
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            let p = NSEvent.mouseLocation
-            MainActor.assumeIsolated {
-                guard let self, let clicks = self.clicks, clicks.frame.contains(p) else { return }
-                clicks.ring(at: NSPoint(x: p.x - clicks.frame.minX, y: p.y - clicks.frame.minY))
-            }
+    /// The keys are only there when macOS lets Capio see them; without that the recording goes on.
+    private func showKeys() {
+        guard KeysOverlay.isAllowed else {
+            Toast.shared.showError("Your keys are not in this video", detail: "Allow Capio in System Settings, Privacy & Security, Accessibility.")
+            return
         }
+        let overlay = KeysOverlay(area: cocoaRect, choice: options.keys)
+        overlay.listen()
+        keys = overlay
     }
 
     private func tearDown() {
-        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
-        clickMonitor = nil
         bar.onPointer = nil
         frame?.orderOut(nil)
         frame = nil
-        clicks?.orderOut(nil)
+        clicks?.stop()
         clicks = nil
+        keys?.stop()
+        keys = nil
         camera?.shutDown()
         camera = nil
     }

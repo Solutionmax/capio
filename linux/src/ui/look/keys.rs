@@ -23,14 +23,22 @@ impl Look {
         if self.asks.get() {
             return self.answer(key, control, letter);
         }
+        if self.picture.as_ref().is_some_and(|p| draw_key(key, control, letter).is_some_and(|k| p.hide_key(k))) {
+            return true;
+        }
         if self.picture.as_ref().is_some_and(|p| draw_key(key, control, letter).is_some_and(|k| p.model.key(k, shift))) {
             return true;
         }
         // A button that Tab went to does its own thing.
-        let on_button = focus.is_some_and(|w| w.is::<gtk::Button>());
-        let page = self.target.h * 0.9;
+        let on_button = focus.as_ref().is_some_and(|w| w.is::<gtk::Button>());
+        if matches!(key, Key::Left | Key::Right) && focus.is_some_and(|w| w.is::<gtk::Range>()) {
+            return false;
+        }
+        let page = self.target.get().h * 0.9;
         match key {
+            Key::Escape if self.background.as_ref().is_some_and(|b| b.is_open()) => self.background.iter().for_each(|b| b.close()),
             Key::Escape => self.cancel(),
+            _ if letter == Some('g') && !control && self.background.is_some() => self.act(Do::Background),
             Key::Return | Key::KP_Enter if !on_button => self.act(Do::Done),
             Key::space if !on_button => if self.video().is_some() { self.act(Do::Toggle) } else { self.cancel() },
             Key::Delete => self.act(Do::Delete),

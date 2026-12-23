@@ -1,4 +1,4 @@
-//! The moving half of Capio/BarView.swift: up to three groups of glass next to each other. A group that comes splits off
+//! The moving half of Capio/BarView.swift: up to four groups of glass next to each other. A group that comes splits off
 //! from the middle, one that goes melts back into it, and one that shows something else takes its new width while the old
 //! buttons fade. It fills what it is in, but only its groups take clicks; what lies between them belongs to what is under it.
 use crate::core::geometry::Rect;
@@ -13,7 +13,9 @@ use std::cell::{Cell, RefCell};
 /// The places in the bar, from left to right.
 pub const LEFT: usize = 0;
 pub const MIDDLE: usize = 1;
-pub const RIGHT: usize = 2;
+/// The timer, beside the big button.
+pub const BESIDE: usize = 2;
+pub const RIGHT: usize = 3;
 
 /// What a group shows: `key` says whether it is the same as before.
 pub struct Content {

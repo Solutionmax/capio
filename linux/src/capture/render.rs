@@ -8,10 +8,12 @@ use gtk::{cairo, pango};
 
 type Draw<'a> = &'a dyn Fn(&cairo::Context) -> Result<(), cairo::Error>;
 
-pub fn draw_all(cr: &cairo::Context, list: &[Annotation]) {
-    for a in list {
-        draw(cr, a);
-    }
+/// Marks with the covers in between: a blur patch is made from the picture itself, so it lies under them, or it would show what
+/// they hide. Everything else goes over them.
+pub fn draw_over(cr: &cairo::Context, list: &[Annotation], covers: impl FnOnce(&cairo::Context)) {
+    list.iter().filter(|a| a.tool == Tool::Obfuscate).for_each(|a| draw(cr, a));
+    covers(cr);
+    list.iter().filter(|a| a.tool != Tool::Obfuscate).for_each(|a| draw(cr, a));
 }
 
 pub fn draw(cr: &cairo::Context, a: &Annotation) {
@@ -223,11 +225,11 @@ mod tests {
         let mut surface = export::to_surface(&white).expect("surface");
         {
             let cr = cairo::Context::new(&surface).expect("context");
-            draw_all(&cr, &[
+            draw_over(&cr, &[
                 Annotation::new(Tool::Rectangle, Palette::RED, vec![Point::new(10.0, 10.0), Point::new(60.0, 40.0)]),
                 Annotation::new(Tool::Highlight, Palette::YELLOW, vec![Point::new(120.0, 60.0), Point::new(190.0, 90.0)]),
                 Annotation::number(Palette::INDIGO, Point::new(150.0, 25.0), 1),
-            ]);
+            ], |_| {});
         }
         surface.flush();
         let img = export::from_surface(&mut surface).expect("image");

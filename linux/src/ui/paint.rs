@@ -210,6 +210,7 @@ impl Tilt {
 /// The icons of the panes, from the icon set of the design.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Glyph {
+    Again,
     Camera,
     Check,
     Code,
@@ -225,9 +226,11 @@ pub enum Glyph {
     Scissors,
     Search,
     Settings,
+    Steps,
     Text,
     Trash,
     Video,
+    Words,
 }
 
 /// A part of an icon: a line, a line with the soft fill inside, or a full shape.
@@ -243,6 +246,9 @@ impl Glyph {
     fn parts(self) -> Vec<Part> {
         use Part::*;
         match self {
+            Glyph::Again => vec![Line("M15.6 7.4A6.3 6.3 0 1 0 16.3 10M16 3.6v4h-4")],
+            Glyph::Steps => vec![Line("M8.5 5h8M8.5 10h8M8.5 15h8M3.4 4.2l1.2 -0.8v3.4M3.2 8.9c0.4 -0.8 2 -0.7 2 0.3 0 0.8 -2 1.3 -2 2.2h2.1M3.3 13.6h1.9l-1.1 1.2c1.7 0 1.6 2 0 2 -0.5 0 -0.8 -0.2 -1 -0.4")],
+            Glyph::Words => vec![Line("M3 6.2V4.6A1.6 1.6 0 0 1 4.6 3h1.6M13.8 3h1.6A1.6 1.6 0 0 1 17 4.6v1.6M17 13.8v1.6a1.6 1.6 0 0 1 -1.6 1.6h-1.6M6.2 17H4.6A1.6 1.6 0 0 1 3 15.4v-1.6M6.5 7.4h7M6.5 10h7M6.5 12.6h4")],
             Glyph::Camera => vec![
                 Soft("M2.8 7.6a2 2 0 0 1 2 -2h1.4L7.6 3.8h4.8l1.4 1.8h1.4a2 2 0 0 1 2 2v6.3a2 2 0 0 1 -2 2H4.8a2 2 0 0 1 -2 -2z"),
                 Circle(10.0, 10.5, 2.8),

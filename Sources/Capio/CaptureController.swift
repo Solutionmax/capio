@@ -6,10 +6,10 @@ import CapioCore
 final class CaptureController {
     private(set) var choosing: Choosing?
     private var starting = false
-    private var session: RecordingSession?
+    private(set) var session: RecordingSession?
     /// Recordings that stopped and are being cut or saved.
     private var finishing: [RecordingSession] = []
-    /// Windows that were chosen, and whose own picture is still being fetched.
+    /// Windows that were chosen, and whose own picture is still being fetched, and pictures that are still being read.
     private var fetching = 0
     /// Capio goes once what runs is saved: nothing new starts, it would be lost.
     private var isQuitting = false
@@ -42,19 +42,20 @@ final class CaptureController {
     }
 
     /// `mode` is what the bar starts with, and so what Return does. While recording, a shortcut stops it.
-    /// `quick` takes the screenshot the moment the mouse lets go, without the bar.
-    func start(mode: CaptureMode = .capture, quick: Bool = false) {
-        guard isFree() else { return }
+    /// `quick` takes the screenshot the moment the mouse lets go, without the bar. `again`: this area, at once.
+    func start(mode: CaptureMode = .capture, quick: Bool = false, again: (screen: NSScreen, area: CGRect)? = nil) {
+        guard canStart() else { return }
         starting = true
-        Task {
+        Task { [self] in
             defer { starting = false }
             do {
                 let shots = try await ScreenGrabber.grabAll()
                 guard !shots.isEmpty else { return }
-                let c = Choosing(shots: shots, mode: mode, quick: quick)
+                let c = Choosing(shots: shots, mode: mode, quick: quick || again != nil)
                 c.onEnd = { [weak self] in self?.end($0) }
                 choosing = c
                 c.show()
+                if let again { c.again(again.area, on: again.screen) }
             } catch {
                 log.error("capture failed: \(error.localizedDescription)")
                 Toast.shared.showError("Could not capture the screen", detail: error.localizedDescription)
@@ -63,7 +64,7 @@ final class CaptureController {
     }
 
     /// Whether a capture can start now. A shortcut while recording stops the recording instead.
-    private func isFree() -> Bool {
+    func canStart() -> Bool {
         if let session { session.stop(); return false }
         guard !isQuitting, choosing == nil, !starting, !PageCapture.isRunning else { return false }
         guard ScreenGrabber.hasPermission else { askForPermission(); return false }
@@ -72,7 +73,7 @@ final class CaptureController {
 
     /// The window under the mouse, without the overlay: one key press, one screenshot. No window there takes the whole screen.
     func captureWindow() {
-        guard isFree() else { return }
+        guard canStart() else { return }
         let mouse = NSEvent.mouseLocation
         starting = true
         fetching += 1
@@ -85,11 +86,12 @@ final class CaptureController {
                 let frame = shot.screen.frame
                 let area = SelectionMath.pick(windows: shot.windows, at: SelectionMath.viewPoint(mouse: mouse, screenFrame: frame),
                                               in: CGRect(origin: .zero, size: frame.size))
-                guard let image = Exporter.render(shot.image, selection: area, scale: shot.scale, annotations: []) else { return }
+                guard let plain = Exporter.render(shot.image, selection: area, scale: shot.scale, annotations: []) else { return }
                 let place = CGRect(x: frame.minX + area.minX, y: frame.maxY - area.maxY, width: area.width, height: area.height)
                 Flash.show(place)
+                let turn = Clipboard.turn, (image, isRead) = try await covered(plain, scale: shot.scale)
                 Flight.launch(image, from: place)
-                library.saveScreenshot(image, scale: shot.scale)
+                library.saveScreenshot(image, scale: shot.scale, isRead: isRead, turn: turn)
             } catch {
                 log.error("window capture failed: \(error.localizedDescription)")
                 Toast.shared.showError("Could not capture the screen", detail: error.localizedDescription)
@@ -102,19 +104,20 @@ final class CaptureController {
     private func saveWindowWithShadow(at mouse: NSPoint) async throws -> Bool {
         let top = NSScreen.screens.first?.frame.maxY ?? 0
         guard let shot = try await ScreenGrabber.grabWindow(at: CGPoint(x: mouse.x, y: top - mouse.y)),
-              shot.image.width > 1, shot.image.height > 1, let shadowed = WindowShadow.add(to: shot.image, scale: shot.scale)
-        else { return false }
-        let image = Prefs.imageFormat == .png ? shadowed : (Flatten.onWhite(shadowed) ?? shadowed)
+              shot.image.width > 1, shot.image.height > 1 else { return false }
         let place = CGRect(x: shot.frame.minX, y: top - shot.frame.maxY, width: shot.frame.width, height: shot.frame.height)
         Flash.show(place)
-        Flight.launch(shot.image, from: place)
-        library.saveScreenshot(image, scale: shot.scale)
+        let turn = Clipboard.turn, (window, isRead) = try await covered(shot.image, scale: shot.scale)
+        let shadowed = WindowShadow.add(to: window, scale: shot.scale) ?? window
+        let image = Prefs.imageFormat == .png ? shadowed : (Flatten.onWhite(shadowed) ?? shadowed)
+        Flight.launch(window, from: place)
+        library.saveScreenshot(image, scale: shot.scale, isRead: isRead, turn: turn)
         return true
     }
 
     /// A clicked window, drawings included: its round corners cut out with the window's own shape, then the shadow.
     /// Anything that does not line up saves the plain picture, as before.
-    private func saveWithShadow(_ image: CGImage, scale: CGFloat, window point: CGPoint) {
+    private func saveWithShadow(_ image: CGImage, scale: CGFloat, window point: CGPoint, isRead: Bool, turn: CopyTurn, then: @escaping (CaptureRecord, NSImage) -> Void) {
         fetching += 1
         Task {
             defer { fetching -= 1 }
@@ -124,8 +127,28 @@ final class CaptureController {
                let shadowed = WindowShadow.add(to: cut, scale: scale) {
                 out = Prefs.imageFormat == .png ? shadowed : (Flatten.onWhite(shadowed) ?? shadowed)
             }
-            library.saveScreenshot(out, scale: scale)
+            library.saveScreenshot(out, scale: scale, isRead: isRead, turn: turn, then: then)
         }
+    }
+
+    /// With Hide at once nothing is saved before what is private in it is covered. Also whether it could be read.
+    private func covered(_ image: CGImage, scale: CGFloat) async throws -> (CGImage, Bool) {
+        guard Prefs.privateDetails == .hide else { return (image, true) }
+        let made = await patiently("Hiding private details") { await Task.detached(priority: .userInitiated) { Exporter.covered(image, scale: scale) }.value }
+        guard let made else { throw ScreenRecorder.Failure(errorDescription: "Private details could not be covered.") }
+        return (made.image, made.isRead)
+    }
+
+    /// Reading takes a second, and much longer the very first time on a Mac: then it says what it is doing.
+    func patiently<T>(_ title: String, _ work: () async -> T) async -> T {
+        let notice = Task {
+            try await Task.sleep(for: .seconds(1.2))
+            Toast.shared.showWorking(title, detail: "The first time takes longer: macOS gets text recognition ready.")
+        }
+        defer { notice.cancel() }
+        let out = await work()
+        if case .working(title, _) = Toast.shared.phase { Toast.shared.hide() }
+        return out
     }
 
     /// The middle of a window given in a screen's view points, in CG global space.
@@ -148,6 +171,14 @@ final class CaptureController {
             NSApp.deactivate()
         case .screenshot(let overlay):
             take(overlay, c)
+        case .text(let overlay):
+            copyText(overlay, c)
+        case .failed(let error):
+            c.bar.hide()
+            c.close(fading: true)
+            NSApp.deactivate()
+            log.error("capture failed: \(error.localizedDescription)")
+            Toast.shared.showError("Could not capture the screen", detail: error.localizedDescription)
         case .fullPage(let overlay, let area):
             c.bar.hide()
             c.close(fading: false)
@@ -159,21 +190,62 @@ final class CaptureController {
             c.close(fading: false)
             NSApp.deactivate()
             guard !isQuitting else { camera?.shutDown(); c.bar.hide(); return }
+            Again.keep(area, on: canvas.frozen.screen)
             record(step.kind, screen: canvas.frozen.screen, rect: area, radius: canvas.shown.corner, options: options, bar: c.bar, camera: camera)
         }
     }
 
     private func take(_ overlay: OverlayWindow, _ c: Choosing) {
-        let canvas = overlay.canvas, scale = canvas.frozen.scale
-        let image = canvas.export(), place = canvas.selection.map(overlay.cocoa)
-        let window = Prefs.windowShadow ? canvas.pickedWindow.flatMap { globalCenter(of: $0, on: canvas.frozen.screen) } : nil
+        let canvas = overlay.canvas, scale = canvas.frozen.scale, screen = canvas.frozen.screen
+        canvas.commitText()
+        let window = Prefs.windowShadow ? canvas.pickedWindow.flatMap { globalCenter(of: $0, on: screen) } : nil
+        let hides = canvas.hide.wantsCovers
+        if hides { canvas.reader.start(canvas.frozen.image, scale: scale) }
         c.bar.hide()
-        c.close(fading: true)
+        c.close(fading: true, reading: hides ? overlay : nil)
         NSApp.deactivate()
-        guard let image, let place else { return }
+        guard let area = canvas.selection else { return }
+        let place = overlay.cocoa(area), turn = Clipboard.turn
+        Again.keep(area, on: screen)
         Flash.show(place)
-        Flight.launch(image, from: place)
-        if let window { saveWithShadow(image, scale: scale, window: window) } else { library.saveScreenshot(image, scale: scale) }
+        let save = { [weak self] (read: Reading?) in
+            let isRead = read?.failed != true
+            guard let self, let image = canvas.export(covers: canvas.hide.covers(of: HideModel.inside(area, read?.details ?? []))) else { return }
+            Flight.launch(image, from: place)
+            let then = { (r: CaptureRecord, small: NSImage) in Again.saved(r, small, of: area, on: screen) }
+            if let window { saveWithShadow(image, scale: scale, window: window, isRead: isRead, turn: turn, then: then) } else { library.saveScreenshot(image, scale: scale, isRead: isRead, turn: turn, then: then) }
+        }
+        guard hides else { save(nil); return }
+        if let read = canvas.reader.result { save(read); return }
+        // Taken before the reading was done: the covers come first, then the picture.
+        fetching += 1
+        Task {
+            defer { fetching -= 1 }
+            save(await patiently("Hiding private details") { await canvas.reader.value() })
+        }
+    }
+
+    /// The words of the selection to a card and the clipboard. Not a picture: nothing goes into the history.
+    private func copyText(_ overlay: OverlayWindow, _ c: Choosing) {
+        let canvas = overlay.canvas, frozen = canvas.frozen
+        canvas.reader.start(frozen.image, scale: frozen.scale)
+        c.bar.hide()
+        c.close(fading: true, reading: overlay)
+        NSApp.deactivate()
+        guard let area = canvas.selection else { return }
+        let place = overlay.cocoa(area)
+        Again.keep(area, on: frozen.screen)
+        fetching += 1
+        Task {
+            defer { fetching -= 1 }
+            let read = await patiently("Reading the text") { await canvas.reader.value() }, found = CanvasView.inside(area, read)
+            guard !read.failed else { Toast.shared.showError("Could not read the text", detail: "macOS could not read this picture. Try it once more."); return }
+            var grabbed = GrabbedText(found.lines, found.codes, in: area)
+            guard !grabbed.isEmpty else { Toast.shared.showInfo("No text here", detail: "There are no words and no code in this area that Capio can read."); return }
+            if let code = grabbed.code { grabbed.picture = frozen.image.cropping(to: SelectionMath.pixelRect(code.box.insetBy(dx: -3, dy: -3), scale: frozen.scale)) }
+            Flash.show(place)
+            TextCard.shared.show(grabbed, image: frozen.image.cropping(to: SelectionMath.pixelRect(area, scale: frozen.scale)), area: area, place: place, scale: frozen.scale)
+        }
     }
 
     /// Stops a running recording (menu bar click, shortcut).

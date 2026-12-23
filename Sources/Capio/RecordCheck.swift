@@ -71,6 +71,7 @@ enum RecordCheck {
             throw Failure(errorDescription: "the picture is wrong in \(wrong.count) of \(after.count) frames: " + describe(after))
         }
         guard Prefs.dataDir != nil else { return }
+        lines += try await clicks(into: dir)
         lines += try await flow()
         try (lines.joined(separator: "\n") + "\n").write(to: dir.appendingPathComponent("record-check.txt"), atomically: true, encoding: .utf8)
     }
@@ -131,13 +132,13 @@ enum RecordCheck {
 
     /// The colour around a point (`x` 0...1 across, halfway down), as a hue; `strong` when it is a real colour
     /// and not grey, dark or washed out.
-    private static func hue(of image: CGImage, x: CGFloat) -> (degrees: CGFloat, strong: Bool) {
+    static func hue(of image: CGImage, x: CGFloat, y: CGFloat = 0.5) -> (degrees: CGFloat, strong: Bool) {
         var pixel = [UInt8](repeating: 0, count: 4)
         guard let ctx = CGContext(data: &pixel, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
                                   space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return (0, false) }
         // A block of 9 x 9 pixels around the point, averaged into one.
         let w = CGFloat(image.width), h = CGFloat(image.height)
-        guard let block = image.cropping(to: CGRect(x: w * x - 4, y: h / 2 - 4, width: 9, height: 9)) else { return (0, false) }
+        guard let block = image.cropping(to: CGRect(x: w * x - 4, y: h * y - 4, width: 9, height: 9)) else { return (0, false) }
         ctx.interpolationQuality = .medium
         ctx.draw(block, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         let color = NSColor(srgbRed: CGFloat(pixel[0]) / 255, green: CGFloat(pixel[1]) / 255, blue: CGFloat(pixel[2]) / 255, alpha: 1)

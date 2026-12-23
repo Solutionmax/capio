@@ -4,16 +4,19 @@ use crate::capture::colour_panel;
 use crate::core::geometry::{Point, Rect, Size};
 use crate::core::history::{CaptureKind, CaptureRecord, naming};
 use crate::core::shelf_plan::look_frame;
+use crate::ui::background_panel::Background;
 use crate::ui::moving::Moving;
 use crate::ui::player::Player;
 use crate::ui::{clipboard, pane, thumbnails, toast};
 use crate::{capture, helper, library, prefs, record};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
+use image::RgbaImage;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
+mod backdrop;
 mod keys;
 mod picture;
 mod pods;
@@ -70,14 +73,19 @@ struct Look {
     pods: Rc<Pods>,
     /// None for a recording.
     picture: Option<Rc<Picture>>,
+    /// What can lie behind that, and the picture small, to make one of it, with whether it has see through edges.
+    background: Option<Rc<Background>>,
+    small: RefCell<Option<(RgbaImage, bool)>>,
     moving: OnceCell<Rc<Moving>>,
-    /// The screen it is on, and where on that the picture is.
+    /// The screen it is on, and where on that the picture is, or its background when it has one.
     screen: Rect,
-    target: Rect,
+    target: Cell<Rect>,
     /// The question is up.
     asks: Cell<bool>,
     /// The marks are on the clipboard: closing loses nothing the user did not take along.
     copied: Cell<bool>,
+    /// The new screenshot is being made.
+    saving: Cell<bool>,
     leaving: Cell<bool>,
     was_active: Cell<bool>,
     /// Another window took the keyboard: the overview must not take it back.
@@ -97,7 +105,7 @@ pub fn is_open() -> bool {
 }
 
 pub fn has_unsaved() -> bool {
-    current().is_some_and(|l| l.has_unsaved() && !l.leaving.get())
+    current().is_some_and(|l| l.has_unsaved() && !l.leaving.get() && !l.saving.get())
 }
 
 /// Nobody can be asked any more: marks that are not saved become a new picture.
@@ -139,7 +147,15 @@ pub fn open(record: &CaptureRecord, home: Home) -> bool {
     let look = Look::new(record, home, screen, look_frame(size, record.is_long(), screen.size()), (w, h), scale);
     look.connect();
     if is_picture {
-        look.picture.iter().for_each(|p| p.read(path.clone()));
+        let me = Rc::downgrade(&look);
+        look.picture.iter().for_each(|p| {
+            let me = me.clone();
+            p.read(path.clone(), move |small, is_cut| {
+                if let Some(l) = me.upgrade() {
+                    l.picture_is_read(small, is_cut);
+                }
+            });
+        });
     } else {
         look.play(&path);
     }
@@ -179,21 +195,26 @@ impl Look {
                 None => Content::Playing { still: small, moving: None },
             });
             let me = weak.clone();
+            let background = picture.is_some().then(|| Background::new(move || me.upgrade().into_iter().for_each(|l| l.background_changed())));
+            let me = weak.clone();
             let on = Rc::new(move |what| me.upgrade().into_iter().for_each(|l| l.act(what)));
             let window = gtk::Window::builder().decorated(false).child(&root).build();
             Look {
                 record: record.clone(),
                 home,
                 window: capture::app_window(window),
-                pods: Pods::new(record.kind, picture.as_ref().map(|p| &p.model), on),
+                pods: Pods::new(record.kind, picture.as_ref().map(|p| &p.model).zip(background.as_ref()), on),
                 root,
                 stage,
                 picture,
+                background,
+                small: RefCell::new(None),
                 moving: OnceCell::new(),
                 screen,
-                target,
+                target: Cell::new(target),
                 asks: Cell::new(false),
                 copied: Cell::new(false),
+                saving: Cell::new(false),
                 leaving: Cell::new(false),
                 was_active: Cell::new(false),
                 elsewhere: Cell::new(false),
@@ -273,7 +294,7 @@ impl Look {
             return self.picture.as_ref()?.place_of(child);
         }
         let (_, wants) = child.preferred_size();
-        let y = (self.target.max_y() + GAP).min(self.screen.h - f64::from(wants.height()) - MARGIN);
+        let y = (self.target.get().max_y() + GAP).min(self.screen.h - f64::from(wants.height()) - MARGIN);
         let x = (self.screen.w - f64::from(wants.width())) / 2.0;
         Some(gdk::Rectangle::new(x.round() as i32, y.round() as i32, wants.width(), wants.height()))
     }
@@ -316,8 +337,8 @@ impl Look {
 
     fn pressed(self: &Rc<Self>, v: Point) {
         let buttons = self.place_of(self.pods.root.upcast_ref());
-        let buttons = buttons.map_or(self.target, |b| Rect::new(b.x().into(), b.y().into(), b.width().into(), b.height().into()));
-        if !self.target.union(&buttons).inset(-SLACK, -SLACK).contains(v) {
+        let buttons = buttons.map_or(self.target.get(), |b| Rect::new(b.x().into(), b.y().into(), b.width().into(), b.height().into()));
+        if !self.target.get().union(&buttons).inset(-SLACK, -SLACK).contains(v) {
             self.cancel();
         } else if let Some(p) = &self.picture {
             // With a tool in hand nobody waits for the end of the flight, which takes longer on a slow computer.
@@ -361,7 +382,7 @@ impl Look {
         self.pods.come();
         let picture = self.picture.clone();
         let how = Flight { radius: RADIUS, veil: DARK, response: 0.42, damping: 0.8 };
-        self.stage.fly(self.target, how, move || picture.iter().for_each(|p| p.land()));
+        self.stage.fly(self.target.get(), how, move || picture.iter().for_each(|p| p.land()));
     }
 
     /// Back to where it came from, without the marks that were not saved. `place` on the desktop is where a copy goes.
@@ -374,6 +395,9 @@ impl Look {
         if let Some(p) = &self.picture {
             p.model.show_colours(false);
             p.leave(place.is_some());
+        }
+        if place.is_none() {
+            self.stage.drop_bed();
         }
         let me = Rc::downgrade(self);
         let gone = move || me.upgrade().into_iter().for_each(|l| l.finish());
@@ -405,6 +429,7 @@ impl Look {
         CURRENT.take();
         self.leaving.set(true);
         self.moving.get().into_iter().for_each(|m| m.stop());
+        self.picture.iter().for_each(|p| p.stop_reading());
         (self.home.closed)(self.elsewhere.get());
         // The card is drawn by then: without a gap the picture seems to stay where it landed.
         let window = self.window.clone();
@@ -437,6 +462,7 @@ impl Look {
             return;
         }
         match what {
+            Do::Background => self.background.iter().for_each(|b| b.toggle()),
             Do::Copy => self.copy(),
             Do::Done => self.done(),
             Do::Discard => self.close(None),
@@ -463,15 +489,20 @@ impl Look {
 
     fn marks_changed(&self) {
         self.copied.set(false);
-        self.pods.set_marks(self.has_marks());
+        self.pods.set_marks(self.has_changes());
     }
 
     fn has_marks(&self) -> bool {
         self.picture.as_ref().is_some_and(|p| p.has_marks())
     }
 
+    /// Something that is not in the file.
+    fn has_changes(&self) -> bool {
+        self.has_marks() || self.background.as_ref().is_some_and(|b| b.style().is_some())
+    }
+
     fn has_unsaved(&self) -> bool {
-        self.has_marks() && !self.copied.get()
+        self.has_changes() && !self.copied.get()
     }
 
     fn ask(&self, on: bool) {
@@ -480,7 +511,10 @@ impl Look {
         }
         self.picture.iter().for_each(|p| p.model.show_colours(false));
         self.stage.view.grab_focus();
-        self.pods.set_asks(on);
+        if on {
+            self.background.iter().for_each(|b| b.close());
+        }
+        self.pods.set_asks(on, if self.has_marks() { "your drawings" } else { "the background" });
     }
 
     /// Esc, or a click next to the picture. Marks are not thrown away unasked.
@@ -490,16 +524,17 @@ impl Look {
 
     /// The picture with its marks, or the file of a recording.
     fn copy(self: &Rc<Self>) {
-        let Some(picture) = self.picture.as_ref().filter(|_| self.has_marks()) else {
+        let Some(scale) = self.picture.as_ref().filter(|_| self.has_changes()).map(|p| p.scale) else {
             clipboard::copy_capture(&self.record);
             self.pods.copied();
             return;
         };
-        let (out, scale) = (picture.export(), picture.scale);
+        let (made, size) = (self.exported(), prefs::get().image_size);
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
+            let out = made.await;
             // Encoding a 5K picture takes a moment: next to GTK's thread.
-            let png = gio::spawn_blocking(move || library::encode(out?, scale, "png", &prefs::get().image_size).ok().map(|(png, _)| png));
+            let png = gio::spawn_blocking(move || library::encode(out?, scale, "png", &size).ok().map(|(png, _)| png));
             let is_copied = png.await.ok().flatten().is_some_and(|png| clipboard::copy_png(&png));
             if !is_copied {
                 toast::error("Could not copy the picture", "The marks could not be added. The original is unchanged.");
@@ -510,15 +545,24 @@ impl Look {
         });
     }
 
-    /// Return: a picture with marks becomes a new screenshot next to the original; without marks it only closes.
+    /// Return: a picture with marks or a background becomes a new screenshot next to the original; without it only closes.
     fn done(self: &Rc<Self>) {
-        let Some(picture) = self.picture.as_ref().filter(|_| self.has_marks()) else { return self.close(None) };
-        let Some(out) = picture.export() else {
-            toast::error("Could not save the picture", "The marks could not be added. The original is unchanged.");
+        let Some(scale) = self.picture.as_ref().filter(|_| self.has_changes()).map(|p| p.scale) else { return self.close(None) };
+        if self.saving.replace(true) {
             return;
-        };
-        let place = (self.home.copy_place)(out.width(), out.height());
-        library::save_screenshot(out, picture.scale, None);
-        self.close(place);
+        }
+        let (made, busy, me) = (self.exported(), library::saving(), self.clone());
+        glib::spawn_future_local(async move {
+            let _busy = busy;
+            let out = made.await;
+            me.saving.set(false);
+            let Some(out) = out else {
+                toast::error("Could not save the picture", "The marks or the background could not be added. The original is unchanged.");
+                return;
+            };
+            let place = (me.home.copy_place)(out.width(), out.height());
+            library::save_screenshot(out, scale, None);
+            me.close(place);
+        });
     }
 }

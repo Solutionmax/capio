@@ -2,7 +2,7 @@ import AVFoundation
 import CapioCore
 
 /// Cuts a screencast without encoding it again: the frames and the sound are copied as they are,
-/// so an hour of video is done in seconds and loses nothing.
+/// so an hour of video is done in seconds and loses nothing. Only a zoom needs new frames.
 enum VideoTrimmer {
     struct Result: Sendable {
         let bytes: Int64
@@ -17,14 +17,15 @@ enum VideoTrimmer {
     /// Cuts `url` to `range` and puts the result in its place. The cut goes to a scratch folder on the same disk
     /// first and is checked (plays, has a picture, has a length); only then does it replace the file.
     /// On any error the original stays exactly as it was.
-    static func trim(_ url: URL, to range: TrimRange) async throws -> Result {
+    /// `range` nil keeps all of it, for a zoom.
+    static func trim(_ url: URL, to range: TrimRange?, zoom: VideoZoom? = nil) async throws -> Result {
         let fm = FileManager.default
         let scratch = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: url, create: true)
         defer { try? fm.removeItem(at: scratch) }
         let cut = scratch.appendingPathComponent(url.lastPathComponent)
-        try await export(url, range: range, to: cut)
+        if let zoom { try await ZoomExport.write(url, range: range, zoom: zoom, to: cut) } else if let range { try await export(url, range: range, to: cut) }
         let result = try await check(cut)
-        if abs(result.duration - range.length) > 0.5 {
+        if let range, abs(result.duration - range.length) > 0.5 {
             log.info("trim asked \(range.length) s, got \(result.duration) s")
         }
         _ = try fm.replaceItemAt(url, withItemAt: cut)

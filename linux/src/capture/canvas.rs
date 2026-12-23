@@ -1,11 +1,16 @@
 //! Mirrors Capio/Canvas.swift without the window: selection, drawing and keys, in view points with a top left origin, same
 //! as the frozen picture. The overlay feeds it mouse and keys and acts on the result.
+use super::hide_model::{self, HideModel};
+use super::hide_pill::Ask;
+use super::reading::Reading;
 use super::{Mode, export};
 use crate::core::annotation::{Annotation, Palette, Rgba, Tool};
 use crate::core::geometry::{Handle, Point, Rect, SelectionMath};
 use crate::core::look::ToolInks;
+use crate::core::private_details::{CoverChoice, PrivateDetail};
 use crate::core::spring::SpringRect;
 use image::RgbaImage;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// What is made of the selection when the overlays go.
@@ -13,6 +18,8 @@ use std::sync::Arc;
 pub enum OverlayAction {
     Capture,
     FullPage,
+    /// Only the words in it, or what a code says.
+    Text,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,6 +67,8 @@ pub enum Outcome {
     Back,
     /// The next kind in the bar, or the one before it.
     Kind(isize),
+    /// The next time of the timer.
+    Timer,
 }
 
 /// What the pointer is on while nothing is selected.
@@ -68,6 +77,14 @@ pub struct Hover {
     pub rect: Rect,
     pub name: String,
     pub is_window: bool,
+    /// Words or a code: `Text` goes to those.
+    pub is_text: bool,
+}
+
+impl Hover {
+    pub fn radius(&self) -> f64 {
+        if self.is_text { TEXT_RADIUS } else if self.is_window { WINDOW_RADIUS } else { 0.0 }
+    }
 }
 
 /// What was selected before a drag that may turn out to be a click.
@@ -107,11 +124,20 @@ pub struct Canvas {
     picked_frame: Option<Rect>,
     /// A click next to the area of a recording must not lose it.
     before: Option<Before>,
+    /// What stands on the picture, when it was read.
+    pub reading: Option<Rc<Reading>>,
+    /// The private details in the selection.
+    pub hide: HideModel,
+    /// For Text: the blocks and codes that a click takes.
+    pub(super) blocks: Vec<Hover>,
+    /// It is the area of the last time.
+    is_again: bool,
 }
 
-/// The corners of an area and of a window.
+/// The corners of an area, of a window and of a block of text.
 pub const AREA_RADIUS: f64 = 10.0;
 pub const WINDOW_RADIUS: f64 = 12.0;
+const TEXT_RADIUS: f64 = 14.0;
 
 impl Canvas {
     pub fn new(bounds: Rect, picture: Arc<RgbaImage>, scale: f64, inks: ToolInks) -> Canvas {
@@ -134,6 +160,10 @@ impl Canvas {
             picked: false,
             picked_frame: None,
             before: None,
+            reading: None,
+            hide: HideModel::new(CoverChoice::Label),
+            blocks: Vec::new(),
+            is_again: false,
         }
     }
 
@@ -155,7 +185,17 @@ impl Canvas {
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.annotations.is_empty()
+        !self.annotations.is_empty() || self.hide.is_on()
+    }
+
+    /// Something of its own is in the picture when it is saved now.
+    pub fn is_marked(&self) -> bool {
+        !self.annotations.is_empty() || self.hide.covered() > 0
+    }
+
+    /// Something was done in it that a stray click must not throw away.
+    fn is_worked_on(&self) -> bool {
+        self.shows_marks() && (!self.annotations.is_empty() || (self.hide.is_on() && !self.hide.is_auto))
     }
 
     pub fn clear_selection(&mut self) {
@@ -164,6 +204,25 @@ impl Canvas {
         self.picked = false;
         self.picked_frame = None;
         self.annotations.clear();
+        self.hide.reset();
+    }
+
+    /// The same area as last time: the edge comes in from a little outside. Nobody can move it any more.
+    pub fn snap(&mut self, r: Rect) {
+        self.locked = true;
+        self.is_again = true;
+        self.selection = Some(r);
+        self.shown = SpringRect::new(r.inset(-34.0, -34.0), AREA_RADIUS);
+        self.glide(r, AREA_RADIUS, 0.26, 0.62, 0.0);
+    }
+
+    /// Another picture of the same screen, for one that is taken later. Blur marks are made from it again.
+    pub fn refreeze(&mut self, picture: Arc<RgbaImage>, scale: f64) {
+        self.picture = picture;
+        self.scale = scale;
+        self.reading = None;
+        self.blocks.clear();
+        self.annotations = self.annotations.iter().map(|a| if a.tool == Tool::Obfuscate { self.pixelated(a) } else { a.clone() }).collect();
     }
 
     // MARK: the edge
@@ -201,9 +260,14 @@ impl Canvas {
             return false;
         }
         let next = match window.map(|(r, name)| (r.intersection(&self.bounds), name)).filter(|(r, _)| !r.is_empty()) {
-            Some((rect, name)) => Hover { rect, name, is_window: true },
-            None => Hover { rect: self.bounds, name: "Whole screen".into(), is_window: false },
+            Some((rect, name)) => Hover { rect, name, is_window: true, is_text: false },
+            None => Hover { rect: self.bounds, name: "Whole screen".into(), is_window: false, is_text: false },
         };
+        self.point_at(next)
+    }
+
+    /// The edge goes to what is under the pointer. True when that is something else than before.
+    pub(super) fn point_at(&mut self, next: Hover) -> bool {
         if self.hover.as_ref() == Some(&next) {
             return false;
         }
@@ -211,7 +275,7 @@ impl Canvas {
         if self.hover.is_none() {
             self.shown = SpringRect::new(self.bounds, 0.0);
         }
-        self.glide(next.rect, if next.is_window { WINDOW_RADIUS } else { 0.0 }, 0.32, 0.78, 0.0);
+        self.glide(next.rect, next.radius(), 0.32, 0.78, 0.0);
         self.hover = Some(next);
         true
     }
@@ -229,7 +293,7 @@ impl Canvas {
 
     /// A picked window or screen does not move, a drag in it draws a new selection.
     fn can_move(&self) -> bool {
-        !self.picked || (self.shows_marks() && !self.annotations.is_empty())
+        !self.picked || self.is_worked_on()
     }
 
     /// The CSS cursor name for the mouse at `p`.
@@ -247,6 +311,7 @@ impl Canvas {
         }
         match (tool, s.contains(p)) {
             (Some(Tool::Text), true) => "text",
+            (None, true) if self.shows_marks() && self.hide.is_over(p) => "pointer",
             (None, true) if self.can_move() => "grab",
             _ => "crosshair",
         }
@@ -266,17 +331,21 @@ impl Canvas {
             if let Some(tool) = tool.filter(|_| s.contains(p)) {
                 return self.start_mark(tool, p);
             }
+            if self.shows_marks() && s.contains(p) && self.hide.toggle(p) {
+                return Down::Redraw;
+            }
             if s.contains(p) && self.can_move() {
                 self.drag = Drag::Moving(p, s);
                 return Down::Layout;
             }
-            if self.shows_marks() && !self.annotations.is_empty() {
-                return Down::Ignore; // keep the drawings: a stray click must not throw them away
+            if self.is_worked_on() {
+                return Down::Ignore;
             }
             self.before = Some(Before { selection: s, picked: self.picked, frame: self.picked_frame });
         }
         self.selection = None;
         self.hover = None;
+        self.hide.reset();
         self.drag = Drag::Selecting(p);
         self.shown = SpringRect::new(Rect::new(p.x, p.y, 0.0, 0.0), 0.0);
         Down::BeganSelection
@@ -340,6 +409,12 @@ impl Canvas {
             self.glide(b.selection, self.radius(), 0.3, 0.8, 0.0);
             return;
         }
+        if let Some(block) = self.block_at(p) {
+            self.selection = Some(block.rect);
+            self.picked = false;
+            self.glide(block.rect, TEXT_RADIUS, 0.3, 0.6, 0.0);
+            return;
+        }
         let windows: Vec<Rect> = window_at.into_iter().collect();
         let pick = SelectionMath::pick(&windows, p, &self.bounds);
         self.picked_frame = windows.iter().find(|w| w.contains(p)).map(|w| w.intersection(&self.bounds));
@@ -388,6 +463,10 @@ impl Canvas {
     /// for Edit Image, which has no model.
     pub fn key(&mut self, key: Key, shift: bool) -> Outcome {
         match key {
+            Key::Escape if self.hide.shows_menu() => {
+                self.hide.show_menu(false);
+                Outcome::Layout
+            }
             Key::Escape => Outcome::Back,
             Key::Return => Outcome::Go,
             _ if self.hands_off() => Outcome::Ignored,
@@ -397,6 +476,7 @@ impl Canvas {
             Key::Ctrl('z') => self.undo_last(),
             Key::Ctrl('c') => Outcome::Go,
             Key::Ctrl(_) => Outcome::Ignored,
+            Key::Char('w') => Outcome::Timer,
             Key::Char(c) => {
                 if let Some(t) = Tool::for_key(&c.to_string()) {
                     self.tool = Some(t);
@@ -438,7 +518,29 @@ impl Canvas {
         }
     }
 
+    pub fn picture(&self) -> (Arc<RgbaImage>, f64) {
+        (self.picture.clone(), self.scale)
+    }
+
+    /// The buttons of the pill about private details.
+    pub fn asked(&mut self, ask: Ask) {
+        match ask {
+            Ask::Hide => self.hide.hide(self.annotations.len()),
+            Ask::Aim(on) => self.hide.aim(on),
+            Ask::Menu(on) => self.hide.show_menu(on),
+            Ask::Kind(kind, on) => self.hide.set(kind, on),
+        }
+    }
+
+    /// X, and the digits while the list of what is hidden is open. They go before the keys of the tools.
+    pub fn hide_key(&mut self, key: Key) -> bool {
+        matches!(key, Key::Char(c) if self.shows_marks() && !self.hands_off() && self.hide.pressed(c, self.annotations.len()))
+    }
+
     pub fn undo_last(&mut self) -> Outcome {
+        if self.shows_marks() && self.hide.undo(self.annotations.len()) {
+            return Outcome::Layout;
+        }
         self.annotations.pop();
         Outcome::Layout
     }
@@ -449,10 +551,26 @@ impl Canvas {
         (self.picked && self.picked_frame == Some(s)).then_some(s)
     }
 
-    /// The selection with its drawings, at full pixel size.
+    /// What is covered in the selection when it is saved now.
+    fn covers(&self, s: &Rect) -> Vec<PrivateDetail> {
+        self.reading.as_ref().map_or_else(Vec::new, |r| self.hide.covers(hide_model::inside(s, &r.details)))
+    }
+
+    /// The selection with its drawings and covers, at full pixel size.
     pub fn export(&self) -> Option<RgbaImage> {
         let s = self.selection?;
-        export::render(&self.picture, &s, self.scale, &self.annotations)
+        export::render(&self.picture, &s, self.scale, &self.annotations, &self.covers(&s), self.hide.style)
+    }
+
+    /// Everything that moves in it, `dt` seconds later. True when it all rests.
+    pub fn step(&mut self, dt: f64) -> bool {
+        self.shown = self.shown.stepped(dt);
+        self.hide.step(dt);
+        self.is_at_rest()
+    }
+
+    pub fn is_at_rest(&self) -> bool {
+        self.shown.is_at_rest() && self.hide.is_at_rest()
     }
 
     /// The marks to draw now: the finished ones and the one being drawn.
@@ -472,6 +590,8 @@ impl Canvas {
         let r = self.selection.or(self.hover.as_ref().map(|h| h.rect)).unwrap_or_else(|| self.shown.rect());
         let name = match (&self.selection, &self.hover) {
             (Some(_), _) if self.mode == Mode::FullPage => "Full page".to_string(),
+            (Some(_), _) if self.mode == Mode::Text => "Text".to_string(),
+            (Some(_), _) if self.is_again => "Same area".to_string(),
             (None, Some(h)) if !self.is_selecting() => h.name.clone(),
             _ => String::new(),
         };
@@ -481,202 +601,14 @@ impl Canvas {
     /// The hint at the bottom while nothing is selected: what a drag and a click do.
     pub fn hint(&self) -> [String; 3] {
         let target = if self.hover.as_ref().is_some_and(|h| h.is_window) { "this window" } else { "the whole screen" };
+        if self.mode == Mode::Text {
+            return self.text_hint(target);
+        }
         let (drag, click) = if self.quick { ("capture", "capture") } else { ("select", "take") };
         [format!("Drag to {drag} an area"), format!("Click to {click} {target}"), "Esc to cancel".to_string()]
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn inks() -> ToolInks {
-        ToolInks::new(&std::collections::BTreeMap::new(), &[], Palette::INDIGO)
-    }
-
-    fn canvas() -> Canvas {
-        let picture = Arc::new(RgbaImage::from_pixel(2000, 1200, image::Rgba([10, 20, 30, 255])));
-        Canvas::new(Rect::new(0.0, 0.0, 1000.0, 600.0), picture, 2.0, inks())
-    }
-
-    fn drag(c: &mut Canvas, a: Point, b: Point) -> Outcome {
-        c.mouse_down(a);
-        c.mouse_dragged(b);
-        c.mouse_up(b, None)
-    }
-
-    fn p(x: f64, y: f64) -> Point {
-        Point::new(x, y)
-    }
-
-    #[test]
-    fn a_drag_selects_and_a_click_takes_the_window_or_screen() {
-        let mut c = canvas();
-        assert_eq!(c.mouse_down(p(100.0, 100.0)), Down::BeganSelection);
-        c.mouse_dragged(p(300.0, 250.0));
-        assert_eq!(c.mouse_up(p(300.0, 250.0), None), Outcome::Layout);
-        assert_eq!(c.selection, Some(Rect::new(100.0, 100.0, 200.0, 150.0)));
-        assert_eq!(c.picked_window(), None);
-
-        let mut c = canvas();
-        let window = Rect::new(50.0, 40.0, 400.0, 300.0);
-        c.mouse_down(p(60.0, 60.0));
-        c.mouse_up(p(60.0, 60.0), Some(window));
-        assert_eq!(c.selection, Some(window));
-        assert_eq!(c.picked_window(), Some(window));
-        assert_eq!(c.cursor(p(100.0, 100.0)), "crosshair", "a picked window draws a new selection, not a move");
-
-        let mut c = canvas();
-        c.mouse_down(p(800.0, 500.0));
-        c.mouse_up(p(800.0, 500.0), Some(window));
-        assert_eq!(c.selection, Some(c.bounds), "no window there: the whole screen");
-    }
-
-    #[test]
-    fn quick_mode_takes_the_picture_on_release() {
-        let mut c = canvas();
-        c.quick = true;
-        assert_eq!(drag(&mut c, p(10.0, 10.0), p(200.0, 200.0)), Outcome::Go);
-    }
-
-    #[test]
-    fn the_edge_follows_the_mouse_and_glides_to_what_is_under_it() {
-        let mut c = canvas();
-        assert!(c.hover(None), "the whole screen");
-        assert_eq!(c.tag(), ("Whole screen".into(), "1000 × 600".into()));
-        assert!(!c.hover(None), "nothing new");
-        let window = Rect::new(50.0, 40.0, 400.0, 300.0);
-        assert!(c.hover(Some((window, "Files".into()))));
-        assert_eq!((c.shown.rect(), c.shown.target()), (c.bounds, window), "on its way");
-        assert_eq!(c.hint()[1], "Click to take this window");
-        assert!(c.leave() && c.hover.is_none(), "the pointer is on another screen");
-        c.mouse_down(p(100.0, 100.0));
-        c.mouse_dragged(p(300.0, 250.0));
-        assert_eq!(c.shown.rect(), Rect::new(100.0, 100.0, 200.0, 150.0), "no spring under the mouse");
-        assert_eq!(c.tag(), (String::new(), "200 × 150".into()));
-    }
-
-    #[test]
-    fn a_click_beside_a_recording_keeps_its_area_and_a_drag_makes_a_new_one() {
-        let mut c = canvas();
-        drag(&mut c, p(100.0, 100.0), p(500.0, 400.0));
-        c.mode = Mode::Screencast;
-        let area = c.selection;
-        assert_eq!(drag(&mut c, p(800.0, 500.0), p(800.0, 500.0)), Outcome::Layout);
-        assert_eq!(c.selection, area);
-        drag(&mut c, p(700.0, 100.0), p(900.0, 300.0));
-        assert_eq!(c.selection, Some(Rect::new(700.0, 100.0, 200.0, 200.0)));
-        c.mode = Mode::Capture;
-        drag(&mut c, p(20.0, 500.0), p(20.0, 500.0));
-        assert_eq!(c.selection, Some(c.bounds), "for a picture a click takes what is there");
-    }
-
-    #[test]
-    fn a_page_goes_to_its_window_and_marks_only_belong_to_a_picture() {
-        let mut c = canvas();
-        drag(&mut c, p(100.0, 100.0), p(500.0, 400.0));
-        c.key(Key::Char('n'), false);
-        c.mouse_down(p(200.0, 200.0));
-        c.mouse_up(p(200.0, 200.0), None);
-        assert!(c.shows_marks() && c.can_undo());
-        c.mode = Mode::FullPage;
-        c.place(Rect::new(50.0, 40.0, 600.0, 500.0), true);
-        assert_eq!(c.tag().0, "Full page");
-        assert_eq!(c.picked_window(), c.selection);
-        assert_eq!(c.cursor(p(300.0, 300.0)), "crosshair", "a picked window does not move, and the number tool rests");
-        assert_eq!(c.key(Key::Char('a'), false), Outcome::Ignored);
-        assert_eq!(c.annotations.len(), 1, "it is there again for the next picture");
-    }
-
-    #[test]
-    fn move_resize_and_nudge_stay_on_screen() {
-        let mut c = canvas();
-        drag(&mut c, p(100.0, 100.0), p(300.0, 200.0));
-        drag(&mut c, p(150.0, 150.0), p(1500.0, 150.0));
-        assert_eq!(c.selection, Some(Rect::new(800.0, 100.0, 200.0, 100.0)));
-        drag(&mut c, p(800.0, 100.0), p(998.0, 199.0));
-        assert_eq!(c.selection, Some(Rect::new(998.0, 199.0, 2.0, 20.0)), "too small grows back, inside the screen");
-        let mut c = canvas();
-        drag(&mut c, p(100.0, 100.0), p(300.0, 200.0));
-        c.key(Key::Right, true);
-        c.key(Key::Up, false);
-        assert_eq!(c.selection, Some(Rect::new(110.0, 99.0, 200.0, 100.0)));
-    }
-
-    #[test]
-    fn drawing_tools_marks_undo_and_keys() {
-        let mut c = canvas();
-        drag(&mut c, p(100.0, 100.0), p(500.0, 400.0));
-        assert_eq!(c.key(Key::Char('r'), false), Outcome::Layout);
-        assert_eq!(c.tool, Some(Tool::Rectangle));
-        drag(&mut c, p(150.0, 150.0), p(250.0, 250.0));
-        assert_eq!(c.annotations.len(), 1);
-        drag(&mut c, p(150.0, 150.0), p(151.0, 151.0));
-        assert_eq!(c.annotations.len(), 1, "a stray click leaves no mark");
-        c.key(Key::Char('n'), false);
-        assert_eq!(c.mouse_down(p(200.0, 200.0)), Down::Redraw);
-        c.mouse_up(p(200.0, 200.0), None);
-        c.mouse_down(p(220.0, 200.0));
-        c.mouse_up(p(220.0, 200.0), None);
-        assert_eq!(c.annotations.iter().map(|a| a.number).collect::<Vec<_>>(), [0, 1, 2]);
-        c.key(Key::Char('3'), false);
-        assert_eq!(c.inks.get(Tool::Highlight), Palette::YELLOW);
-        c.key(Key::Ctrl('z'), false);
-        assert_eq!(c.annotations.len(), 2);
-        c.key(Key::Char('t'), false);
-        assert_eq!(c.mouse_down(p(300.0, 300.0)), Down::BeginText(p(300.0, 300.0)));
-        c.commit_text(p(300.0, 300.0), "  ");
-        c.commit_text(p(300.0, 300.0), "Here");
-        assert_eq!(c.annotations.len(), 3);
-        assert_eq!(c.mouse_down(p(900.0, 550.0)), Down::Ignore, "a stray click keeps the drawings");
-    }
-
-    #[test]
-    fn marks_have_the_colour_of_their_tool_and_blur_is_pixelated() {
-        let mut c = canvas();
-        drag(&mut c, p(100.0, 100.0), p(500.0, 400.0));
-        c.key(Key::Char('h'), false);
-        drag(&mut c, p(150.0, 150.0), p(250.0, 250.0));
-        assert_eq!(c.annotations[0].color, Palette::YELLOW, "the marker starts yellow");
-        c.recolor(Tool::Highlight, Palette::PINK, inks().setting(Palette::PINK, Tool::Highlight));
-        assert_eq!(c.annotations[0].color, Palette::PINK, "the newest mark follows its colour");
-        c.key(Key::Char('o'), false);
-        drag(&mut c, p(150.0, 150.0), p(600.0, 250.0));
-        let patch = c.annotations[1].image.as_ref().expect("patch");
-        assert_eq!(c.annotations[1].rect(), Some(Rect::new(150.0, 150.0, 350.0, 100.0)), "cut to the selection");
-        assert_eq!((patch.width(), patch.height()), (700, 200));
-    }
-
-    #[test]
-    fn keys_take_leave_and_change_the_kind() {
-        let mut c = canvas();
-        assert_eq!(c.key(Key::Escape, false), Outcome::Back);
-        assert_eq!(c.key(Key::Ctrl('c'), false), Outcome::Ignored, "nothing to copy yet");
-        drag(&mut c, p(100.0, 100.0), p(300.0, 200.0));
-        assert_eq!(c.key(Key::Return, false), Outcome::Go);
-        assert_eq!(c.key(Key::Ctrl('c'), false), Outcome::Go);
-        assert_eq!((c.key(Key::Tab, false), c.key(Key::Tab, true)), (Outcome::Kind(1), Outcome::Kind(-1)));
-        c.counting = true;
-        assert_eq!((c.key(Key::Tab, false), c.key(Key::Left, false)), (Outcome::Ignored, Outcome::Ignored));
-        assert_eq!((c.key(Key::Return, false), c.key(Key::Escape, false)), (Outcome::Go, Outcome::Back));
-        assert_eq!(c.mouse_down(p(150.0, 150.0)), Down::Ignore);
-        assert_eq!(c.cursor(p(150.0, 150.0)), "default");
-    }
-
-    #[test]
-    fn export_crops_at_full_pixels() {
-        let mut c = canvas();
-        drag(&mut c, p(100.0, 100.0), p(300.0, 200.0));
-        let img = c.export().expect("picture");
-        assert_eq!((img.width(), img.height()), (400, 200));
-    }
-
-    #[test]
-    fn texts_match_the_mac() {
-        assert_eq!(size_text(&Rect::new(0.0, 0.0, 524.4, 274.6)), "524 × 275");
-        let mut c = canvas();
-        assert_eq!(c.hint()[0], "Drag to select an area");
-        c.quick = true;
-        assert_eq!(c.hint()[..2], ["Drag to capture an area", "Click to capture the whole screen"]);
-    }
-}
+#[path = "canvas_tests.rs"]
+mod tests;

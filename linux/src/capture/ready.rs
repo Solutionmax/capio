@@ -3,12 +3,13 @@
 //! hands over to the recording.
 use super::bar::Stage;
 use super::choosing;
-use super::countdown::Count;
+use super::countdown::{Count, RED};
 use super::overlay::Overlay;
 use super::ready_bar::{Actions, Choose, Line, Model, Run, Sources, open_menu};
 use crate::core::geometry::Rect;
 use crate::core::history::CaptureKind;
-use crate::core::recording_choices::{MicChoice, RecordingOptions, SystemAudio, countdown};
+use crate::core::recording_choices::{KeysChoice, MicChoice, RecordingOptions, SystemAudio, countdown};
+use crate::helper::watch::{self, KeysReach};
 use crate::prefs;
 use crate::record::audio::{self, Meter};
 use crate::record::bubble::Bubble;
@@ -55,6 +56,8 @@ pub struct ReadyStep {
 impl ReadyStep {
     pub fn new(kind: CaptureKind, overlay: Rc<Overlay>) -> Rc<ReadyStep> {
         let p = prefs::get();
+        let keys = KeysChoice::from_stored(&p.show_keys);
+        let keys_note = if keys == KeysChoice::Off { None } else { watch::keys_problem().map(String::from) };
         let (mic, computer) = (MicChoice::from_stored(&p.mic_device), SystemAudio::from_stored(Some(&p.system_audio)));
         Rc::new_cyclic(|me| ReadyStep {
             kind,
@@ -71,6 +74,9 @@ impl ReadyStep {
                 computer_note: None,
                 cam_note: None,
                 countdown: countdown::value(Some(p.countdown)),
+                keys: if keys_note.is_some() { KeysChoice::Off } else { keys },
+                keys_reach: if keys == KeysChoice::Off { KeysReach::All } else { watch::keys_reach() },
+                keys_note,
             }),
             sources: Sources::new(kind, &actions(me)),
             mic_meter: RefCell::new(None),
@@ -118,7 +124,7 @@ impl ReadyStep {
             return;
         }
         self.count_start.set(Some(Instant::now()));
-        self.overlay.set_countdown(Some(Count { number: total, second: 0.0, all: 0.0 }));
+        self.overlay.set_countdown(Some(Count { number: total, second: 0.0, all: 0.0, line: RED }));
         self.overlay.bar.set_stage(Stage::Counting);
         choosing::let_clicks_through(true);
         let me = Rc::downgrade(self);
@@ -136,7 +142,7 @@ impl ReadyStep {
             self.start();
             return false;
         }
-        self.overlay.set_countdown(Some(Count { number: now.number, second: now.progress, all: gone / f64::from(total) }));
+        self.overlay.set_countdown(Some(Count { number: now.number, second: now.progress, all: gone / f64::from(total), line: RED }));
         true
     }
 
@@ -169,6 +175,7 @@ impl ReadyStep {
             computer: if self.kind == CaptureKind::Gif { SystemAudio::Off } else { m.computer },
             computer_app: prefs::get().system_audio_app,
             computer_muted: m.computer_muted,
+            keys: m.keys,
         }
     }
 
@@ -330,6 +337,19 @@ impl ReadyStep {
         });
     }
 
+    // MARK: keys
+
+    /// When it cannot work it stays off, and says why.
+    fn toggle_keys(&self) {
+        let is_off = self.model.borrow().keys == KeysChoice::Off;
+        let note = if is_off { watch::keys_problem().map(String::from) } else { None };
+        let choice = if is_off && note.is_none() { KeysChoice::Shortcuts } else { KeysChoice::Off };
+        if note.is_none() {
+            prefs::set(|p| p.show_keys = choice.stored().into());
+        }
+        self.change(|m| (m.keys, m.keys_reach, m.keys_note) = (choice, watch::keys_reach(), note));
+    }
+
     // MARK: webcam
 
     fn toggle_camera(self: &Rc<Self>) {
@@ -458,6 +478,7 @@ fn actions(me: &std::rc::Weak<ReadyStep>) -> Actions {
         toggle_mic: press(ReadyStep::toggle_mic),
         toggle_computer: press(ReadyStep::toggle_computer),
         toggle_camera: press(ReadyStep::toggle_camera),
+        toggle_keys: press(|s| s.toggle_keys()),
         choose_mic: choose(ReadyStep::choose_mic),
         choose_computer: choose(ReadyStep::choose_computer),
         choose_camera: choose(ReadyStep::choose_camera),

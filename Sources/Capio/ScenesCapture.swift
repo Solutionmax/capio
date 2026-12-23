@@ -19,11 +19,11 @@ enum CaptureScenes {
         if stage.wants("trim") { try await trim(stage) }
     }
 
-    private static func cocoa(_ r: CGRect, _ stage: SceneStage) -> CGRect {
+    static func cocoa(_ r: CGRect, _ stage: SceneStage) -> CGRect {
         CGRect(x: stage.screen.frame.minX + r.minX, y: stage.screen.frame.maxY - r.maxY, width: r.width, height: r.height)
     }
 
-    private static func picture(of r: CGRect, _ stage: SceneStage) async throws -> CGImage {
+    static func picture(of r: CGRect, _ stage: SceneStage) async throws -> CGImage {
         guard let shot = try await ScreenGrabber.grabAll().first(where: { $0.screen.displayID == stage.screen.displayID }),
               let image = Exporter.render(shot.image, selection: r, scale: shot.scale, annotations: []) else { throw Scenes.Failure(errorDescription: "no picture of the screen") }
         return image

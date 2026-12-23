@@ -1,14 +1,15 @@
 //! Mirrors Capio/SettingsRecording.swift: the page Recording. Looking for cameras, microphones and apps with sound happens
 //! off the main thread, so the page is there at once and what is plugged in later shows too.
 use crate::core::quality::VideoSize;
-use crate::core::recording_choices::{MicChoice, SystemAudio, countdown};
+use crate::core::recording_choices::{KeysChoice, MicChoice, SystemAudio, countdown};
+use crate::helper::watch::{self, KeysReach};
 use crate::prefs;
 use crate::record::audio::{self, Mic, SoundApp};
 use crate::record::webcam;
 use crate::ui::background;
 use crate::ui::quality_hints::{self as q};
 use crate::ui::settings_camera::{self, Stage};
-use crate::ui::settings_parts::{Items, Menu, choices, melt, menu, note, row, rows, set_note, switch_row};
+use crate::ui::settings_parts::{Items, Menu, choices, melt, menu, note, row, rows, set_note, switch, switch_row};
 use gtk::glib;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -58,6 +59,8 @@ pub fn page() -> gtk::Box {
         ),
         countdown_row(),
         switch_row("Ring around clicks", "So people see where you press", p.click_rings, |on| prefs::set(|p| p.click_rings = on)),
+        zoom_row(p.auto_zoom),
+        keys_row(KeysChoice::from_stored(&p.show_keys) == KeysChoice::Shortcuts),
     ];
     page.append(&rows(&[all.to_vec(), quality_rows()].concat(), true, 1));
     meter.run();
@@ -275,6 +278,33 @@ fn countdown_row() -> gtk::Widget {
     let now = countdown::value(Some(prefs::get().countdown));
     let seconds = choices("Countdown", &numbers(&countdown::CHOICES, "Off"), &now, |v| prefs::set(|p| p.countdown = v));
     row("Countdown", Some(&note("In seconds, for GIFs too. Return starts at once")), &[&seconds])
+}
+
+fn zoom_row(is_on: bool) -> gtk::Widget {
+    let words = if watch::can_watch() {
+        "The video goes closer to where you clicked. Your webcam and your keys can fall outside it then"
+    } else {
+        "This needs the new Capio helper. Log out and back in once"
+    };
+    switch_row("Zoom to clicks", words, is_on, |on| prefs::set(|p| p.auto_zoom = on))
+}
+
+fn keys_row(is_on: bool) -> gtk::Widget {
+    let words = || match watch::keys_reach() {
+        KeysReach::TextFields => "At the bottom of a video or GIF. This Ubuntu only tells them while you are in a text field",
+        _ => "At the bottom of a video or GIF, for a moment. What you type is never shown",
+    };
+    let problem = if is_on { watch::keys_problem() } else { None };
+    let line = note(words());
+    set_note(&line, problem.unwrap_or(words()), problem.is_some());
+    let told = line.clone();
+    // Without what it needs it stays on here: it works once that is there, and the bar says so until then.
+    let control = switch("Show the shortcuts you press", is_on, move |on| {
+        prefs::set(|p| p.show_keys = if on { KeysChoice::Shortcuts } else { KeysChoice::Off }.stored().into());
+        let problem = if on { watch::keys_problem() } else { None };
+        set_note(&told, problem.unwrap_or(words()), problem.is_some());
+    });
+    row("Show the shortcuts you press", Some(&line), &[&control])
 }
 
 /// The full display in pixels, for the megabytes in the hint.

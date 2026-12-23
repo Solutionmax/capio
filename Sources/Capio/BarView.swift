@@ -94,12 +94,16 @@ private struct BarPart: View {
         case .tools: ToolsRow(model: model.tools)
         case .sources: if let ready { SourcesRow(model: ready) }
         case .kinds: KindsRow(model: model)
-        case .take: GoButton(title: "Take", key: "⏎", height: BarPlace.height) { model.onGo?() }
+        case .take: TakeRow(model: model)
         case .record: GoButton(title: "Record", key: "⏎", look: .record, height: BarPlace.height) { model.onGo?() }
         case .counting:
             HStack(spacing: 3) {
                 WordButton(title: "Cancel", key: "Esc", tip: "Back to setting up (Esc)") { model.onBack?() }.melts(0)
-                WordButton(title: "Start now", key: "⏎", tip: "Start without waiting (Return)") { model.onGo?() }.melts(1)
+                if model.mode.isRecorded {
+                    WordButton(title: "Start now", key: "⏎", tip: "Start without waiting (Return)") { model.onGo?() }.melts(1)
+                } else {
+                    WordButton(title: "Take now", key: "⏎", tip: "Take it without waiting (Return)") { model.onGo?() }.melts(1)
+                }
             }
         case .time: if let recording { TimeRow(model: recording, isMini: isMini) }
         case .controls: if let recording { ControlsRow(model: recording) }
@@ -114,7 +118,26 @@ private struct BarPart: View {
     }
 }
 
-/// Screenshot, Full page, Video, GIF.
+/// Take, with the timer of a screenshot next to it; Copy for Text.
+private struct TakeRow: View {
+    @ObservedObject var model: BarModel
+    @State private var spot = ScreenSpot()
+
+    var body: some View {
+        HStack(spacing: BarPlace.podGap) {
+            if model.mode == .capture {
+                GlassButton(symbol: "timer", tip: "Timer  W", isOn: model.timer > 0, soft: true, size: HUD.button) { model.onTimer?(spot.top) }
+                    .padding(8).hudGlass().background(spot.view)
+                    .accessibilityLabel("Timer").accessibilityValue(model.timer == 0 ? "Off" : "\(model.timer) seconds")
+            }
+            GoButton(title: title, key: "⏎", height: BarPlace.height) { model.onGo?() }
+        }
+    }
+
+    private var title: String { model.mode == .capture && model.timer > 0 ? "Take in \(model.timer)" : model.mode.go }
+}
+
+/// Screenshot, Full page, Text, Video, GIF.
 private struct KindsRow: View {
     @ObservedObject var model: BarModel
 
@@ -123,12 +146,14 @@ private struct KindsRow: View {
             Button { model.pick(mode) } label: {
                 HStack(spacing: 7) {
                     KindIcon(mode: mode)
-                    Text(mode.title).font(.system(size: 14, weight: .semibold)).lineLimit(1).fixedSize()
+                    if !model.isNarrow || mode == model.mode {
+                        Text(mode.title).font(.system(size: 14, weight: .semibold)).lineLimit(1).fixedSize()
+                    }
                 }
                 .padding(.horizontal, 11).frame(height: HUD.button)
             }
             .buttonStyle(GlassStyle(isOn: mode == model.mode))
-            .tip(tip(mode)).accessibilityAddTraits(mode == model.mode ? .isSelected : [])
+            .tip(tip(mode)).accessibilityLabel(mode.title).accessibilityAddTraits(mode == model.mode ? .isSelected : [])
             .melts(CaptureMode.allCases.firstIndex(of: mode) ?? 0)
         }
     }
@@ -137,6 +162,7 @@ private struct KindsRow: View {
         switch mode {
         case .capture: return "A picture of this area"
         case .fullPage: return "Scrolls the page and takes all of it as one picture"
+        case .text: return "Copies the words in this area, or what a QR code says"
         case .screencast: return "Record this area with sound and webcam"
         case .gif: return "Record this area as a short GIF without sound"
         }
@@ -150,6 +176,7 @@ private struct KindIcon: View {
         switch mode {
         case .capture: Image(systemName: "camera").font(.system(size: 14.5, weight: .medium))
         case .fullPage: Image(systemName: "doc.text").font(.system(size: 14.5, weight: .medium))
+        case .text: Image(systemName: "text.viewfinder").font(.system(size: 14.5, weight: .medium))
         case .screencast: Image(systemName: "video").font(.system(size: 14.5, weight: .medium))
         case .gif:
             Text("GIF").font(.system(size: 7, weight: .heavy, design: .rounded)).frame(width: 19, height: 14)

@@ -19,6 +19,12 @@ window.capio-pane-window.round34, window.capio-pane-window.background.round34 { 
 window.capio-pane-window > .titlebar { min-height: 0; padding: 0; margin: 0; border: none; background: none; box-shadow: none; }
 window.capio-pane-window { font-family: Inter, "Adwaita Sans", Cantarell, Ubuntu, sans-serif; font-size: 14px; font-weight: 500; }
 window.capio-pane-window .dim { color: @pane_mute; }
+window.capio-pane-window windowcontrols { margin: 0; padding: 0; }
+window.capio-pane-window windowcontrols button { all: unset; min-width: 28px; min-height: 28px; margin-left: 6px; border-radius: 14px; -gtk-icon-size: 16px;
+  color: @pane_ink; background-color: alpha(@pane_ink, 0.08); transition: background-color 120ms ease-out; }
+window.capio-pane-window windowcontrols button > image { background: none; box-shadow: none; }
+window.capio-pane-window windowcontrols button:hover { background-color: alpha(@pane_ink, 0.16); }
+window.capio-pane-window windowcontrols button:focus-visible { outline: 2px solid @accent_text; outline-offset: 2px; }
 "#;
 
 /// Room between the window and the edges of the screen, the top bar included.

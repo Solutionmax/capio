@@ -51,6 +51,8 @@ extension RecordCheck {
             lines.append("\(r.kind.title) \(r.pixelWidth) x \(r.pixelHeight), \(String(format: "%.1f", seconds)) s")
         }
 
+        lines += try await zooms(controller, library)
+
         // Thrown away: nothing is saved, and the next capture can start.
         let count = library.records.count, (w, bar) = try await choose(controller, .screencast)
         Prefs.countdown = 3
@@ -92,10 +94,10 @@ extension RecordCheck {
         return lines
     }
 
-    private static let area = CGRect(x: 80, y: 90, width: 320, height: 200)
+    static let area = CGRect(x: 80, y: 90, width: 320, height: 200)
 
     /// The shortcut, then a drag on the overlay.
-    private static func choose(_ controller: CaptureController, _ mode: CaptureMode) async throws -> (OverlayWindow, Bar) {
+    static func choose(_ controller: CaptureController, _ mode: CaptureMode) async throws -> (OverlayWindow, Bar) {
         controller.start(mode: mode)
         try await wait("the overlay") { controller.choosing?.windows.first?.isVisible ?? false }
         guard let c = controller.choosing, let w = c.windows.first(where: { $0.canvas.frozen.screen == NSScreen.main }) ?? c.windows.first else { throw Failure(errorDescription: "no overlay") }
@@ -107,7 +109,7 @@ extension RecordCheck {
         return (w, c.bar)
     }
 
-    private static func wait(_ what: String, until isTrue: () -> Bool) async throws {
+    static func wait(_ what: String, until isTrue: () -> Bool) async throws {
         for _ in 0..<200 {
             if isTrue() { return }
             try await Task.sleep(nanoseconds: 50_000_000)
@@ -130,14 +132,14 @@ extension RecordCheck {
     }
 
     /// A press in the middle of a group of the bar.
-    private static func press(_ bar: Bar, _ place: BarModel.Place) throws {
+    static func press(_ bar: Bar, _ place: BarModel.Place) throws {
         guard let f = bar.model.frames[place] else { throw Failure(errorDescription: "nothing to press at the \(place) of the bar") }
         let p = NSPoint(x: f.midX, y: bar.panel.frame.height - f.midY)
         bar.panel.sendEvent(try mouse(.leftMouseDown, p, in: bar.panel))
         bar.panel.sendEvent(try mouse(.leftMouseUp, p, in: bar.panel))
     }
 
-    private static func key(_ w: NSWindow, _ chars: String, _ code: UInt16) throws -> NSEvent {
+    static func key(_ w: NSWindow, _ chars: String, _ code: UInt16) throws -> NSEvent {
         guard let e = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: w.windowNumber, context: nil, characters: chars,
                                        charactersIgnoringModifiers: chars, isARepeat: false, keyCode: code) else { throw Failure(errorDescription: "no key event") }
         return e

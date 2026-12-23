@@ -215,7 +215,7 @@ extension Snapshot {
     }
 
     /// A sine tone in 32 bit float PCM, as ScreenCaptureKit hands out sound.
-    private static func tone(frames: Int, rate: Double, channels: Int, interleaved: Bool, at pts: CMTime, hz: Double, amplitude: Float = 0.5) -> CMSampleBuffer {
+    static func tone(frames: Int, rate: Double, channels: Int, interleaved: Bool, at pts: CMTime, hz: Double, amplitude: Float = 0.5) -> CMSampleBuffer {
         let bytesPerFrame = UInt32(4 * (interleaved ? channels : 1))
         var asbd = AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
                                                mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | (interleaved ? 0 : kAudioFormatFlagIsNonInterleaved),

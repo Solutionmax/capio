@@ -6,7 +6,8 @@ use super::icons::{self, Icon};
 use crate::core::annotation::Rgba;
 use crate::core::geometry::Rect;
 use crate::core::history::CaptureKind;
-use crate::core::recording_choices::{MicChoice, SystemAudio};
+use crate::core::recording_choices::{KeysChoice, MicChoice, SystemAudio};
+use crate::helper::watch::KeysReach;
 use crate::record::webcam::Camera;
 use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
@@ -63,6 +64,10 @@ pub struct Model {
     pub computer_note: Option<String>,
     pub cam_note: Option<String>,
     pub countdown: u32,
+    /// Whether the video shows the shortcuts you press.
+    pub keys: KeysChoice,
+    pub keys_reach: KeysReach,
+    pub keys_note: Option<String>,
 }
 
 impl Model {
@@ -73,24 +78,34 @@ impl Model {
     pub fn computer_on(&self) -> bool {
         self.computer != SystemAudio::Off && !self.computer_muted
     }
+
+    fn keys_tip(&self) -> &'static str {
+        match (self.keys, self.keys_reach) {
+            (KeysChoice::Off, _) => "Your keys are not in the video",
+            (_, KeysReach::TextFields) => "The shortcuts you press in a text field are in the video",
+            _ => "The shortcuts you press are in the video",
+        }
+    }
 }
 
 pub struct Actions {
     pub toggle_mic: Run,
     pub toggle_computer: Run,
     pub toggle_camera: Run,
+    pub toggle_keys: Run,
     pub choose_mic: Choose,
     pub choose_computer: Choose,
     pub choose_camera: Choose,
     pub choose_countdown: Choose,
 }
 
-/// Microphone, computer sound, camera and countdown. A GIF only has the countdown.
+/// Microphone, computer sound, camera, keys and countdown. A GIF only has the last two.
 pub struct Sources {
     pub widget: gtk::Box,
     pub mic: SoundChip,
     computer: SoundChip,
     camera: CameraChip,
+    keys: SoundChip,
     wait: gtk::Button,
     title: gtk::Label,
 }
@@ -108,6 +123,9 @@ impl Sources {
                 widget.append(&chip.widget);
             }
         }
+        let keys = SoundChip::new("Keys", Icon::Keys, false, &a.toggle_keys, None);
+        melt(&keys.chip.widget, 3);
+        widget.append(&keys.chip.widget);
         let (row, title) = (gtk::Box::new(gtk::Orientation::Horizontal, 7), gtk::Label::new(None));
         row.append(&Glyph::new(Icon::Timer, 20.0).area);
         row.append(&title);
@@ -119,15 +137,19 @@ impl Sources {
         chip.add_css_class("chip");
         chip.add_css_class("on");
         chip.append(&wait);
-        melt(&chip, 3);
+        melt(&chip, 4);
         widget.append(&chip);
-        Sources { widget, mic, computer, camera, wait, title }
+        Sources { widget, mic, computer, camera, keys, wait, title }
     }
 
     pub fn show(&self, m: &Model, camera: Option<Rc<Camera>>) {
         self.mic.show(m.mic_on(), m.mic_note.as_deref());
         self.computer.show(m.computer_on(), m.computer_note.as_deref());
         self.camera.show(camera, m.cam_note.as_deref());
+        self.keys.show(m.keys == KeysChoice::Shortcuts, m.keys_note.as_deref());
+        if m.keys_note.is_none() {
+            self.keys.chip.button.set_tooltip_text(Some(m.keys_tip()));
+        }
         self.title.set_text(&crate::core::recording_choices::countdown::title(m.countdown));
         let words = if m.countdown == 0 { "Countdown, off".to_string() } else { format!("Countdown, {} seconds", m.countdown) };
         self.wait.update_property(&[gtk::accessible::Property::Label(&words)]);

@@ -27,6 +27,7 @@ final class ReadyStep {
     /// What a press on a source that is off turns on.
     private var lastMic: MicChoice
     private var lastComputer: SystemAudio
+    private var lastKeys: KeysChoice
     private var isDone = false
 
     init(kind: CaptureKind, window: OverlayWindow, bar: Bar) {
@@ -36,11 +37,14 @@ final class ReadyStep {
         let mic = Prefs.micChoice, computer = Prefs.systemAudio
         lastMic = mic.isOn ? mic : .systemDefault
         lastComputer = computer == .off ? .all : computer
-        model = ReadyModel(kind: kind, mic: mic, computer: computer, countdown: Prefs.countdown)
+        let keys = Prefs.showKeys
+        lastKeys = keys == .off ? .shortcuts : keys
+        model = ReadyModel(kind: kind, mic: mic, computer: computer, countdown: Prefs.countdown, keys: KeysOverlay.isAllowed ? keys : .off)
         model.actions = ReadyActions(toggleMic: { [weak self] in self?.toggleMic() }, toggleComputer: { [weak self] in self?.toggleComputer() },
-                                     toggleCamera: { [weak self] in self?.toggleCamera() }, chooseMic: { [weak self] in self?.chooseMic($0) },
+                                     toggleCamera: { [weak self] in self?.toggleCamera() }, toggleKeys: { [weak self] in self?.toggleKeys() }, chooseMic: { [weak self] in self?.chooseMic($0) },
                                      chooseComputer: { [weak self] in self?.chooseComputer($0) }, chooseCamera: { [weak self] in self?.chooseCamera($0) },
-                                     chooseCountdown: { [weak self] in self?.chooseCountdown($0) })
+                                     chooseKeys: { [weak self] in self?.chooseKeys($0) }, chooseCountdown: { [weak self] in self?.chooseCountdown($0) })
+        if keys != .off, model.keys == .off { model.keysNote = Self.keysNote } // it was allowed before
         bar.model.ready = model
     }
 
@@ -87,7 +91,7 @@ final class ReadyStep {
     /// What the recording starts with.
     func options() -> RecordingOptions {
         RecordingOptions(mic: model.mic, micMuted: model.micMuted, computer: kind == .gif ? .off : model.computer,
-                         computerApp: Prefs.systemAudioApp, computerMuted: model.computerMuted)
+                         computerApp: Prefs.systemAudioApp, computerMuted: model.computerMuted, keys: model.keys)
     }
 
     /// The webcam bubble goes on into the recording, without a restart.
@@ -216,6 +220,37 @@ final class ReadyStep {
         }
     }
 
+    // MARK: keys
+
+    private static let keysNote = "Capio needs Accessibility to see your keys. Press the arrow to allow it."
+
+    private func toggleKeys() { setKeys(model.keys == .off ? lastKeys : .off) }
+
+    /// Without the permission it stays off, and says what is needed.
+    private func setKeys(_ choice: KeysChoice) {
+        if choice != .off { lastKeys = choice }
+        let isMissing = choice != .off && !KeysOverlay.isAllowed
+        if !isMissing { Prefs.defaults.set(choice.rawValue, forKey: Prefs.Key.showKeys) }
+        change {
+            model.keys = isMissing ? .off : choice
+            model.keysNote = isMissing ? Self.keysNote : nil
+        }
+    }
+
+    private func chooseKeys(_ at: NSPoint) {
+        let menu = BarMenu()
+        for choice in [KeysChoice.shortcuts, .all, .off] { menu.add(choice.title, isOn: choice == model.keys) { [weak self] in self?.setKeys(choice) } }
+        if !KeysOverlay.isAllowed {
+            // The overlay lies over System Settings: this stops choosing.
+            menu.add("Allow in System Settings…", isOn: false) { [weak self] in
+                self?.bar.model.onBack?()
+                PageScroll.ask()
+            }
+        }
+        menu.open(above: at)
+        refocus()
+    }
+
     private func chooseCountdown(_ at: NSPoint) {
         let menu = BarMenu()
         for s in Countdown.choices {
@@ -287,7 +322,7 @@ final class ReadyStep {
         model.micNote = nil
         guard model.mic.isOn else { return }
         let choice = model.mic
-        Task {
+        Task { [self] in
             guard await Permissions.microphone() else {
                 if run == micRun { model.micNote = "No microphone access. Allow Capio in System Settings, Privacy & Security, Microphone." }
                 return

@@ -21,6 +21,9 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     struct Result {
         let seconds: Double
         let sounds: [URL]
+        /// Where a moment on the clock of the Mac is in the recording: the pauses, and the first frame.
+        let timeline: PauseTimeline
+        let first: CMTime
     }
 
     let output: URL
@@ -47,6 +50,8 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var isFinished = false
     /// Pixel size of the video, known once `start` has run.
     private(set) var pixelSize = (width: 0, height: 0)
+    /// Frames a second at most, known once `start` has run.
+    private(set) var rate = Quality.defaultVideoRate
     /// Every file this recording writes, for the size so far.
     private(set) var files: [URL] = []
 
@@ -65,6 +70,7 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard w >= 16, h >= 16 else { throw Failure(errorDescription: "The area is too small to record.") }
         pixelSize = (w, h)
         let rate = Quality.videoRate(width: w, height: h, wanted: fps)
+        self.rate = rate
         if rate != fps { log.info("area \(w)x\(h) is too large for \(fps) frames a second, recording at \(rate)") }
         let cfg = SCStreamConfiguration()
         cfg.sourceRect = rect
@@ -72,7 +78,7 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         cfg.height = h
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(rate))
         cfg.showsCursor = true
-        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.pixelFormat = Self.pixelFormat
         cfg.queueDepth = 6
         cfg.captureMicrophone = micDevice != nil
         if let micDevice { cfg.microphoneCaptureDeviceID = micDevice }
@@ -87,13 +93,7 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
         try? FileManager.default.removeItem(at: output)
         let writer = try AVAssetWriter(outputURL: output, fileType: .mp4)
-        let video = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: w, AVVideoHeightKey: h,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: Quality.videoBitRate(width: w, height: h, fps: rate), AVVideoExpectedSourceFrameRateKey: rate,
-                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
-            ],
-        ])
+        let video = AVAssetWriterInput(mediaType: .video, outputSettings: Self.videoSettings(width: w, height: h, rate: rate))
         video.expectsMediaDataInRealTime = true
         writer.add(video)
         self.writer = writer
@@ -137,6 +137,19 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             if p { self.timeline.pause(at: now) } else { self.timeline.resume(at: now) }
         }
     }
+
+    /// How the picture is written, in the recording and in the zoomed version of it.
+    static func videoSettings(width w: Int, height h: Int, rate: Int) -> [String: Any] {
+        [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: w, AVVideoHeightKey: h,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: Quality.videoBitRate(width: w, height: h, fps: rate), AVVideoExpectedSourceFrameRateKey: rate,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+            ],
+        ]
+    }
+
+    static let pixelFormat = kCVPixelFormatType_32BGRA
 
     static func hostNow() -> CMTime { CMClockGetTime(CMClockGetHostTimeClock()) }
 
@@ -205,7 +218,7 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         writer.finishWriting { group.leave() }
         group.notify(queue: queue) {
             if writer.status == .completed {
-                done.resume(returning: Result(seconds: length, sounds: found.urls))
+                done.resume(returning: Result(seconds: length, sounds: found.urls, timeline: self.timeline, first: first))
             } else {
                 (found.urls + [self.output]).forEach { try? FileManager.default.removeItem(at: $0) }
                 done.resume(throwing: writer.error ?? Failure(errorDescription: "The video could not be finished."))
@@ -286,14 +299,20 @@ final class ScreenRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 }
 
 enum GIFMaker {
-    /// Turns a recording into a looping GIF: `fps` frames a second, at most `maxWidth` pixels wide.
-    static func make(from video: URL, to gif: URL, fps: Double, maxWidth: CGFloat) async throws -> (width: Int, height: Int) {
+    /// Turns a recording, or a part of it, into a looping GIF: `fps` frames a second, at most `maxWidth` pixels wide.
+    static func make(from video: URL, to gif: URL, fps: Double, maxWidth: CGFloat, range: TrimRange? = nil, zoom: VideoZoom? = nil) async throws -> (width: Int, height: Int) {
         let asset = AVURLAsset(url: video)
-        let seconds = try await asset.load(.duration).seconds
+        let whole = try await asset.load(.duration).seconds
+        let first = ((range?.start ?? 0) * fps).rounded(), seconds = min(range?.length ?? whole, whole - first / fps)
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
         gen.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 60)
         gen.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 60)
+        if let zoom {
+            gen.videoComposition = try await zoom.composition(for: asset)
+            gen.requestedTimeToleranceBefore = .zero
+            gen.requestedTimeToleranceAfter = .zero
+        }
         gen.maximumSize = CGSize(width: maxWidth * 2, height: maxWidth * 2)
         let frames = max(1, Int(seconds * fps))
         guard let dest = CGImageDestinationCreateWithURL(gif as CFURL, UTType.gif.identifier as CFString, frames, nil) else {
@@ -303,7 +322,9 @@ enum GIFMaker {
         let frameProps = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 1 / fps]] as CFDictionary
         var size = (width: 0, height: 0)
         for i in 0..<frames {
-            let frame = try await gen.image(at: CMTime(seconds: Double(i) / fps, preferredTimescale: 600)).image
+            // A zoom moves so fast that a rounded time shows as a stutter: exactly on its frames.
+            let time = zoom == nil ? CMTime(seconds: (first + Double(i)) / fps, preferredTimescale: 600) : CMTime(value: CMTimeValue(first) + CMTimeValue(i), timescale: CMTimeScale(fps))
+            let frame = try await gen.image(at: time).image
             let scaled = scaleDown(frame, maxWidth: Int(maxWidth))
             size = (scaled.width, scaled.height)
             CGImageDestinationAddImage(dest, scaled, frameProps)

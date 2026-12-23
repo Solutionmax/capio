@@ -22,13 +22,19 @@ final class Look: NSObject {
     let model: LookModel
     let panel = GlassPanel(level: NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1), takesKeys: true)
     private(set) var picture: LookPicture?
-    private let root = LookRoot()
+    let root = LookRoot()
     private let library: Library
     private let home: LookHome
     private let screen: NSScreen
     /// The app in front when it opened; another one coming forward means the user went on.
     private let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
     private var isLeaving = false
+    private var isSaving = false
+    /// The picture small, for a background made of it.
+    var small: CGImage?
+    var screenSize: CGSize { screen.frame.size }
+    /// Offers to cover what is private in the picture.
+    private(set) var pill: HidePill?
 
     /// False, with the reason on screen, when the file cannot be shown.
     @discardableResult
@@ -101,8 +107,30 @@ final class Look: NSObject {
                 guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
                 return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
             }.value
-            if let full { p?.show(full); self?.onRead?() }
+            if let full { p?.show(full); self?.pictureIsRead(full); self?.findPrivate(); self?.onRead?() }
         }
+    }
+
+    /// Only an offer, also with Hide at once: opening a picture does not change it.
+    private func findPrivate() {
+        guard Prefs.privateDetails != .off, !isLeaving, let picture, let image = picture.image else { return }
+        picture.reader.onRead = { [weak self] in self?.offerToHide() }
+        picture.reader.start(image, scale: picture.scale)
+    }
+
+    /// When it is read and the picture has arrived, whichever is last.
+    private func offerToHide() {
+        guard !isLeaving, let picture, picture.isLive, let found = picture.reader.result?.details, !found.isEmpty, pill == nil else { return }
+        picture.hide.look(found)
+        let pill = HidePill(picture.hide, level: NSWindow.Level(rawValue: panel.level.rawValue + 1)) { [weak picture] in picture?.hidePrivate() }
+        self.pill = pill
+        placePill()
+    }
+
+    /// At the corner of the picture, or of its background.
+    func placePill(glides: Bool = false) {
+        let at = root.target
+        pill?.show(at: at, tag: CGRect(x: at.minX, y: at.minY - 40, width: 0, height: 28), screen: screen.frame, glides: glides)
     }
 
     /// The picture itself is there (scenes and the snapshot run wait for it).
@@ -114,6 +142,7 @@ final class Look: NSObject {
         model.onDone = { [weak self] in self?.done() }
         model.onDiscard = { [weak self] in self?.close() }
         model.onTrim = { [weak self] in self.map { $0.finish(); $0.home.trim($0.model.record) } }
+        model.background.onChange = { [weak self] in self?.backgroundChanged() }
         root.onKey = { [weak self] in self?.handle($0) ?? false }
         root.onVeil = { [weak self] in self?.cancel() }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appCameForward), name: NSWorkspace.didActivateApplicationNotification, object: nil)
@@ -128,7 +157,10 @@ final class Look: NSObject {
         root.place(from: from ?? target.insetBy(dx: target.width * 0.06, dy: target.height * 0.06), radius: from == nil ? 18 : 20, to: target, pods: NSHostingView(rootView: LookPods(model: model)))
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(root)
-        root.fly(to: target, radius: 18, veil: 0.6) { [weak self] in self?.picture?.isLive = true }
+        root.fly(to: target, radius: 18, veil: 0.6) { [weak self] in
+            self?.picture?.isLive = true
+            self?.offerToHide()
+        }
     }
 
     /// From Cocoa's screen coordinates to the view, top left origin.
@@ -151,7 +183,10 @@ final class Look: NSObject {
         let tools = model.tools, chars = (e.charactersIgnoringModifiers ?? "").lowercased(), isCommand = e.modifierFlags.contains(.command)
         if model.asks { return answer(e, chars, isCommand) }
         switch e.keyCode {
-        case 53: if tools.showsColours { tools.showsColours = false } else { cancel() }
+        case 53:
+            if tools.showsColours { tools.showsColours = false }
+            else if let hide = picture?.hide, hide.showsMenu { hide.showsMenu = false }
+            else if model.background.showsPanel { model.background.close() } else { cancel() }
         case 36, 76: done()
         case 49: if picture == nil { model.player.toggle() } else { cancel() }
         case 51, 117: guard isCommand || e.keyCode == 117 else { return false }; delete()
@@ -185,8 +220,9 @@ final class Look: NSObject {
             }
             return true
         }
-        guard picture != nil else { return false }
-        if chars == "c" { tools.showsColours.toggle() } else if let t = Tool.forKey(chars) { tools.toggle(t) }
+        guard let picture else { return false }
+        if picture.hide.pressed(chars, marks: picture.annotations.count) { return true }
+        if chars == "g" { model.background.toggle() } else if chars == "c" { tools.showsColours.toggle() } else if let t = Tool.forKey(chars) { tools.toggle(t) }
         else if let n = Int(chars), (1...Palette.all.count).contains(n) { tools.set(Palette.all[n - 1].color) } else { return false }
         return true
     }
@@ -204,9 +240,9 @@ final class Look: NSObject {
     /// The picture with its marks, or the file of a recording.
     private func copyPicture() {
         guard let picture else { Clipboard.copyFile(model.url); model.tick(); return }
-        guard let out = picture.export() else { return }
         let scale = picture.scale, format = Prefs.imageFormat, size = Prefs.imageSize
-        Task { [weak model] in
+        Task { [weak self, weak model] in
+            guard let out = await self?.exported() else { return }
             let made = await Task.detached(priority: .userInitiated) { () -> (Data, CGImage, CGFloat)? in
                 let sized = Exporter.sized(out, scale: scale, size: size)
                 return Exporter.data(sized.image, scale: sized.scale, format: format).map { ($0, sized.image, sized.scale) }
@@ -221,15 +257,21 @@ final class Look: NSObject {
         }
     }
 
-    /// Return: a picture with marks becomes a new screenshot next to the original; without marks it only closes.
+    /// Return: a picture with marks or a background becomes a new screenshot next to the original; without it only closes.
     private func done() {
-        guard let picture, picture.hasMarks else { close(); return }
-        guard let out = picture.export() else {
-            Toast.shared.showError("Could not save the picture", detail: "The marks could not be added. The original is unchanged.")
-            return
+        guard let picture, model.hasChanges else { close(); return }
+        guard !isSaving else { return }
+        isSaving = true
+        Task {
+            let made = await exported()
+            isSaving = false
+            guard let out = made else {
+                Toast.shared.showError("Could not save the picture", detail: "The marks or the background could not be added. The original is unchanged.")
+                return
+            }
+            library.saveScreenshot(out, scale: picture.scale)
+            close(to: home.copyPlace(CGSize(width: out.width, height: out.height)))
         }
-        library.saveScreenshot(out, scale: picture.scale)
-        close(to: home.copyPlace(CGSize(width: out.width, height: out.height)))
     }
 
     /// Esc, or a click next to the picture. Marks are not thrown away unasked.
@@ -240,6 +282,7 @@ final class Look: NSObject {
     private func delete() {
         guard !isLeaving else { return }
         isLeaving = true
+        pill?.close()
         root.fade { [weak self] in
             guard let self else { return }
             self.finish()
@@ -255,7 +298,8 @@ final class Look: NSObject {
         model.tools.showsColours = false
         model.isGone = true
         picture?.isLive = false
-        if place == nil { picture?.demo([]) }
+        pill?.close()
+        if place == nil { picture?.demo([]); picture?.hide.reset(); root.dropBackground() }
         picture?.scrollToTop()
         guard let back = place ?? home.place() else { root.fade { [weak self] in self?.finish() }; return }
         root.fly(to: inView(back), radius: 20, veil: 0, response: 0.4, damping: 0.84) { [weak self] in self?.finish() }
@@ -266,6 +310,8 @@ final class Look: NSObject {
         guard Self.current === self else { return }
         Self.current = nil
         isLeaving = true
+        pill?.close()
+        picture?.reader.drop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         model.tools.showsColours = false
         model.player.stop()

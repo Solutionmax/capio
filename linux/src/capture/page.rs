@@ -278,10 +278,18 @@ impl PageRun {
         match picture {
             Some(p) => {
                 self.steps.push(format!("picture {} x {}", p.width(), p.height()));
-                super::flight::launch(&p, self.view.strip_place().offset(self.screen.x, self.screen.y), 12.0, || {});
-                library::save_screenshot(p, self.scale, self.app.take());
-                if let Some(why) = problem {
-                    crate::record::tell_later("The page is not complete", &format!("{why} What was captured until then is saved."));
+                let place = self.view.strip_place().offset(self.screen.x, self.screen.y);
+                let turn = crate::clips::turn();
+                match super::taking::covered(p, self.scale).await {
+                    Ok((p, is_read)) => {
+                        super::flight::launch(&p, place, 12.0, || {});
+                        let save = library::Save { card: true, is_read, turn };
+                        library::save_and(p, self.scale, self.app.take(), save, |_, _| {});
+                        if let Some(why) = problem {
+                            crate::record::tell_later("The page is not complete", &format!("{why} What was captured until then is saved."));
+                        }
+                    }
+                    Err(e) => ui::toast::error("Could not take the full page", &e.to_string()),
                 }
             }
             None if cancelled => {}

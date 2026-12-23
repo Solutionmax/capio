@@ -29,6 +29,8 @@ final class Toast: ObservableObject {
         var delete: (CaptureRecord) -> Void = { _ in }
         var deleteLink: (CaptureRecord) -> Void = { _ in }
         var reveal: (CaptureRecord) -> Void = { _ in }
+        /// This picture and the one of the same area before it, in one.
+        var pair: (CaptureRecord) -> Void = { _ in }
     }
 
     var actions = Actions()
@@ -49,6 +51,8 @@ final class Toast: ObservableObject {
     private var clock: Timer?
     /// What has to be said once the card of a newer capture is gone.
     private var later: (() -> Void)?
+    /// Words are being changed on the card with text, which stands in the same place: this comes when that is done.
+    private var isWaiting = false
 
     static let cardStays = 7.0, linkStays = 4.2
 
@@ -96,7 +100,7 @@ final class Toast: ObservableObject {
     /// After an update put Capio back: the new version, and a way to the release notes.
     func showUpdated(version: String) { notice(.updated(version), stays: 10) }
 
-    func showWorking(_ title: String) { notice(.working(title, "This takes a moment for long recordings."), stays: nil) }
+    func showWorking(_ title: String, detail: String = "This takes a moment for long recordings.") { notice(.working(title, detail), stays: nil) }
 
     func showError(_ title: String, detail: String) { notice(.error(title, detail), stays: 10) }
 
@@ -131,6 +135,9 @@ final class Toast: ObservableObject {
         record = new
         thumbnail = picture
         left = stays
+        isWaiting = TextCard.shared.isTyping
+        guard !isWaiting else { Flight.cancel(); return }
+        TextCard.shared.hide()
         let p = panel ?? makePanel()
         panel = p
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
@@ -153,6 +160,12 @@ final class Toast: ObservableObject {
         DispatchQueue.main.async { [weak self] in self?.change { self?.isShown = true } }
     }
 
+    /// The words are done, so there is room for what had to wait.
+    func typingEnded() {
+        guard isWaiting else { return }
+        present(phase, record: record, thumbnail: thumbnail, stays: left)
+    }
+
     private func landed(_ id: UUID?) {
         guard record?.id == id else { return }
         isLanded = true
@@ -160,6 +173,7 @@ final class Toast: ObservableObject {
     }
 
     func hide() {
+        isWaiting = false
         left = nil
         hovering = false
         dragging = false

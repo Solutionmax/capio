@@ -139,10 +139,15 @@ pub enum ShortcutAction {
     Clipboard,
     /// 1.0: a page longer than the screen, scrolled and put together.
     FullPage,
+    /// 1.1: only the text of an area; the last area once more; a picture at every click.
+    Text,
+    Again,
+    Guide,
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 7] = [
+    pub const COUNT: usize = 10;
+    pub const ALL: [ShortcutAction; Self::COUNT] = [
         ShortcutAction::Area,
         ShortcutAction::Quick,
         ShortcutAction::Window,
@@ -150,6 +155,9 @@ impl ShortcutAction {
         ShortcutAction::Gif,
         ShortcutAction::Clipboard,
         ShortcutAction::FullPage,
+        ShortcutAction::Text,
+        ShortcutAction::Again,
+        ShortcutAction::Guide,
     ];
 
     /// The action name in Settings and for the helper.
@@ -162,6 +170,9 @@ impl ShortcutAction {
             ShortcutAction::Gif => "gif",
             ShortcutAction::Clipboard => "clipboard",
             ShortcutAction::FullPage => "full-page",
+            ShortcutAction::Text => "text",
+            ShortcutAction::Again => "again",
+            ShortcutAction::Guide => "guide",
         }
     }
 
@@ -174,6 +185,9 @@ impl ShortcutAction {
             ShortcutAction::Gif => "Record GIF",
             ShortcutAction::Clipboard => "Clipboard",
             ShortcutAction::FullPage => "Full page",
+            ShortcutAction::Text => "Text",
+            ShortcutAction::Again => "Same area again",
+            ShortcutAction::Guide => "Step guide",
         }
     }
 
@@ -185,10 +199,13 @@ impl ShortcutAction {
             ShortcutAction::Screencast | ShortcutAction::Gif => "Again to stop",
             ShortcutAction::Clipboard => "While Remember what you copy is on",
             ShortcutAction::FullPage => "The page scrolls by itself",
+            ShortcutAction::Text => "Only the words, or the link in a QR code",
+            ShortcutAction::Again => "The last area, at once",
+            ShortcutAction::Guide => "A picture at every click. Again when you are done",
         }
     }
 
-    /// Alt Super 1 to 6 and Alt Super V, from `prefs::DEFAULT_SHORTCUTS`.
+    /// Alt Super 1 to 9 (8 is GNOME's own), 0 and Alt Super V, from `prefs::DEFAULT_SHORTCUTS`.
     pub fn standard(self) -> Shortcut {
         let accel = crate::prefs::DEFAULT_SHORTCUTS.iter().find(|(a, _)| *a == self.name()).map(|(_, k)| *k).unwrap_or("");
         Shortcut::parse(accel).unwrap_or_else(|| Shortcut::new(0, ""))
@@ -202,7 +219,7 @@ impl ShortcutAction {
 /// The user's choice per action. An action without an entry has no shortcut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutSet {
-    keys: [Option<Shortcut>; 7],
+    keys: [Option<Shortcut>; ShortcutAction::COUNT],
 }
 
 impl ShortcutSet {
@@ -213,7 +230,7 @@ impl ShortcutSet {
     /// From Settings: "" means none. A missing or unreadable entry means the standard keys, unless another action
     /// already took them.
     pub fn from_stored(stored: &BTreeMap<String, String>) -> Self {
-        let mut keys: [Option<Shortcut>; 7] = Default::default();
+        let mut keys: [Option<Shortcut>; ShortcutAction::COUNT] = Default::default();
         let mut fallback = Vec::new();
         for action in ShortcutAction::ALL {
             match stored.get(action.name()).map(String::as_str) {
@@ -304,7 +321,7 @@ mod tests {
         assert_eq!(ShortcutSet::from_stored(&std.stored()), std);
         assert_eq!(std.get(ShortcutAction::Area), Some(&two));
         let all: Vec<String> = ShortcutAction::ALL.iter().map(|a| a.standard().accelerator()).collect();
-        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), 7, "seven different standard keys");
+        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), ShortcutAction::COUNT, "every action has standard keys of its own");
         assert_eq!(std.owner(&two, ShortcutAction::Quick), Some(ShortcutAction::Area), "double shortcut is found");
         assert_eq!(std.owner(&two, ShortcutAction::Area), None, "not against itself");
     }

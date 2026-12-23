@@ -261,7 +261,7 @@ check(Shortcut.label(keyCode: 117, characters: "\u{F728}") == "⌦" && Shortcut.
 check(Shortcut.label(keyCode: 200, characters: "\u{F72C}") == "" && !Shortcut(keyCode: 200, modifiers: ctrlCmd, label: "").isValid, "a key without a name is no shortcut")
 check(Shortcut.carbon(cocoaFlags: (1 << 20) | (1 << 18)) == ctrlCmd && Shortcut.carbon(cocoaFlags: (1 << 16) | (1 << 19)) == Shortcut.option, "Cocoa flags to Carbon, caps lock ignored")
 check(Set(ShortcutAction.allCases.map(\.id)).count == ShortcutAction.allCases.count && Set(ShortcutAction.allCases.map { $0.standard.keyCode }).count == ShortcutAction.allCases.count, "every action has standard keys of its own")
-check(ShortcutAction.captures.map(\.id) == [1, 2, 3, 7, 4, 5] && !ShortcutAction.captures.contains(.clipboard) && ShortcutAction.clipboard.standard.display == "⇧⌘V",
+check(ShortcutAction.captures.map(\.id) == [1, 2, 3, 9, 7, 8, 10, 4, 5] && !ShortcutAction.captures.contains(.clipboard) && ShortcutAction.clipboard.standard.display == "⇧⌘V",
       "the capture actions keep their numbers; the clipboard list is ⇧⌘V and not in the menu")
 let std = ShortcutSet.standard
 check(ShortcutSet(stored: [:]) == std && ShortcutSet(stored: std.stored) == std && std[.area] == two, "no preferences means the standard keys")
@@ -1171,4 +1171,313 @@ do {
     check(store.items.isEmpty, "clear everything")
 }
 
-print("capio-selftest with 1.0: \(checks) checks passed")
+// MARK: 1.1 text and private details
+
+do {
+    func hits(_ s: String) -> [String] { PrivateFinder.find(in: s).map { "\($0.kind.rawValue):\(s.dropFirst($0.range.lowerBound).prefix($0.range.count))" } }
+    check(PrivateFinder.isWhole, "private: every pattern is one")
+    for (text, want) in [
+        ("Mail info@velonorte.test, thanks", ["email:info@velonorte.test"]),
+        ("(ana.lopez+shop@mail.velo-norte.test)", ["email:ana.lopez+shop@mail.velo-norte.test"]),
+        ("IBAN ES91 2100 0418 4502 0005 1332 EUR", ["bank:ES91 2100 0418 4502 0005 1332 EUR"]),
+        ("NL91ABNA0417164300", ["bank:NL91ABNA0417164300"]),
+        ("Call +34 612 345 678 or 06 12345678", ["phone:+34 612 345 678", "phone:06 12345678"]),
+        ("612 345 678", ["phone:612 345 678"]),
+        ("020-1234567", ["phone:020-1234567"]),
+        ("Server 192.168.10.24:8080", ["ip:192.168.10.24"]),
+        ("fe80:0:0:0:1c2:aff:fe3b:9d1", ["ip:fe80:0:0:0:1c2:aff:fe3b:9d1"]),
+        ("key " + "sk_" + "live_51Hq8ZtKq2v9", ["key:sk_" + "live_51Hq8ZtKq2v9"]),
+        ("Password: hunter22", ["key:hunter22"]),
+        ("5500 0055 5555 5559", ["card:5500 0055 5555 5559"]),
+    ] { check(hits(text) == want, "private: \(text) gives \(hits(text))") }
+    for text in ["Order 7785 of 22 December 2026", "2026-12-22 09:41:07", "Version 1.0.0, build 1234", "Total 1 234 567,00", "€ 467.50", "256.300.1.2", "Costa 3, size 54", "1234 5678 9012 3456",
+                 "@velonorte on social media", "Nothing here at all", "01-02-2026", "Password", "10:30 to 11:45", "#5B5CF0", "supercalifragilisticexpialidocious"] {
+        check(hits(text).isEmpty, "not private: \(text), but found \(hits(text))")
+    }
+    let line = TextLine([TextWord("Mail", CGRect(x: 0, y: 10, width: 40, height: 12)), TextWord("(a@b.co)", CGRect(x: 50, y: 10, width: 80, height: 12)), TextWord("now", CGRect(x: 140, y: 11, width: 30, height: 12))])
+    let found = PrivateFinder.find(in: [line])
+    check(found.count == 1 && found[0].text == "a@b.co" && found[0].box == CGRect(x: 60, y: 10, width: 60, height: 12), "private: the box of a part of a word, got \(found)")
+    check(line.box(of: 0..<17) == line.box && line.inside(CGRect(x: 45, y: 0, width: 200, height: 40))?.text == "(a@b.co) now" && line.inside(.zero) == nil, "text: words inside an area")
+    check(line.mapped(scale: CGSize(width: 2, height: 1), offset: CGPoint(x: 5, y: 0)).words[1].box == CGRect(x: 105, y: 10, width: 160, height: 12), "text: another unit")
+    check(ReadText.joined([line, line], keepLines: false) == "Mail (a@b.co) now Mail (a@b.co) now" && ReadText.count("one") == "1 word" && ReadText.count(" a b\nc ") == "3 words", "text: joined and counted")
+    check(ShortcutAction.text.standard.display == "⌃⌘7" && ShortcutAction.again.standard.display == "⌃⌘8" && ShortcutAction.guide.standard.display == "⌃⌘9", "the new actions have the next digits")
+    // A cover leaves nothing of what was under it.
+    let w = 120, h = 40
+    if let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+        for style in CoverChoice.allCases {
+            ctx.setFillColor(CGColor(srgbRed: 1, green: 0, blue: 0, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.saveGState()
+            ctx.translateBy(x: 0, y: CGFloat(h)); ctx.scaleBy(x: 1, y: -1)
+            Covers.draw([PrivateDetail(kind: .email, text: "a@b.co", box: CGRect(x: 20, y: 10, width: 80, height: 16))], style: style, in: ctx)
+            ctx.restoreGState()
+            let p = ctx.data!.assumingMemoryBound(to: UInt8.self)
+            let isRed = { (x: Int, y: Int) in p[(y * w + x) * 4] == 255 && p[(y * w + x) * 4 + 1] == 0 }
+            check(!(10..<26).contains { y in (20..<100).contains { x in isRed(x, y) } } && isRed(5, 5) && isRed(110, 35), "covers: \(style.rawValue) hides every pixel of the words")
+        }
+    }
+}
+
+// MARK: 1.1 capture
+
+do {
+    func hits(_ s: String) -> [String] { PrivateFinder.find(in: s).map { "\($0.kind.rawValue):\(s.dropFirst($0.range.lowerBound).prefix($0.range.count))" } }
+    // The ways text recognition writes them, and what stands around them.
+    for (text, want) in [
+        ("vn_live_8Qm2xT7pRk4Wc9", ["key:vn_live_8Qm2xT7pRk4Wc9"]),
+        ("vn live 8Qm2xT7pRk4Wc9", ["key:vn live 8Qm2xT7pRk4Wc9"]),
+        ("vn_live_8Qm2xT7p Rk4Wc9 expires soon", ["key:vn_live_8Qm2xT7p Rk4Wc9"]),
+        ("MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt", ["key:MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt"]),
+        ("ES91 2100 04184502 00 05 1332", ["bank:ES91 2100 04184502 00 05 1332"]),
+        ("ES9l 21O0 0418 45O2 0005 I332", ["bank:ES9l 21O0 0418 45O2 0005 I332"]),
+        ("GB29 NWBK 6016 1331 9268 19", ["bank:GB29 NWBK 6016 1331 9268 19"]),
+        ("marta.vidal @example.com", ["email:marta.vidal @example.com"]),
+        ("marta.vidal@ example.com.", ["email:marta.vidal@ example.com"]),
+        ("marta.vidal©example.com", ["email:marta.vidal©example.com"]),
+        ("The server is 10.0.0.12.", ["ip:10.0.0.12"]),
+        ("203.0. 113.42", ["ip:203.0. 113.42"]),
+        ("l92.168.1.20", ["ip:l92.168.1.20"]),
+        ("+44 7700 900123", ["phone:+44 7700 900123"]),
+        ("Call 06 12345678, or mail", ["phone:06 12345678"]),
+        ("0031612345678", ["phone:0031612345678"]),
+        ("612 34 56 78", ["phone:612 34 56 78"]),
+        ("(555) 123-4567 or 555-123-4567", ["phone:(555) 123-4567", "phone:555-123-4567"]),
+        ("Tel. 612345678", ["phone:612345678"]),
+        ("Teléfono: 612345678", ["phone:612345678"]),
+        ("Tele\u{301}fono: 0612345678", ["phone:0612345678"]),
+        ("Teléfono 612 345 678", ["phone:612 345 678"]),
+        ("Phone no. 0612345678", ["phone:0612345678"]),
+        ("4242 4242 4242 4242.", ["card:4242 4242 4242 4242"]),
+        ("4242 4242 4242 4242 12/27", ["card:4242 4242 4242 4242"]),
+        ("4242 4242 4242 4242 123", ["card:4242 4242 4242 4242"]),
+        ("4242424242424242 12-27", ["card:4242424242424242"]),
+        ("1 4242-4242-4242-4242", ["card:4242-4242-4242-4242"]),
+        ("3782 822463 10005 12/27", ["card:3782 822463 10005"]),
+        ("020 1234567 2026-12-22", ["phone:020 1234567 2026"]),
+        ("2001:db8::8a2e:370:7334", ["ip:2001:db8::8a2e:370:7334"]),
+        ("inet6 fe80::1c2:aff:fe3b:9d1/64", ["ip:fe80::1c2:aff:fe3b:9d1"]),
+        ("(2001:db8::1)", ["ip:2001:db8::1"]),
+    ] { check(hits(text) == want, "private, as read: \(text) gives \(hits(text))") }
+    for text in ["01-02-2026 10:30", "22 12 2026 1200", "Order 0412345678", "Order 0012345678", "Invoice no. 0612345678", "Order no. 0612345678", "Ref: 0612345678", "Order #0612345678", "2 @ 3.50", "1. 2. 3. 4.", "Frame VN3 2041 7785", "VN32 2041 7785 SIZE 1200", "€ 1 200 000,00",
+                 "Costa 3, orange, size M. Placed today at 9:12.", "Max load 130 kg", "We live at number 12", "a test of 12345678", "© 2026 Velo Norte. All rights", "10:30 11:45 12:15 13:00", "Total € 969", "IL 60601 2026 0000 0000", "follow @velonorte",
+                 "a::b and std::vec", "Add::add1", "1234 5678 9012 3456 12/27", "10:30::", "::1"] {
+        check(hits(text).isEmpty, "not private, as read: \(text), but found \(hits(text))")
+    }
+    func line(_ text: String, _ x: CGFloat, _ y: CGFloat) -> TextLine {
+        var at = x
+        return TextLine(text.components(separatedBy: " ").map { w -> TextWord in
+            let width = CGFloat(w.count) * 7
+            defer { at += width + 5 }
+            return TextWord(w, CGRect(x: at, y: y, width: width, height: 14))
+        })
+    }
+    // A number that was read in two parts.
+    let parts = [line("0005 1332", 245, 101), line("ES91 2100 0418 4502", 100, 100)]
+    let one = PrivateFinder.find(in: parts)
+    check(one.count == 1 && one[0].kind == .bank && one[0].box.maxX == parts[0].box.maxX, "private: parts on one row are read as one, got \(one)")
+    check(ReadText.rows([line("one", 0, 0), line("two", 300, 0)]).count == 2, "text: far apart stays apart")
+
+    // A small table, a note under it and a second column.
+    let table = [line("Customer", 0, 0), line("Email", 0, 34), line("Marta Vidal", 104, 1), line("marta@example.com", 104, 35)], note = [line("Lock comes later. Write to", 10, 84), line("Marta when it is here.", 10, 104)]
+    let blocks = ReadText.blocks(note + table)
+    check(blocks.map { ReadText.joined($0, keepLines: true) } == ["Customer Marta Vidal\nEmail marta@example.com", "Lock comes later. Write to\nMarta when it is here."], "text: blocks in reading order, got \(blocks.map { ReadText.joined($0, keepLines: true) })")
+    // Short names with what they are far to the right, as a real order page is read.
+    let order = [line("Customer", 0, 0), line("Email", 0, 34), line("Phone", 0, 68), line("Marta Vidal", 125, 1), line("marta@example.com", 125, 35), line("+44 7700 900123", 125, 69)]
+    check(ReadText.blocks(order).map { ReadText.joined($0, keepLines: true) } == ["Customer Marta Vidal\nEmail marta@example.com\nPhone +44 7700 900123"], "text: a name far from what it is, got \(ReadText.blocks(order).map { ReadText.joined($0, keepLines: true) })")
+    let left = (0..<4).map { line("the quick brown fox jumps over it", 0, CGFloat($0) * 20) }, right = (0..<4).map { line("and the lazy dog sleeps all day", 300, CGFloat($0) * 20) }
+    check(ReadText.blocks(left + right).count == 2, "text: two columns are two blocks")
+    check(ReadText.lines(table + note, in: CGRect(x: 90, y: -5, width: 200, height: 60)).map(\.text) == ["Marta Vidal", "marta@example.com"], "text: only what is in the area")
+    check(ReadText.box(of: blocks[0]) == table.reduce(CGRect.null) { $0.union($1.box) } && ReadText.blocks([]).isEmpty, "text: the box of a block")
+
+    check(ReadText.oneLine("one \n  two\n\nthree") == "one two three", "text: as one line")
+
+    // Codes come from strangers: only what does no harm opens.
+    func code(_ s: String) -> ReadCode { ReadCode(s, .zero, isSquare: true) }
+    for ok in ["https://velonorte.test/frame/7785", "http://velonorte.test", "HTTPS://VELONORTE.TEST/A", "mailto:info@velonorte.test", "tel:+34612345678"] { check(code(ok).link != nil, "code: \(ok) opens") }
+    for no in ["velonorte.test/frame", "javascript:alert(1)", "file:///etc/passwd", "capio://x", "x-apple.systempreferences:com.apple.preference.security", "https://", "https:///x", "mailto:", "WIFI:S:home;T:WPA;P:secret;;", "https://a.test/\nfile", "https://a.test/\u{202E}moc", "", "shortcuts://run-shortcut?name=x", "smb://server/share", "https://bank.test@other.test/"] {
+        check(code(no).link == nil, "code: \(no) does not open")
+    }
+    check(code("https://velonorte.test/frame/7785").shown == "velonorte.test/frame/7785" && code("http://velonorte.test").shown == "http://velonorte.test" && code("5449000000996").shown == "5449000000996", "code: what the card shows")
+
+    // The same area again.
+    let area = CGRect(x: 84, y: 239, width: 426, height: 366), screens = ["A": CGSize(width: 1440, height: 900), "B": CGSize(width: 400, height: 300)]
+    let areas = LastAreas().keeping(CGRect(x: 1, y: 2, width: 30, height: 40), on: "B").keeping(area, on: "A")
+    check(LastAreas().pick(pointer: "A", screens: screens) == nil, "again: nothing yet")
+    check(areas.pick(pointer: "B", screens: screens)?.area == CGRect(x: 1, y: 2, width: 30, height: 40) && areas.pick(pointer: "C", screens: screens)?.screen == "A" && areas.pick(pointer: nil, screens: screens)?.area == area, "again: the screen of the pointer, else the last one")
+    check(areas.pick(pointer: "A", screens: ["B": screens["B"]!]) == nil && areas.keeping(area, on: "B").pick(pointer: "B", screens: screens) == nil, "again: a screen that is gone or too small")
+    check(LastAreas(stored: areas.stored) == areas && LastAreas(stored: Data("x".utf8)) == LastAreas() && LastAreas(stored: nil) == LastAreas(), "again: kept and read back")
+
+    // Before and after.
+    let wide = BeforeAfter.layout(CGSize(width: 400, height: 300)), tall = BeforeAfter.layout(CGSize(width: 300, height: 400))
+    check(wide.size == CGSize(width: 400, height: 614) && wide.after == CGRect(x: 0, y: 314, width: 400, height: 300) && tall.size == CGSize(width: 614, height: 400) && tall.after.minX == 314, "pair: wide under each other, tall side by side")
+    func plain(_ w: Int, _ h: Int, _ gray: CGFloat) -> CGImage {
+        let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(CGColor(srgbRed: gray, green: gray, blue: gray, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage()!
+    }
+    func red(_ image: CGImage, _ x: Int, _ y: Int) -> Int {
+        let ctx = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: image.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return Int(ctx.data!.assumingMemoryBound(to: UInt8.self)[(y * image.width + x) * 4])
+    }
+    if let pair = BeforeAfter.picture(before: plain(400, 200, 0), after: plain(400, 200, 0.5), scale: 2) {
+        check(pair.width == 400 && pair.height == 428 && red(pair, 390, 10) == 0 && red(pair, 390, 199) == 0 && red(pair, 390, 200) == 255 && red(pair, 390, 227) == 255 && (126...129).contains(red(pair, 390, 228)), "pair: before on top, white between, after below")
+    } else { check(false, "pair: a picture") }
+    check(BeforeAfter.picture(before: plain(40, 20, 0), after: plain(40, 21, 0), scale: 1) == nil, "pair: only of the same size")
+
+    // The pill never lies over the tag and never off the screen.
+    let screen = CGRect(x: 0, y: 0, width: 1440, height: 900), pill = CGSize(width: 210, height: 34)
+    for s in [area, screen, CGRect(x: 0, y: 0, width: 300, height: 200), CGRect(x: 1380, y: 400, width: 60, height: 60), CGRect(x: 0, y: 300, width: 40, height: 40), CGRect(x: 100, y: 780, width: 200, height: 120), CGRect(x: 100, y: 700, width: 600, height: 200),
+              CGRect(x: 1200, y: 20, width: 240, height: 300), CGRect(x: 600, y: 100, width: 80, height: 700)] {
+        let tag = CGRect(origin: BarPlace.tag(size: CGSize(width: 86, height: 28), selection: s, in: screen).origin, size: CGSize(width: 86, height: 28))
+        let r = CGRect(origin: BarPlace.pill(size: pill, selection: s, tag: tag, in: screen), size: pill)
+        check(screen.contains(r) && !r.intersects(tag), "pill: free of the tag and on the screen for \(s), got \(r) with \(tag)")
+    }
+    check(BarPlace.pill(size: pill, selection: area, tag: CGRect(x: 84, y: 199, width: 86, height: 28), in: screen) == CGPoint(x: 300, y: 196), "pill: at the right corner, on the line of the tag")
+    check(Countdown.next(after: 0) == 3 && Countdown.next(after: 10) == 0, "timer: W goes round")
+
+    // A blur mark is made from the picture, so it may not come back over a cover.
+    let w = 60, h = 30
+    if let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+        ctx.translateBy(x: 0, y: CGFloat(h)); ctx.scaleBy(x: 1, y: -1)
+        let blur = Annotation(tool: .obfuscate, color: Palette.red, points: [.zero, CGPoint(x: 60, y: 30)], image: plain(60, 30, 1)), box = CGRect(x: 10, y: 8, width: 40, height: 14)
+        AnnotationRenderer.draw([blur], over: { Covers.draw([PrivateDetail(kind: .key, text: "x", box: box)], style: .plain, in: $0) }, in: ctx)
+        let p = ctx.data!.assumingMemoryBound(to: UInt8.self)
+        check(p[(15 * w + 30) * 4] == 0x23 && p[(2 * w + 2) * 4] == 255, "covers: over a blur mark, never under it")
+    }
+}
+
+do {
+    let turn = CopyTurn(change: 5, time: 100)
+    check(turn.mayCopy(change: 5, own: 4, ownTime: 90), "copy: nothing came after it")
+    check(!turn.mayCopy(change: 7, own: 5, ownTime: 90), "copy: what was copied in another app stays")
+    check(!turn.mayCopy(change: 6, own: 6, ownTime: 101), "copy: a newer picture of Capio stays")
+    check(turn.mayCopy(change: 6, own: 6, ownTime: 99), "copy: an older picture that took longer makes place")
+}
+
+// MARK: 1.1 recording
+
+do {
+    func click(_ t: Double, _ x: CGFloat, _ y: CGFloat) -> ZoomClick { ZoomClick(time: t, point: CGPoint(x: x, y: y)) }
+    let near = 1 / ZoomPath.scale, whole = ZoomPath.whole
+    let none = ZoomPath(clicks: [], duration: 10)
+    check(none.isEmpty && none.view(at: 4) == whole, "zoom: without clicks nothing moves")
+
+    let one = ZoomPath(clicks: [click(3, 0.5, 0.4)], duration: 10)
+    check(one.view(at: 2.5) == whole && one.view(at: 2.56).width < 1, "zoom: starts just before the click")
+    let way = (1 - one.view(at: 3).width) / (1 - near)
+    check(way > 0.7 && way < 0.95, "zoom: nearly there at the click, got \(way)")
+    let there = one.view(at: 4.55)
+    check(abs(there.width - near) < 1e-4 && abs(there.midX - 0.5) < 1e-3 && abs(there.midY - 0.4) < 1e-3, "zoom: the click in the middle, got \(there)")
+    check(one.view(at: 4.5).width < near + 0.001 && one.view(at: 5).width > near + 0.05 && one.view(at: 6.4) == whole, "zoom: back after the last click")
+    check(one.isStill(from: 0, to: 2.4) && one.isStill(from: 6.5, to: 10) && !one.isStill(from: 0, to: 3) && !one.isStill(from: 3.5, to: 4) && none.isStill(from: 0, to: 10), "zoom: a part without movement needs no new frames")
+    let corner = ZoomPath(clicks: [click(3, 1, 0)], duration: 10).view(at: 4.5)
+    check(abs(corner.maxX - 1) < 1e-4 && abs(corner.minY) < 1e-4, "zoom: a corner stays a corner, got \(corner)")
+    check(ZoomPath(clicks: [click(3, 0.5, 0.5)], duration: 5).view(at: 5).width < near + 0.001, "zoom: no way back that is cut off by the end")
+    check(ZoomPath(clicks: [click(0.1, 0.5, 0.5)], duration: 8).view(at: 0) == whole, "zoom: a video starts with the whole picture")
+    check(ZoomPath(clicks: [click(3, 1.4, 0.5), click(-1, 0.5, 0.5), click(12, 0.5, 0.5)], duration: 10).isEmpty, "zoom: clicks from outside do not count")
+
+    // One after the other: along, without going back in between.
+    let two = ZoomPath(clicks: [click(5.1, 0.75, 0.7), click(3, 0.25, 0.3)], duration: 12)
+    let between = stride(from: 4.0, through: 6.6, by: 0.05).map { two.view(at: $0) }
+    check(between.allSatisfy { $0.width < near + 0.06 } && zip(between, between.dropFirst()).allSatisfy { $1.minX >= $0.minX - 1e-9 }, "zoom: stays close and moves along")
+    check(two.view(at: 5.1).insetBy(dx: 0.05, dy: 0.05).contains(CGPoint(x: 0.75, y: 0.7)), "zoom: the next click is in view when it comes")
+    check(ZoomPath(clicks: [click(3, 0.5, 0.5), click(4, 0.55, 0.46), click(5, 0.42, 0.55)], duration: 12).moves.count == 2, "zoom: clicks near each other leave the view alone")
+    check(ZoomPath(clicks: [click(3, 0.5, 0.5), click(5.8, 0.55, 0.5)], duration: 12).moves.count == 2 && ZoomPath(clicks: [click(3, 0.5, 0.5), click(6.2, 0.55, 0.5)], duration: 12).moves.count == 4,
+          "zoom: back in between only when there is time for it")
+    // At once, far apart: from further away, and all the way when that is needed.
+    let pair = ZoomPath(clicks: [click(3, 0.2, 0.5), click(3.2, 0.75, 0.5)], duration: 12).view(at: 4)
+    check(pair.width > near + 0.1 && pair.minX < 0.2 && pair.maxX > 0.75, "zoom: two at once are both in view, got \(pair)")
+    check(ZoomPath(clicks: [click(3, 0.05, 0.05), click(3.1, 0.95, 0.95)], duration: 12).isEmpty, "zoom: two corners at once need the whole picture")
+
+    // Whatever is clicked: inside the picture, no jump, no jerk, and every click in view at its moment.
+    var seed: UInt64 = 7
+    func random() -> Double { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Double(seed >> 33) / Double(1 << 31) }
+    var fastest = 0.0, hardest = 0.0, worst = 0.0, isInside = true, isWeighed = true
+    for _ in 0..<400 {
+        var t = 0.0
+        let spread = random() * 2.5
+        let clicks = (0..<12).map { _ -> ZoomClick in t += 0.05 + random() * spread * 2; return click(t, CGFloat(random()), CGFloat(random())) }
+        let path = ZoomPath(clicks: clicks, duration: t + random() * 4)
+        isWeighed = isWeighed && zip(path.moves, path.moves.dropFirst()).allSatisfy { $0.start <= $1.start }
+        var before: (CGRect, Double)?
+        for i in 0..<Int((t + 4) * 60) {
+            let v = path.view(at: Double(i) / 60)
+            isInside = isInside && v.minX >= -1e-9 && v.minY >= -1e-9 && v.maxX <= 1 + 1e-9 && v.maxY <= 1 + 1e-9 && v.width >= near - 1e-9
+            if let (old, speed) = before {
+                let now = Double(v.midX - old.midX) * 60
+                fastest = max(fastest, abs(now))
+                if i > 1 { hardest = max(hardest, abs(now - speed) * 60) }
+                before = (v, now)
+            } else { before = (v, 0) }
+        }
+        for c in clicks {
+            let v = path.view(at: c.time)
+            worst = max(worst, Double(max(v.minX - c.point.x, c.point.x - v.maxX, v.minY - c.point.y, c.point.y - v.maxY)))
+        }
+    }
+    check(isInside, "zoom: never outside the picture")
+    check(isWeighed, "zoom: the targets come in order")
+    check(fastest < 1.5 && hardest < 12, "zoom: no jump and no jerk, got \(fastest) and \(hardest)")
+    check(worst < 0.02, "zoom: a click is in view when it comes, off by \(worst)")
+
+    // The log: on the clock of the recording, without the pause, without what is outside.
+    let area = CGRect(x: 100, y: 200, width: 400, height: 200), host = { (s: Double) in CMTime(seconds: s, preferredTimescale: 600) }
+    var clock = PauseTimeline(), log = ClickLog(area: area)
+    log.press(at: 1002, CGPoint(x: 200, y: 350))
+    log.release(at: 1002.1, CGPoint(x: 202, y: 351))
+    clock.pause(at: host(1003))
+    log.press(at: 1004, CGPoint(x: 300, y: 300))
+    clock.resume(at: host(1005))
+    log.press(at: 1006, CGPoint(x: 90, y: 300))
+    log.press(at: 1007, CGPoint(x: 150, y: 250))
+    log.release(at: 1008, CGPoint(x: 450, y: 250))
+    log.release(at: 1009, CGPoint(x: 100, y: 200))
+    check(log.clicks(on: clock, from: host(1000)) == [click(2, 0.25, 0.25), click(5, 0.125, 0.75), click(6, 0.875, 0.75)], "clicks: on the recording's clock, got \(log.clicks(on: clock, from: host(1000)))")
+    check(log.clicks(on: clock, from: host(1004)).map(\.time) == [1, 2], "clicks: none from before the first frame")
+}
+
+do {
+    let shift: UInt = 1 << 17, control: UInt = 1 << 18, option: UInt = 1 << 19, command: UInt = 1 << 20, function: UInt = 1 << 23, pad: UInt = 1 << 21
+    func read(_ code: Int, _ typed: String, _ plain: String, _ flags: UInt = 0, _ choice: KeysChoice = .all) -> PressedKey? { PressedKey.read(code: code, typed: typed, plain: plain, flags: flags, choice: choice) }
+    check(read(1, "S", "s", shift | command) == .caps(["⇧", "⌘", "S"]) && read(1, "s", "s", shift | command, .shortcuts) == .caps(["⇧", "⌘", "S"]), "keys: a shortcut, in the order of macOS")
+    check(read(8, "\u{3}", "c", control, .shortcuts) == .caps(["⌃", "C"]) && read(9, "√", "v", option | command | control | shift, .shortcuts) == .caps(["⌃", "⌥", "⇧", "⌘", "V"]), "keys: every modifier")
+    check(read(1, "s", "s") == .text("s") && read(1, "S", "s", shift) == .text("S") && read(19, "@", "2", option) == .text("@"), "keys: typed is text, as it comes out")
+    check(read(1, "s", "s", 0, .shortcuts) == nil && read(1, "S", "s", shift, .shortcuts) == nil && read(19, "@", "2", option, .shortcuts) == nil && read(49, " ", " ", 0, .shortcuts) == nil, "keys: what is typed is no shortcut")
+    for choice in [KeysChoice.off, .shortcuts] { check([(36, "\r"), (48, "\t"), (51, "\u{7F}"), (123, "\u{F702}")].allSatisfy { read($0.0, $0.1, $0.1, 0, choice) == nil }, "keys: Return, Tab, Delete and arrows are part of typing") }
+    check(read(36, "\r", "\r") == .caps(["Return"]) && read(51, "\u{7F}", "\u{7F}") == .caps(["Delete"]) && read(123, "\u{F702}", "\u{F702}", function | pad) == .caps(["←"]), "keys: those without a letter have a name")
+    check(read(123, "\u{F702}", "\u{F702}", function | pad | option, .shortcuts) == .caps(["⌥", "←"]) && read(48, "\u{19}", "\t", shift) == .caps(["⇧", "Tab"]) && read(36, "\r", "\r", command, .shortcuts) == .caps(["⌘", "Return"]), "keys: those with a modifier")
+    check(read(53, "\u{1B}", "\u{1B}", 0, .shortcuts) == .caps(["Esc"]) && read(96, "\u{F708}", "\u{F708}", function, .shortcuts) == .caps(["F5"]), "keys: Esc and function keys are shortcuts")
+    check(read(3, "f", "f", function, .shortcuts) == .caps(["fn", "F"]) && read(49, " ", " ") == .text(" ") && read(49, " ", " ", command, .shortcuts) == .caps(["⌘", "Space"]), "keys: fn, and the space bar")
+    check(read(12, "a", "a", command, .shortcuts) == .caps(["⌘", "A"]) && read(41, "ñ", "ñ") == .text("ñ") && read(8, "с", "с") == .text("с"), "keys: the letters of another layout")
+    check(read(14, "", "´") == nil && read(14, "", "", command) == nil && read(1, "s", "s", command, .off) == nil && read(200, "\u{F710}", "\u{F710}") == nil, "keys: nothing to show")
+    check(PressedKey.joined(accent: "´", "e") == "é" && PressedKey.joined(accent: "¨", "U") == "Ü" && PressedKey.joined(accent: "~", "n") == "ñ" && PressedKey.joined(accent: "´", " ") == "´" && PressedKey.joined(accent: "´", "q") == "´q" && PressedKey.joined(accent: "§", "a") == "§a" && PressedKey.joined(accent: "´", "é") == "é", "keys: an accent and its letter")
+
+    var pill = KeysPill()
+    let undo = PressedKey.caps(["⌘", "Z"])
+    pill.add(undo, at: 10)
+    pill.add(undo, at: 10.4)
+    pill.add(undo, at: 10.5, isHeld: true)
+    pill.add(undo, at: 11)
+    check(pill.items.map(\.count) == [3] && pill.items[0].press == undo, "pill: the same again is counted, a held key is one")
+    for c in ["h", "i", " ", "y", "o", "u"] { pill.add(.text(c), at: 11.5) }
+    check(pill.items.map(\.press) == [undo, .text("hi you")], "pill: letters grow into words, next to what was there")
+    pill.clear(at: 12.9)
+    check(!pill.isEmpty, "pill: still there")
+    pill.clear(at: 13.01)
+    check(pill.isEmpty, "pill: gone after a moment")
+    pill.add(undo, at: 20)
+    pill.add(undo, at: 22)
+    check(pill.items.map(\.count) == [1], "pill: later is a new one")
+    for i in 1...6 { pill.add(.caps(["F\(i)"]), at: 22.1) }
+    check(pill.items.map(\.press) == (3...6).map { .caps(["F\($0)"]) } && Set(pill.items.map(\.id)).count == 4, "pill: only the last few")
+    for _ in 0..<40 { pill.add(.text("ab"), at: 22.2) }
+    check(pill.items.last?.press == .text(String(repeating: "ab", count: 12)), "pill: the end of a long text")
+    check(KeysPill.scale(width: 1000, height: 700) == 1 && KeysPill.scale(width: 200, height: 100) == 0.6 && KeysPill.scale(width: 5000, height: 3000) == 1.5, "pill: grows with the area")
+}
+
+// MARK: 1.1 step guide and background
+
+guideChecks()
+
+print("capio-selftest with 1.1: \(checks) checks passed")

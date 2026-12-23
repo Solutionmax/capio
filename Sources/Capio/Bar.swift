@@ -4,19 +4,20 @@ import SwiftUI
 
 /// What the bar makes of a selection. The shortcuts start with one of them picked.
 enum CaptureMode: CaseIterable {
-    case capture, fullPage, screencast, gif
+    case capture, fullPage, text, screencast, gif
 
     var title: String {
         switch self {
         case .capture: return "Screenshot"
         case .fullPage: return "Full page"
+        case .text: return "Text"
         case .screencast: return "Video"
         case .gif: return "GIF"
         }
     }
 
     /// The word on the big button.
-    var go: String { isRecorded ? "Record" : "Take" }
+    var go: String { isRecorded ? "Record" : self == .text ? "Copy" : "Take" }
     /// Made over time, from the live screen.
     var isRecorded: Bool { self == .screencast || self == .gif }
     var kind: CaptureKind { self == .gif ? .gif : self == .screencast ? .screencast : .screenshot }
@@ -45,14 +46,20 @@ final class BarModel: ObservableObject {
     /// The sources of a video or GIF that is being set up.
     @Published var ready: ReadyModel?
     @Published var recording: RecordingModel?
+    /// Seconds before a screenshot is taken, for this one only. W goes round.
+    @Published private(set) var timer = 0
 
     var onMode: ((CaptureMode) -> Void)?
     /// The big button; Cancel of the countdown.
     var onGo: (() -> Void)?
     var onBack: (() -> Void)?
+    /// The timer button, with its place on the screen.
+    var onTimer: ((NSPoint) -> Void)?
 
     /// Where the groups are inside the panel (top left origin): what of the panel takes clicks, and what the pointer can be near to.
     var frames: [Place: CGRect] = [:]
+    /// A small screen: only the kind that is picked has its name, else the bar does not fit.
+    @Published private(set) var isNarrow = false
     /// The width of all groups together, when it changes.
     var onWidth: ((CGFloat) -> Void)?
 
@@ -60,7 +67,7 @@ final class BarModel: ObservableObject {
 
     var left: Part? {
         switch stage {
-        case .choosing: return mode == .capture ? .tools : mode == .fullPage ? nil : .sources
+        case .choosing: return mode == .capture ? .tools : mode.isRecorded ? .sources : nil
         case .counting: return .counting
         case .recording: return .time
         case .saving: return .saving
@@ -75,6 +82,8 @@ final class BarModel: ObservableObject {
     func show(_ on: Bool) { change { isShown = on } }
     func set(stage s: Stage) { change { stage = s; isMini = false } }
     func set(mini on: Bool) { change { isMini = on } }
+    func set(narrow on: Bool) { if on != isNarrow { change { isNarrow = on } } }
+    func set(timer seconds: Int) { change { timer = seconds } }
 
     func pick(_ m: CaptureMode) {
         guard stage == .choosing, m != mode else { return }
@@ -101,7 +110,7 @@ final class Bar {
     let model: BarModel
     let panel = GlassPanel(level: NSWindow.Level(rawValue: OverlayWindow.overlayLevel.rawValue + 1))
     /// Room for the widest bar with its shadows. The panel itself never changes size, the groups move inside it.
-    static let size = CGSize(width: 1140, height: BarPlace.height + 2 * room)
+    static let size = CGSize(width: 1300, height: BarPlace.height + 2 * room)
     static let room = HUD.room
 
     /// What the bar belongs to: a selection in the view points of a screen (or the overlay on it).
@@ -133,6 +142,7 @@ final class Bar {
     /// With this selection, or along with it.
     func show(at selection: CGRect, screen: NSRect, notch: CGFloat) {
         spot = (selection, screen, notch)
+        model.set(narrow: screen.width < 1200)
         guard !model.isShown else { place(); return }
         model.show(true)
         place(from: 22)

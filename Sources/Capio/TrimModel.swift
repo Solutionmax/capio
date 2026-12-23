@@ -27,10 +27,16 @@ final class TrimModel: ObservableObject {
     @Published var showsPlayer = true
     /// Goes back to the start grip at the end grip, instead of stopping there.
     var loops = false
+    /// The way to the clicks; nil when there is none to choose.
+    let zoom: VideoZoom?
+    @Published private(set) var isZoomed: Bool
 
     private let asset: AVURLAsset
     private var observer: Any?
     private var stillTask: Task<Void, Never>?
+    /// How the picture is made with the zoom on: the same for the player, the frames and the file.
+    private var composition: AVVideoComposition?
+    private var zoomTask: Task<Void, Never>?
     /// Where the pointer took hold of a handle, so the handle does not jump to the pointer.
     private var grabOffset: Double = 0
 
@@ -38,8 +44,10 @@ final class TrimModel: ObservableObject {
     static let stripWidth: CGFloat = 820
     static let stripHeight: CGFloat = 42
 
-    init(url: URL, record: CaptureRecord? = nil) {
+    init(url: URL, record: CaptureRecord? = nil, zoom: VideoZoom? = nil) {
         self.url = url
+        self.zoom = zoom
+        isZoomed = zoom?.isOn ?? false
         asset = AVURLAsset(url: url)
         player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
         player.actionAtItemEnd = .pause
@@ -69,15 +77,33 @@ final class TrimModel: ObservableObject {
         } catch {
             log.error("trim: could not read the video: \(error.localizedDescription)")
         }
+        if let zoom {
+            do { composition = try await zoom.composition(for: asset, isPlaying: true) } catch { log.error("trim: no zoom to show: \(error.localizedDescription)") }
+            player.currentItem?.videoComposition = isZoomed ? composition : nil
+        }
         await makeStill(at: 0)
         await makeFrames()
         let url = url
         wave = await Task.detached(priority: .utility) { await SoundWave.read(url, count: 107) }.value
     }
 
+    /// The switch: at once in the picture and in the strip, and remembered for the next recording.
+    func set(zoom on: Bool) {
+        guard let zoom, on != isZoomed else { return }
+        zoom.isOn = on
+        isZoomed = on
+        Prefs.defaults.set(on, forKey: Prefs.Key.autoZoom)
+        player.currentItem?.videoComposition = on ? composition : nil
+        if !isPlaying { look(at: playhead) }
+        zoomTask?.cancel()
+        if composition != nil { zoomTask = Task { await makeFrames() } } // else it is still being made, and the frames come after it
+    }
+
     private func makeFrames() async {
+        let zoomed = isZoomed
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
+        gen.videoComposition = isZoomed ? composition : nil
         gen.maximumSize = CGSize(width: 320, height: 320)
         let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
         gen.requestedTimeToleranceBefore = tolerance
@@ -87,6 +113,7 @@ final class TrimModel: ObservableObject {
         for i in 0..<count {
             let t = CMTime(seconds: (Double(i) + 0.5) / Double(count) * duration, preferredTimescale: 600)
             guard let cg = try? await gen.image(at: t).image else { continue }
+            guard !Task.isCancelled, zoomed == isZoomed else { return } // the switch makes its own
             out.append(NSImage(cgImage: cg, size: .zero))
         }
         frames = out
@@ -95,6 +122,7 @@ final class TrimModel: ObservableObject {
     private func makeStill(at t: Double) async {
         let gen = AVAssetImageGenerator(asset: asset)
         gen.appliesPreferredTrackTransform = true
+        gen.videoComposition = isZoomed ? composition : nil
         gen.maximumSize = CGSize(width: 1800, height: 1800)
         gen.requestedTimeToleranceBefore = .zero
         gen.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 30)
@@ -228,6 +256,7 @@ final class TrimModel: ObservableObject {
     func stop() {
         pause()
         stillTask?.cancel()
+        zoomTask?.cancel()
         if let observer { player.removeTimeObserver(observer) }
         observer = nil
         player.replaceCurrentItem(with: nil)

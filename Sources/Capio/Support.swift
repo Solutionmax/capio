@@ -261,6 +261,20 @@ enum Prefs {
         static let camMirror = "camMirror"
         /// The card with a new capture at the top right (on unless switched off).
         static let showCard = "showCard"
+        // 1.1
+        /// `PrivateChoice` and `CoverChoice` by name.
+        static let privateDetails = "privateDetails"
+        static let covers = "covers"
+        /// `BackgroundChoice` as JSON: the last one behind a screenshot.
+        static let background = "background"
+        /// `LastAreas`: the last area of every screen.
+        static let lastAreas = "lastAreas"
+        /// Copied text keeps its lines (on unless switched off).
+        static let keepLines = "keepLines"
+        /// Videos go closer to where you click.
+        static let autoZoom = "autoZoom"
+        /// `KeysChoice` by name.
+        static let showKeys = "showKeys"
     }
 
     /// Updates: look when Capio starts and once a day (on until switched off), and ask before installing (until switched on).
@@ -351,30 +365,50 @@ enum Sounds {
 enum Clipboard {
     /// The pasteboard's change count after Capio's own last copy, so the clipboard history can name Capio as the source.
     private(set) static var ownChange = -1
+    /// When what Capio copied last was taken.
+    private static var ownTime: TimeInterval = 0
+    /// Scenes have one of their own: they never touch what the user of that Mac copied.
+    static let board = CommandLine.arguments.contains("--scenes") ? NSPasteboard(name: NSPasteboard.Name("net.solutionmax.capio.scenes")) : .general
 
     /// The picture itself plus the file's own bytes, so an app that takes PNG or JPEG gets exactly what was saved.
-    static func copyImage(data: Data, format: ImageFormat, image: NSImage) {
+    /// With a `turn` something that was copied after that moment stays.
+    static func copyImage(data: Data, format: ImageFormat, image: NSImage, turn: CopyTurn? = nil) {
+        guard turn?.mayCopy(change: board.changeCount, own: ownChange, ownTime: ownTime) != false else { return }
         let type: NSPasteboard.PasteboardType = format == .png ? .png : NSPasteboard.PasteboardType(UTType.jpeg.identifier)
-        let pb = NSPasteboard.general
+        let pb = board
         pb.clearContents()
         pb.writeObjects([image])
         pb.addTypes([type], owner: nil)
         pb.setData(data, forType: type)
         ownChange = pb.changeCount
+        ownTime = turn?.time ?? now
     }
 
     static func copyText(_ s: String) {
-        let pb = NSPasteboard.general
+        let pb = board
         pb.clearContents()
         pb.setString(s, forType: .string)
         ownChange = pb.changeCount
+        ownTime = now
+    }
+
+    private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    /// For a picture that is taken now and copied a moment later.
+    static var turn: CopyTurn { CopyTurn(change: board.changeCount, time: now) }
+
+    /// Empty again, but only when what Capio copied last is still on it.
+    static func clearOwn() {
+        let pb = board
+        guard pb.changeCount == ownChange else { return }
+        pb.clearContents()
     }
 
     static func copyFile(_ url: URL) {
-        let pb = NSPasteboard.general
+        let pb = board
         pb.clearContents()
         pb.writeObjects([url as NSURL])
         ownChange = pb.changeCount
+        ownTime = now
     }
 }
 
@@ -438,4 +472,18 @@ extension Prefs {
     static var camBlur: Bool { defaults.bool(forKey: Key.camBlur) }
     static var camMirror: Bool { defaults.object(forKey: Key.camMirror) as? Bool ?? true }
     static var showCard: Bool { defaults.object(forKey: Key.showCard) as? Bool ?? true }
+}
+
+// MARK: 1.1
+
+extension Prefs {
+    static var privateDetails: PrivateChoice { PrivateChoice(stored: defaults.string(forKey: Key.privateDetails)) }
+    static var covers: CoverChoice { CoverChoice(stored: defaults.string(forKey: Key.covers)) }
+    static var background: BackgroundChoice {
+        get { BackgroundChoice(data: defaults.data(forKey: Key.background)) ?? BackgroundChoice() }
+        set { defaults.set(newValue.data, forKey: Key.background) }
+    }
+    static var keepLines: Bool { defaults.object(forKey: Key.keepLines) as? Bool ?? true }
+    static var autoZoom: Bool { defaults.bool(forKey: Key.autoZoom) }
+    static var showKeys: KeysChoice { KeysChoice(stored: defaults.string(forKey: Key.showKeys)) }
 }

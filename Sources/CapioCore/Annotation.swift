@@ -175,7 +175,7 @@ public enum AnnotationRenderer {
     }
 
     /// A rounded rectangle whose corners never ask for more than there is.
-    static func rounded(_ r: CGRect, _ radius: CGFloat) -> CGPath {
+    public static func rounded(_ r: CGRect, _ radius: CGFloat) -> CGPath {
         let c = min(radius, r.width / 2, r.height / 2)
         return CGPath(roundedRect: r, cornerWidth: c, cornerHeight: c, transform: nil)
     }

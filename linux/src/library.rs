@@ -3,7 +3,7 @@
 use crate::core::amfora::{self, Client};
 use crate::core::history::{self, naming, CaptureKind, CaptureRecord, CaptureWork, HistoryStore};
 use crate::core::shortcuts::Shortcut;
-use crate::prefs;
+use crate::{clips, prefs};
 use crate::ui::player::Player;
 use crate::ui::{background, card, clipboard, thumbnails, toast};
 use chrono::Utc;
@@ -194,6 +194,27 @@ pub struct SourceApp {
 }
 
 pub fn save_screenshot(image: image::RgbaImage, scale: f64, app: Option<SourceApp>) {
+    save_and(image, scale, app, Save::default(), |_, _| {});
+}
+
+/// What happens to a new screenshot, besides that it is saved.
+pub struct Save {
+    /// It shows itself at the top right.
+    pub card: bool,
+    /// False: what is private in it had to be covered and could not be found. It goes into the folder and nowhere else.
+    pub is_read: bool,
+    /// From when it was taken.
+    pub turn: clips::Turn,
+}
+
+impl Default for Save {
+    fn default() -> Save {
+        Save { card: true, is_read: true, turn: clips::turn() }
+    }
+}
+
+/// `then` gets the record with the small picture for the card, before the card comes.
+pub fn save_and(image: image::RgbaImage, scale: f64, app: Option<SourceApp>, save: Save, then: impl FnOnce(&CaptureRecord, &gdk::Texture) + 'static) {
     let p = prefs::get();
     let folder = prefs::folder();
     let now = Utc::now();
@@ -215,28 +236,43 @@ pub fn save_screenshot(image: image::RgbaImage, scale: f64, app: Option<SourceAp
             Ok(Ok((name, bytes, out, small))) => {
                 let record = CaptureRecord {
                     app: app.as_ref().map(|a| a.name.clone()),
-                    app_id: app.map(|a| a.id),
+                    app_id: app.map(|a| a.id).filter(|id| !id.is_empty()),
                     ..CaptureRecord::new(name, CaptureKind::Screenshot, now, bytes, out.width(), out.height(), None)
                 };
                 commit(|s| s.add(record.clone()));
                 let picture = texture(&out);
                 let saved = path(&record);
-                clipboard::copy_texture(&picture, saved.extension().is_some_and(|e| e == "png").then_some(saved.as_path()));
+                if save.is_read && save.turn.may_copy() {
+                    clipboard::copy_texture(&picture, saved.extension().is_some_and(|e| e == "png").then_some(saved.as_path()));
+                    save.turn.copied();
+                }
                 if prefs::get().screenshot_sound {
                     shutter();
                 }
-                after_save(&record, Some(texture(&small)));
+                let small = texture(&small);
+                then(&record, &small);
+                if !save.is_read {
+                    // Its words stay out of the history too.
+                    toast::show_error("Private details are not covered", NOT_COVERED);
+                    return;
+                }
+                if save.card {
+                    after_save(&record, Some(small));
+                }
                 recognize_text(&record);
             }
             Ok(Err((e, out))) => {
                 // The picture itself is not lost: it can still be pasted.
-                let kept = out.map(|out| clipboard::copy_texture(&texture(&out), None)).map_or("", |()| " It is on the clipboard.");
+                let kept = out.filter(|_| save.is_read).map(|out| clipboard::copy_texture(&texture(&out), None)).map_or("", |()| " It is on the clipboard.");
                 toast::show_error("Could not save the screenshot", &format!("{}{kept} Check the folder in Settings.", sentence(e)));
             }
             Err(_) => toast::show_error("Could not save the screenshot", "Check the folder in Settings."),
         }
     });
 }
+
+const NOT_COVERED: &str =
+    "Capio could not read this picture. It is in your folder, not on the clipboard and without a link. Look before you share it.";
 
 fn shutter() {
     if !Path::new(SHUTTER).exists() {
@@ -417,6 +453,7 @@ fn ocr(file: &Path) -> String {
         std::process::Command::new("tesseract")
             .arg(file)
             .args(["-", "-l", langs])
+            .env("OMP_THREAD_LIMIT", "1") // with more, two at once take minutes instead of seconds
             .stderr(std::process::Stdio::null())
             .output()
             .ok()
@@ -680,6 +717,7 @@ fn delete_locally(record: &CaptureRecord) {
         return;
     }
     thumbnails::forget(record);
+    crate::capture::again::forget(record.id);
     commit(|s| s.remove(record.id));
 }
 

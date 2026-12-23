@@ -1,29 +1,40 @@
 //! Mirrors Capio/CaptureController.swift, Overlay.swift, ActionBar.swift, ReadyStep.swift, ReadyBar.swift,
 //! Countdown.swift and the Exporter in Library.swift.
 //! OWNER: capture agent (B). The functions below are called from main and the overview; keep their signatures.
+pub(crate) mod again;
 pub(crate) mod bar;
 pub(crate) mod canvas;
 pub(crate) mod canvas_drawing;
+mod canvas_text;
 mod choosing;
 pub(crate) mod colour_panel;
 mod countdown;
+pub mod covers;
 pub(crate) mod draw_model;
 pub(crate) mod export;
 pub(crate) mod flight;
 pub(crate) mod frozen;
 pub(crate) mod glass;
-mod groups;
+pub(crate) mod groups;
+pub(crate) mod hide_model;
+pub(crate) mod hide_pill;
 pub(crate) mod icons;
+pub mod more;
 mod overlay;
 pub(crate) mod page;
 mod page_view;
-mod pin;
+pub(crate) mod pin;
 #[cfg(test)]
 mod preview;
+mod read_step;
+pub(crate) mod reading;
 mod ready;
 pub(crate) mod ready_bar;
 pub(crate) mod render;
 pub(crate) mod style;
+pub(crate) mod taking;
+pub(crate) mod text_flight;
+mod timed_shot;
 pub(crate) mod tools;
 
 use crate::core::geometry::Rect;
@@ -43,6 +54,7 @@ pub enum Mode {
     #[default]
     Capture,
     FullPage,
+    Text,
     Screencast,
     Gif,
 }
@@ -84,20 +96,34 @@ fn overlay(index: usize) -> Option<Rc<Overlay>> {
 /// Freezes the screen and starts a selection. `quick`: drag and let go saves at once; a click takes the window.
 /// While recording, the shortcut stops the recording instead.
 pub fn start(mode: Mode, quick: bool) {
+    if can_start() && (mode != Mode::FullPage || helper::can_scroll()) {
+        begin(mode, quick, None);
+    }
+}
+
+/// Whether a capture can start now. A shortcut while recording stops the recording instead.
+fn can_start() -> bool {
     if record::is_recording() {
         record::stop();
-        return;
+        return false;
     }
-    if is_busy() || (mode == Mode::FullPage && !helper::can_scroll()) {
-        return;
-    }
+    !is_busy()
+}
+
+/// `again`: this area on the screen with this name, at once.
+fn begin(mode: Mode, quick: bool, again: Option<(String, Rect)>) {
     set_starting(true);
     crate::ui::toast::hide();
     glib::spawn_future_local(async move {
         let shot = frozen::grab_screen().await;
         set_starting(false);
         match shot {
-            Ok(shot) => open_overlays(&shot, mode, quick),
+            Ok(shot) => {
+                open_overlays(&shot, mode, quick);
+                if let Some((screen, area)) = again {
+                    choosing::again(&screen, area);
+                }
+            }
             Err(GrabError::Cancelled) => {}
             Err(GrabError::Failed(e)) => {
                 eprintln!("capio: capture failed: {e}");
@@ -123,52 +149,13 @@ fn open_overlays(shot: &frozen::Shot, mode: Mode, quick: bool) {
     // The key window last, so it ends up in front with the keyboard.
     list.iter().enumerate().filter(|(i, _)| *i != key).for_each(|(_, o)| o.present(false));
     list[key].present(true);
+    list[key].read();
 }
 
 fn finished(index: usize, action: OverlayAction) {
-    let Some(o) = overlay(index).filter(|_| !STATE.with(|s| s.borrow().leaving)) else { return };
-    let scale = o.frozen.scale;
-    let image = (action == OverlayAction::Capture).then(|| o.export()).flatten();
-    let radius = if o.canvas.borrow().picked_window().is_some() { WINDOW_RADIUS } else { AREA_RADIUS };
-    let window = o.canvas.borrow().picked_window().filter(|_| prefs::get().window_shadow);
-    let origin = o.frozen.frame.origin();
-    let selection = o.canvas.borrow().selection.map(|s| s.offset(origin.x, origin.y));
-    let seen = selection.unwrap_or(o.frozen.frame);
-    let under = helper::window_at(seen.mid_x(), seen.mid_y());
-    if let (OverlayAction::Capture, Some(image)) = (action, image) {
-        let app = under.map(|(_, app)| app);
-        // The overlay goes once the picture hangs in its place, so the screen never blinks.
-        STATE.with(|s| s.borrow_mut().leaving = true);
-        flight::shoot(&image, seen, radius, close);
-        save(image, scale, window.is_some(), app);
-        return;
+    if let Some(o) = overlay(index).filter(|_| !STATE.with(|s| s.borrow().leaving)) {
+        taking::finish(o, action);
     }
-    close();
-    match action {
-        OverlayAction::Capture => crate::ui::toast::error("Could not save the screenshot", "The picture could not be made. Try again."),
-        OverlayAction::FullPage => {
-            let app = under.map(|(_, app)| app);
-            page::start(page::Request { monitor: o.frozen.monitor.clone(), frame: o.frozen.frame, area: seen, app }, |_| {});
-        }
-    }
-}
-
-/// Saves a screenshot; a clicked window gets the shadow (off the main thread, it blurs a large picture).
-fn save(image: image::RgbaImage, scale: f64, shadow: bool, app: Option<library::SourceApp>) {
-    if !shadow {
-        library::save_screenshot(image, scale, app);
-        return;
-    }
-    let work = library::saving();
-    glib::spawn_future_local(async move {
-        let _work = work;
-        let flat = prefs::get().image_format != "png";
-        let out = gio::spawn_blocking(move || with_shadow(image, scale, flat)).await;
-        match out {
-            Ok(out) => library::save_screenshot(out, scale, app),
-            Err(_) => eprintln!("capio: window shadow failed"),
-        }
-    });
 }
 
 /// The corners of a picture in the air: of an area, and of a window.
@@ -177,6 +164,13 @@ const WINDOW_RADIUS: f64 = 12.0;
 
 /// The roundest window corner Capio looks for, in points (GNOME has 12 to 15).
 const MAX_WINDOW_RADIUS: f64 = 24.0;
+
+/// A window with its shadow, made off the main thread: it blurs a large picture.
+async fn shadowed(window: image::RgbaImage, scale: f64) -> Result<image::RgbaImage, GrabError> {
+    let flat = prefs::get().image_format != "png";
+    let made = gio::spawn_blocking(move || with_shadow(window, scale, flat)).await;
+    made.map_err(|_| GrabError::Failed("The shadow of the window could not be made.".into()))
+}
 
 /// The window on a see through canvas with the soft shadow; on white for formats without transparency.
 fn with_shadow(window: image::RgbaImage, scale: f64, flat: bool) -> image::RgbaImage {
@@ -206,11 +200,7 @@ fn close_softly() {
 
 /// Window screenshot: the window under the mouse, at once. No window there takes the whole screen.
 pub fn capture_window() {
-    if record::is_recording() {
-        record::stop();
-        return;
-    }
-    if is_busy() {
+    if !can_start() {
         return;
     }
     set_starting(true);
@@ -243,17 +233,13 @@ async fn grab_window() -> Result<(), GrabError> {
     let area = window.map(|w| w.intersection(&all)).filter(|w| !w.is_empty()).unwrap_or(screen);
     let (px, scale) = shot.pixels_of(&area);
     let shadow = window.is_some() && prefs::get().window_shadow;
-    let flat = prefs::get().image_format != "png";
-    let image = gio::spawn_blocking(move || {
-        let crop = export::crop(&shot.image, &px)?;
-        Some(if shadow { with_shadow(crop, scale, flat) } else { crop })
-    })
-    .await
-    .ok()
-    .flatten()
-    .ok_or_else(|| GrabError::Failed("The screenshot had no picture of that window.".into()))?;
+    let crop = gio::spawn_blocking(move || export::crop(&shot.image, &px)).await.ok().flatten();
+    let image = crop.ok_or_else(|| GrabError::Failed("The screenshot had no picture of that window.".into()))?;
+    let turn = crate::clips::turn();
+    let (image, is_read) = taking::covered(image, scale).await?;
+    let image = if shadow { shadowed(image, scale).await? } else { image };
     flight::shoot(&image, area, if window.is_some() { WINDOW_RADIUS } else { 0.0 }, || {});
-    library::save_screenshot(image, scale, app);
+    library::save_and(image, scale, app, library::Save { card: true, is_read, turn }, |_, _| {});
     Ok(())
 }
 
@@ -262,7 +248,9 @@ async fn pick_with_ubuntu() -> Result<(), GrabError> {
     let path = frozen::portal_screenshot(true).await?;
     let image = frozen::load(path).await.map_err(GrabError::Failed)?;
     let scale = frozen::monitors().first().map_or(1.0, |(m, _)| m.scale()).max(1.0);
-    library::save_screenshot(image, scale, None);
+    let turn = crate::clips::turn();
+    let (image, is_read) = taking::covered(image, scale).await?;
+    library::save_and(image, scale, None, library::Save { card: true, is_read, turn }, |_, _| {});
     Ok(())
 }
 

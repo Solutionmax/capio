@@ -1,11 +1,12 @@
 //! Plays a video or a sound, as a GTK media stream that any picture can show. GTK has one of its own, but on Ubuntu 26.04
 //! (GTK 4.22 with GStreamer 1.28) that one leaves four threads and four open files behind for every video, until Capio is
 //! out of them, and it can crash when it goes away.
+use crate::core::geometry::Rect;
 use crate::ui::background;
 use gst::prelude::*;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
-use gtk::{gdk, gio, glib};
+use gtk::{gdk, gio, glib, graphene};
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,8 @@ mod imp {
         /// A seek is on its way; where to go after it.
         pub seeks: Cell<bool>,
         pub next: Cell<Option<i64>>,
+        /// The part of the picture that is in view, 0 to 1. None: all of it.
+        pub view: Cell<Option<Rect>>,
     }
 
     pub struct Playing {
@@ -98,9 +101,20 @@ mod imp {
         }
 
         fn snapshot(&self, snapshot: &gdk::Snapshot, width: f64, height: f64) {
-            if let Some(t) = self.picture.borrow().as_ref() {
+            let picture = self.picture.borrow();
+            let Some(t) = picture.as_ref() else { return };
+            let Some(view) = self.view.get() else {
                 t.snapshot(snapshot, width, height);
-            }
+                return;
+            };
+            let Some(snapshot) = snapshot.downcast_ref::<gtk::Snapshot>() else { return };
+            snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, width as f32, height as f32));
+            snapshot.save();
+            let (w, h) = (width / view.w, height / view.h);
+            snapshot.translate(&graphene::Point::new((-view.x * w) as f32, (-view.y * h) as f32));
+            t.snapshot(snapshot, w, h);
+            snapshot.restore();
+            snapshot.pop();
         }
     }
 
@@ -154,6 +168,14 @@ impl Player {
             Err(e) => me.set_error(e),
         }
         me
+    }
+
+    /// Shows this part of the picture, 0 to 1.
+    pub fn look_at(&self, view: Rect) {
+        let view = Some(view).filter(|v| *v != crate::core::zoom_path::WHOLE);
+        if self.imp().view.replace(view) != view {
+            self.invalidate_contents();
+        }
     }
 
     /// Stops and lets go of the file. The last picture stays.

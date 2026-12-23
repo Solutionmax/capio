@@ -3,14 +3,14 @@
 //! Without the top bar helper the window cannot be placed or kept on top; then a normal Ubuntu notification carries the
 //! same words.
 use super::card::{self, Card};
-use super::style;
+use super::{notify, style};
 use crate::capture::flight;
 use crate::core::geometry::Rect;
 use crate::core::history::{CaptureKind, CaptureRecord};
 use crate::ui::desk;
 use crate::{helper, prefs};
 use gtk::prelude::*;
-use gtk::{cairo, gdk, gio, glib};
+use gtk::{cairo, gdk, glib};
 use std::cell::RefCell;
 use std::time::Duration;
 use uuid::Uuid;
@@ -39,8 +39,10 @@ pub enum Phase {
     /// A trimmed video whose link still serves the old one: offers Delete Link.
     TrimmedLink(String, String),
     Info(String, String),
+    /// Text that was copied and the address in it. Has a card of its own (`text_card`), this is only for without the helper.
+    Grabbed(String, String, Option<String>),
     /// Something that takes a while (a GIF being made): a spinner until the next notice replaces it.
-    Working(String),
+    Working(String, String),
     Updated(String),
     Error(String, String),
 }
@@ -49,8 +51,10 @@ impl Phase {
     /// The title and the line under it.
     pub fn words(&self) -> (String, String) {
         match self {
-            Phase::Saved(t, d) | Phase::TrimmedLink(t, d) | Phase::Info(t, d) | Phase::Error(t, d) => (t.clone(), d.clone()),
-            Phase::Working(t) => (t.clone(), WORKING_DETAIL.into()),
+            Phase::Saved(t, d) | Phase::TrimmedLink(t, d) | Phase::Info(t, d) | Phase::Working(t, d) | Phase::Error(t, d) => {
+                (t.clone(), d.clone())
+            }
+            Phase::Grabbed(t, d, _) => (t.clone(), d.clone()),
             Phase::Updated(v) => {
                 (format!("Capio is updated to {v}"), "Your captures and settings are where you left them.".into())
             }
@@ -68,6 +72,10 @@ struct Showing {
     card: Option<Card>,
     /// The picture on the card, in global logical pixels.
     place: Rect,
+    /// The top left corner of the window there.
+    corner: (i32, i32),
+    /// Runs when it leaves.
+    gone: Option<Box<dyn FnOnce()>>,
 }
 
 #[derive(Default)]
@@ -78,9 +86,15 @@ struct State {
     /// Seconds to go before it leaves; None stays. Stands still while the pointer is on it.
     left: Option<f64>,
     hovering: bool,
+    /// What it says is being worked on.
+    busy: Option<String>,
     /// The picture is being dragged into another app, or its menu is open.
     dragging: bool,
     clock: Option<glib::SourceId>,
+    /// The words on the card with text are being changed.
+    typing: bool,
+    /// What comes when that is done; its record, picture and time are those above.
+    waiting: Option<Phase>,
     /// What has to be said once the card of a newer capture is gone.
     later: Option<(String, String)>,
     count: u32,
@@ -156,9 +170,29 @@ pub fn show_updated(version: &str) {
     notice(Phase::Updated(version.into()), Some(10.0));
 }
 
+/// As a notification of Ubuntu: for what has a card of its own when that cannot be shown.
+pub fn tell(phase: Phase) {
+    notify::notify(&phase, None);
+}
+
 /// Something that takes a while (a GIF being made); stays until the next notice.
 pub fn show_working(title: &str) {
-    notice(Phase::Working(title.into()), None);
+    show_busy(title, WORKING_DETAIL);
+}
+
+/// The same with something else to say about it.
+pub fn show_busy(title: &str, detail: &str) {
+    notice(Phase::Working(title.into(), detail.into()), None);
+}
+
+/// It is done, and there is nothing to say about it: the notice goes when it is still there.
+pub fn hide_busy(title: &str) {
+    let (is_there, waited) = with(|s| (s.busy.as_deref() == Some(title), s.waiting.is_some()));
+    if is_there && waited {
+        with(|s| (s.busy, s.waiting) = (None, None));
+    } else if is_there {
+        hide();
+    }
 }
 
 pub fn show_error(title: &str, detail: &str) {
@@ -199,12 +233,28 @@ pub fn set_dragging(on: bool) {
     with(|s| s.dragging = on);
 }
 
-pub fn hide() {
-    if let Some(app) = gio::Application::default() {
-        app.withdraw_notification(NOTIFICATION_ID);
+/// While the words of the card are being changed it stays, and what comes next waits. True when something did.
+pub fn set_typing(on: bool) -> bool {
+    let next = with(|s| {
+        (s.typing, s.dragging) = (on, on);
+        if on { None } else { s.waiting.take().map(|p| (p, s.record.clone(), s.picture.clone(), s.left)) }
+    });
+    next.map(|(phase, record, picture, stays)| present(phase, record.as_ref(), picture, stays)).is_some()
+}
+
+/// Someone is done with the card: it goes, or what waited comes in its place.
+pub fn done() {
+    if !set_typing(false) {
+        hide();
     }
+}
+
+pub fn hide() {
+    notify::withdraw();
     let Some(old) = with(|s| {
+        (s.typing, s.waiting) = (false, None);
         s.left = None;
+        s.busy = None;
         s.clock.take().map(glib::SourceId::remove);
         s.showing.take()
     }) else {
@@ -226,7 +276,10 @@ fn notice(phase: Phase, stays: Option<f64>) {
 }
 
 /// Back into the top bar, and gone.
-fn leave(old: Showing) {
+fn leave(mut old: Showing) {
+    if let Some(gone) = old.gone.take() {
+        gone();
+    }
     old.all.remove_css_class("shown");
     let window = old.window;
     glib::timeout_add_local_once(LEAVES, move || window.destroy());
@@ -238,11 +291,17 @@ fn present(phase: Phase, record: Option<&CaptureRecord>, picture: Option<gdk::Te
         s.record = record.cloned();
         s.picture = picture.clone();
         s.left = stays;
+        s.busy = if let Phase::Working(title, _) = &phase { Some(title.clone()) } else { None };
         same
     });
     if !helper::available() {
         flight::cancel();
-        notify(&phase);
+        notify::notify(&phase, record);
+        return;
+    }
+    if with(|s| s.typing) {
+        flight::cancel();
+        with(|s| s.waiting = Some(phase));
         return;
     }
     if let (true, Some(r)) = (same, record) {
@@ -251,10 +310,73 @@ fn present(phase: Phase, record: Option<&CaptureRecord>, picture: Option<gdk::Te
             return;
         }
     }
-    let Some(geo) = monitor_geometry() else { return };
     let card = record.map(|r| Card::new(&phase, r, picture.as_ref()));
     let content = card.as_ref().map_or_else(|| card::notice(&phase), |c| c.widget.clone());
-    let (all, size) = frame(&content);
+    let size = picture.as_ref().map_or((0, 0), |p| card::size_of(p.width().into(), p.height().into()));
+    put_up(&content, card, size, None);
+}
+
+/// Something of its own where the card goes, for so many seconds; `gone` runs when it leaves. Where it is, in global logical
+/// pixels; None when it cannot be shown.
+pub fn show_own(content: &gtk::Box, stays: f64, gone: impl FnOnce() + 'static) -> Option<Rect> {
+    flight::cancel();
+    if !helper::available() {
+        return None;
+    }
+    with(|s| {
+        (s.record, s.picture, s.busy) = (None, None, None);
+        s.left = Some(stays);
+    });
+    let place = put_up(content, None, size_of(content), Some(Box::new(gone)));
+    helper::captured();
+    place
+}
+
+/// Its window and where that is, as long as nothing else came in its place.
+fn window_of(content: &gtk::Box) -> Option<(gtk::Window, (i32, i32))> {
+    let is_it = |w: &&Showing| w.all.child().is_some_and(|c| c == *content);
+    with(|s| s.showing.as_ref().filter(is_it).map(|w| (w.window.clone(), w.corner)))
+}
+
+/// Another size: clicks next to it go on to what is under it.
+pub fn refit(content: &gtk::Box) {
+    if let Some((window, _)) = window_of(content) {
+        helper::set_reach(&window, reach(size_of(content)));
+    }
+}
+
+/// It stays at least this long from now.
+pub fn stay(content: &gtk::Box, seconds: f64) {
+    if window_of(content).is_some() {
+        with(|s| s.left = Some(s.left.unwrap_or(0.0).max(seconds)));
+    }
+}
+
+/// It had the keyboard for a moment. Off and on again, and GNOME gives that to the app in front.
+pub fn give_back_keyboard(content: &gtk::Box) {
+    let Some((window, (x, y))) = window_of(content) else { return };
+    if window.is_active() {
+        window.set_visible(false);
+        helper::present_at(&window, x, y, reach(size_of(content)), || {});
+    }
+}
+
+fn size_of(content: &gtk::Box) -> (i32, i32) {
+    // The room around it is a margin, and that counts along.
+    let room = if content.margin_start() > 0 { (2 * ROOM, TOP + ROOM) } else { (0, 0) };
+    let width = content.measure(gtk::Orientation::Horizontal, -1).1;
+    (width - room.0, content.measure(gtk::Orientation::Vertical, width).1 - room.1)
+}
+
+/// The card with its close button, not the room for the shadow.
+fn reach(size: (i32, i32)) -> cairo::RectangleInt {
+    cairo::RectangleInt::new(ROOM - OUT, TOP - OUT, size.0 + 2 * OUT, size.1 + 2 * OUT)
+}
+
+/// `size`: of the picture on it, for one that is on its way.
+fn put_up(content: &gtk::Box, card: Option<Card>, picture: (i32, i32), gone: Option<Box<dyn FnOnce()>>) -> Option<Rect> {
+    let geo = monitor_geometry()?;
+    let (all, size) = frame(content);
     let n = with(|s| {
         s.count += 1;
         s.count
@@ -262,24 +384,24 @@ fn present(phase: Phase, record: Option<&CaptureRecord>, picture: Option<gdk::Te
     let window = crate::record::windows::overlay_window(&format!("toast-{n}"));
     window.set_child(Some(&all));
     let at = (geo.x() + geo.width() - SIDE - size.0, geo.y() + TOP_BAR + GAP);
-    let (pw, ph) = picture.as_ref().map_or((0, 0), |p| card::size_of(p.width().into(), p.height().into()));
-    let place = Rect::new(at.0.into(), at.1.into(), pw.into(), ph.into());
-    let lands = card.is_some() && picture.is_some() && flight::land(&place, card::RADIUS, move || landed(n));
+    let place = Rect::new(at.0.into(), at.1.into(), picture.0.into(), picture.1.into());
+    let lands = card.is_some() && picture.0 > 0 && flight::land(&place, card::RADIUS, move || landed(n));
     if let Some(c) = card.as_ref().filter(|_| !lands) {
         c.widget.add_css_class("landed");
         helper::captured();
     }
+    let corner = (at.0 - ROOM, at.1 - TOP);
     // A new one pushes the old one away and comes in from the start.
     let old = with(|s| {
-        (s.hovering, s.dragging) = (false, false);
-        s.showing.replace(Showing { window: window.clone(), all: all.clone(), card, place })
+        (s.hovering, s.dragging, s.typing, s.waiting) = (false, false, false, None);
+        s.showing.replace(Showing { window: window.clone(), all: all.clone(), card, place, corner, gone })
     });
     if let Some(old) = old {
         leave(old);
     }
-    let reach = cairo::RectangleInt::new(ROOM - OUT, TOP - OUT, size.0 + 2 * OUT, size.1 + 2 * OUT);
-    helper::present_at(&window, at.0 - ROOM, at.1 - TOP, reach, move || all.add_css_class("shown"));
+    helper::present_at(&window, corner.0, corner.1, reach(size), move || all.add_css_class("shown"));
     run();
+    Some(place)
 }
 
 /// The picture arrived from where it was taken; until then its place on the card is empty.
@@ -296,8 +418,7 @@ fn landed(n: u32) {
 fn frame(content: &gtk::Box) -> (gtk::Overlay, (i32, i32)) {
     card::load();
     crate::record::windows::load_css(CSS);
-    let width = content.measure(gtk::Orientation::Horizontal, -1).1;
-    let height = content.measure(gtk::Orientation::Vertical, width).1;
+    let size = size_of(content);
     let all = gtk::Overlay::new();
     all.add_css_class("capio-toast");
     if !style::moves() {
@@ -311,7 +432,7 @@ fn frame(content: &gtk::Box) -> (gtk::Overlay, (i32, i32)) {
     close.update_property(&[gtk::accessible::Property::Label("Close")]);
     close.set_halign(gtk::Align::Start);
     close.set_valign(gtk::Align::Start);
-    close.connect_clicked(|_| hide());
+    close.connect_clicked(|_| done());
     content.set_margin_top(TOP);
     content.set_margin_bottom(ROOM);
     content.set_margin_start(ROOM);
@@ -331,7 +452,7 @@ fn frame(content: &gtk::Box) -> (gtk::Overlay, (i32, i32)) {
     motion.connect_enter(move |_, _, _| over(true));
     motion.connect_leave(move |_| over(false));
     all.add_controller(motion);
-    (all, (width, height))
+    (all, size)
 }
 
 /// Counts down, but not while the pointer is on the card or the picture is still in the air.
@@ -359,75 +480,6 @@ fn run() {
 /// The monitor with Capio's top bar button, else the first one Ubuntu lists (the primary).
 pub fn monitor_geometry() -> Option<gdk::Rectangle> {
     helper::panel_anchor().and_then(desk::at).or_else(|| desk::monitors().first().map(|(_, g)| *g))
-}
-
-// ---- Without the helper: an Ubuntu notification ----
-
-const NOTIFICATION_ID: &str = "capio-notice";
-
-/// Title, text and the same buttons, for the phases that end; the upload itself shows nothing.
-fn notify(phase: &Phase) {
-    let Some(app) = gio::Application::default() else { return };
-    let record = with(|s| s.record.clone());
-    let Some(n) = notification(phase, record.as_ref()) else { return };
-    ensure_actions(&app);
-    app.send_notification(Some(NOTIFICATION_ID), &n);
-}
-
-fn notification(phase: &Phase, record: Option<&CaptureRecord>) -> Option<gio::Notification> {
-    let id = record.map(|r| r.id.to_string()).unwrap_or_default();
-    if matches!(phase, Phase::Uploading(..)) {
-        return None;
-    }
-    let (title, body) = phase.words();
-    let n = gio::Notification::new(&title);
-    n.set_body(Some(&body));
-    n.set_icon(&gio::ThemedIcon::new("net.solutionmax.capio"));
-    match phase {
-        Phase::Link(link) => {
-            n.add_button_with_target_value("Open Link", "app.capio-notice-open", Some(&link.to_variant()));
-            n.add_button_with_target_value("Copy Again", "app.capio-notice-copy", Some(&link.to_variant()));
-            n.add_button_with_target_value("Delete Link", "app.capio-notice-unlink", Some(&id.to_variant()));
-        }
-        Phase::Saved(..) if record.is_some() => {
-            n.add_button_with_target_value("Copy Link", "app.capio-notice-link", Some(&id.to_variant()));
-            n.add_button_with_target_value("Show in Folder", "app.capio-notice-show", Some(&id.to_variant()));
-            n.add_button_with_target_value("Delete", "app.capio-notice-delete", Some(&id.to_variant()));
-        }
-        Phase::TrimmedLink(..) if record.is_some() => {
-            n.add_button_with_target_value("Delete Link", "app.capio-notice-unlink", Some(&id.to_variant()));
-        }
-        _ => {}
-    }
-    Some(n)
-}
-
-fn ensure_actions(app: &gio::Application) {
-    if app.lookup_action("capio-notice-open").is_some() {
-        return;
-    }
-    let Some(map) = app.dynamic_cast_ref::<gio::ActionMap>() else { return };
-    let add = |name: &str, run: fn(&str)| {
-        let a = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
-        a.connect_activate(move |_, v| {
-            if let Some(s) = v.and_then(|v| v.str()) {
-                run(s);
-            }
-        });
-        map.add_action(&a);
-    };
-    add("capio-notice-open", |link| crate::ui::desktop::open_uri(link));
-    add("capio-notice-copy", |link| crate::ui::clipboard::copy_text(link));
-    add("capio-notice-link", |id| with_record(id, crate::library::upload_from_card));
-    add("capio-notice-unlink", |id| with_record(id, crate::library::delete_upload));
-    add("capio-notice-show", |id| with_record(id, |r| crate::ui::desktop::show_in_folder(&crate::library::path(r))));
-    add("capio-notice-delete", |id| with_record(id, crate::library::delete));
-}
-
-fn with_record(id: &str, run: impl Fn(&CaptureRecord)) {
-    if let Some(r) = Uuid::parse_str(id).ok().and_then(crate::library::record) {
-        run(&r);
-    }
 }
 
 /// A short error notice (title plus one line), like the Mac's failure toast. Callable from any part.

@@ -73,6 +73,19 @@ pub struct Prefs {
     pub cam_mirror: bool,
     /// "Show the new capture": the card at the top right after a capture. Notices without a picture always show.
     pub show_card: bool,
+    /// 1.1, see `core::private_details`: "off", "offer", "hide"; "label", "plain".
+    pub private_details: String,
+    pub covers: String,
+    /// The background that was used last, see `core::background_layout`; empty: Capio's own first one.
+    pub background: String,
+    /// Copied text keeps its lines.
+    pub keep_lines: bool,
+    /// For the same area again.
+    pub last_areas: crate::core::same_area::LastAreas,
+    /// Videos go closer to where you click.
+    pub auto_zoom: bool,
+    /// `KeysChoice`: "off", "shortcuts".
+    pub show_keys: String,
 }
 
 impl Default for Prefs {
@@ -118,6 +131,13 @@ impl Default for Prefs {
             cam_size: 0.0,
             cam_mirror: true,
             show_card: true,
+            private_details: "offer".into(),
+            covers: "label".into(),
+            background: String::new(),
+            keep_lines: true,
+            last_areas: Default::default(),
+            auto_zoom: false,
+            show_keys: "off".into(),
         }
     }
 }
@@ -230,7 +250,7 @@ pub fn clips_dir() -> PathBuf {
     data_dir().join("clipboard")
 }
 
-pub const DEFAULT_SHORTCUTS: [(&str, &str); 7] = [
+pub const DEFAULT_SHORTCUTS: [(&str, &str); 10] = [
     ("window", "<Alt><Super>1"),
     ("area", "<Alt><Super>2"),
     ("quick", "<Alt><Super>3"),
@@ -238,6 +258,10 @@ pub const DEFAULT_SHORTCUTS: [(&str, &str); 7] = [
     ("gif", "<Alt><Super>5"),
     ("clipboard", "<Alt><Super>v"),
     ("full-page", "<Alt><Super>6"),
+    ("text", "<Alt><Super>7"),
+    // 8 on the Mac; in GNOME that is the magnifier.
+    ("again", "<Alt><Super>0"),
+    ("guide", "<Alt><Super>9"),
 ];
 
 /// The colour of every drawing tool.
@@ -355,11 +379,12 @@ mod tests {
         assert_eq!(p.countdown, 3);
         assert_eq!(p.image_format, "png");
         assert!(p.show_card && p.cam_mirror, "what 1.0 added starts at its default after an update");
+        assert!(p.keep_lines && p.private_details == "offer" && p.show_keys == "off", "and what 1.1 added too");
     }
 
     #[test]
     fn default_shortcuts_mirror_the_mac() {
-        assert_eq!(DEFAULT_SHORTCUTS.len(), 7);
+        assert_eq!(DEFAULT_SHORTCUTS.len(), crate::core::shortcuts::ShortcutAction::COUNT);
         assert!(DEFAULT_SHORTCUTS.iter().all(|(_, k)| k.starts_with("<Alt><Super>")));
     }
 }

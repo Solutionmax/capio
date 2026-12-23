@@ -2,6 +2,7 @@
 //! where it was made, over a dark screen: keep a part of it, all of it, or nothing.
 use super::film::{Film, Wish};
 use super::trimmer;
+use super::zoom::VideoZoom;
 use crate::capture::flight;
 use crate::core::geometry::Rect;
 use crate::core::place::bar;
@@ -56,14 +57,15 @@ thread_local! {
     static CURRENT: RefCell<Option<Rc<Stage>>> = const { RefCell::new(None) };
 }
 
-/// `area`: what was recorded, from the monitor's top left. `done` always comes, once.
-pub fn show(video: &Path, duration: f64, monitor: &gdk::Monitor, area: Rect, done: impl FnOnce(Kept) + 'static) {
+/// `area`: what was recorded, from the monitor's top left. `zoom`: the way to the clicks, when there were any. `done` always
+/// comes, once.
+pub fn show(video: &Path, duration: f64, monitor: &gdk::Monitor, area: Rect, zoom: Option<Rc<VideoZoom>>, done: impl FnOnce(Kept) + 'static) {
     keep_all(); // one at a time: an older one keeps what it has
     super::windows::load_css(CSS);
     let (g, screen) = (crate::ui::desk::frame(monitor), Rect::new(0.0, 0.0, monitor.geometry().width().into(), monitor.geometry().height().into()));
     // On a small screen the strip gives way, the buttons do not.
     let width = 430f64.min(screen.w * 0.42).round();
-    let film = Film::new(video, duration, width, |wish| {
+    let film = Film::new(video, duration, width, zoom, |wish| {
         if let Some(s) = CURRENT.with(|c| c.borrow().clone()) {
             s.finish(match wish {
                 Wish::Save => s.film.kept().map_or(Kept::All, Kept::Part),

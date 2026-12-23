@@ -3,26 +3,31 @@
 //! capture in `choosing`; this file wires GTK to both.
 use super::bar::{Bar, OnPress};
 use super::canvas::{Canvas, Down, Key, Outcome};
-use super::canvas_drawing::{self, Scene, text_size};
+use super::canvas_drawing::{self, Scene};
 use super::countdown::{self, Count};
 use super::draw_model::{DrawEvent, DrawModel};
 use super::frozen::Frozen;
-use super::{Mode, choosing, colour_panel, glass, render, style};
-use crate::core::annotation::{self, Rgba, Tool};
+use super::hide_pill::HidePill;
+use super::reading::Reader;
+use super::{Mode, choosing, colour_panel, glass, style, taking};
+use crate::core::annotation::Tool;
 use crate::core::geometry::{Point, Rect, SelectionMath};
 use crate::core::look::dim_alpha;
+use crate::core::private_details::{CoverChoice, PrivateChoice};
 use crate::helper;
 use crate::record::bubble::Bubble;
 use crate::ui::style::moves;
 use gtk::prelude::*;
-use gtk::{cairo, gdk, glib, pango};
+use gtk::{cairo, gdk, glib, gsk};
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 /// How often the window under the mouse is asked for while choosing (a D-Bus call each time).
 const HOVER_EVERY: Duration = Duration::from_millis(40);
-const PLACEHOLDER: &str = "Type, then Return";
+
+#[path = "overlay_text.rs"]
+mod text;
 
 pub struct Overlay {
     pub index: usize,
@@ -43,6 +48,15 @@ pub struct Overlay {
     asks: Cell<bool>,
     runs: Cell<bool>,
     cursor: Cell<&'static str>,
+    me: Weak<Overlay>,
+    /// What stands on the picture (`read_step`): who reads it, the pill about what is private, when Hide at once covers it,
+    /// and the words for Text.
+    pub(super) reader: Rc<Reader>,
+    pub(super) pill: Rc<HidePill>,
+    pub(super) soon: Cell<Option<glib::SourceId>>,
+    pub(super) words: RefCell<Option<gsk::RenderNode>>,
+    /// It is gone from the screen, but its picture is still read: the covers have to be in what is saved.
+    pub(super) is_kept: Cell<bool>,
 }
 
 impl Overlay {
@@ -52,17 +66,25 @@ impl Overlay {
         let mut canvas = Canvas::new(bounds, frozen.image.clone(), frozen.scale, crate::prefs::inks());
         canvas.mode = mode;
         canvas.quick = quick;
+        canvas.hide.style = CoverChoice::from_stored(&crate::prefs::get().covers);
+        canvas.hide.is_auto = taking::choice() == PrivateChoice::Hide;
+        let root = gtk::Overlay::new();
         let overlay = Rc::new_cyclic(|me: &Weak<Overlay>| {
-            let me = me.clone();
+            let (at, asks) = (me.clone(), me.clone());
             let model = DrawModel::new(move |model, event| {
-                if let Some(o) = me.upgrade() {
+                if let Some(o) = at.upgrade() {
                     o.drawn(model, event);
+                }
+            });
+            let pill = HidePill::new(&root, move |ask| {
+                if let Some(o) = asks.upgrade() {
+                    o.asked(ask);
                 }
             });
             Overlay {
                 index,
                 window: super::app_window(gtk::Window::builder().decorated(false).build()),
-                root: gtk::Overlay::new(),
+                root,
                 picture: picture(&frozen),
                 scene: Scene::new(),
                 bar: Bar::new(mode, Some(&model), on_press),
@@ -76,6 +98,12 @@ impl Overlay {
                 asks: Cell::new(false),
                 runs: Cell::new(false),
                 cursor: Cell::new("crosshair"),
+                me: me.clone(),
+                reader: Rc::default(),
+                pill,
+                soon: Cell::new(None),
+                words: RefCell::new(None),
+                is_kept: Cell::new(false),
             }
         });
         overlay.build();
@@ -92,8 +120,10 @@ impl Overlay {
         // It has the keyboard, or GTK would give that to the first button of the bar.
         self.scene.set_focusable(true);
         self.scene.update_property(&[gtk::accessible::Property::Label("Drag to select an area, click to take a window")]);
-        self.root.add_overlay(&self.scene);
+        self.scene.insert_before(&self.root, Some(&self.pill.widget));
+        // Above the bar: the menu of the pill can come over it.
         self.root.add_overlay(&self.bar.widget);
+        self.bar.widget.insert_before(&self.root, Some(&self.pill.widget));
         if let Some(dot) = self.bar.dot() {
             colour_panel::attach(&self.root, &self.model, dot);
         }
@@ -106,6 +136,9 @@ impl Overlay {
         let me = Rc::downgrade(self);
         self.root.connect_get_child_position(move |_, child| {
             let o = me.upgrade()?;
+            if o.pill.widget.upcast_ref::<gtk::Widget>() == child {
+                return o.pill.place();
+            }
             let (entry, at) = o.text.borrow().clone()?;
             if entry.upcast_ref::<gtk::Widget>() != child {
                 return None;
@@ -163,8 +196,13 @@ impl Overlay {
         helper::focus(&self.window);
     }
 
+    pub(super) fn weak(&self) -> Weak<Overlay> {
+        self.me.clone()
+    }
+
     /// Off screen at once, gone after the event that closed it has been handled.
     pub fn close(&self) {
+        self.stop_reading();
         self.window.set_visible(false);
         let w = self.window.clone();
         glib::idle_add_local_once(move || w.destroy());
@@ -177,6 +215,8 @@ impl Overlay {
             return;
         }
         self.bar.hide();
+        self.pill.hide();
+        self.stop_reading();
         self.model.show_colours(false);
         self.set_reach(Some(&[]));
         let w = self.window.clone();
@@ -262,6 +302,10 @@ impl Overlay {
             let c = self.canvas.borrow();
             c.selection.is_some() && c.shows_marks() && !c.locked && !c.counting
         };
+        if draws && self.canvas.borrow_mut().hide_key(key) {
+            self.changed();
+            return glib::Propagation::Stop;
+        }
         if draws && self.model.key(key, shift) {
             return glib::Propagation::Stop;
         }
@@ -307,6 +351,9 @@ impl Overlay {
     fn moved(self: &Rc<Self>, p: Point) {
         self.mouse.set(p);
         self.update_cursor(p);
+        if self.canvas.borrow().mode == Mode::Text {
+            self.read(); // the pointer came from another screen
+        }
         if !self.canvas.borrow().wants_hover() || self.asks.replace(true) {
             return;
         }
@@ -323,7 +370,21 @@ impl Overlay {
         });
     }
 
+    /// The words are there, or something else is made of what is under the pointer. Not when that is on another screen.
+    pub(super) fn look_again(&self) {
+        if self.canvas.borrow().hover.is_some() {
+            self.look_under();
+        }
+    }
+
     fn look_under(&self) {
+        let block = self.canvas.borrow_mut().hover_block(self.mouse.get());
+        if let Some(is_new) = block {
+            if is_new {
+                self.redraw();
+            }
+            return;
+        }
         let under = self.window_at(self.mouse.get());
         if self.canvas.borrow_mut().hover(under) {
             self.redraw();
@@ -352,7 +413,7 @@ impl Overlay {
         match out {
             Outcome::Ignored => return glib::Propagation::Proceed,
             Outcome::Layout => self.changed(),
-            Outcome::Go | Outcome::Back | Outcome::Kind(_) => {
+            Outcome::Go | Outcome::Back | Outcome::Kind(_) | Outcome::Timer => {
                 self.commit_text();
                 self.redraw();
                 choosing::act(self.index, out);
@@ -372,13 +433,13 @@ impl Overlay {
             DrawEvent::Color(Tool::Text, c) if self.text.borrow().is_some() => {
                 self.canvas.borrow_mut().inks = model.inks();
                 if let Some((entry, _)) = self.text.borrow().as_ref() {
-                    dress(entry, c);
+                    text::dress(entry, c);
                 }
             }
             DrawEvent::Color(tool, c) => self.canvas.borrow_mut().recolor(tool, c, model.inks()),
             DrawEvent::Undo => {
                 self.canvas.borrow_mut().undo_last();
-                self.tell_undo();
+                self.changed();
             }
         }
         self.redraw();
@@ -389,28 +450,20 @@ impl Overlay {
     /// Draws again, and lets the edge go on to where it has to be.
     pub fn redraw(&self) {
         self.scene.queue_draw();
-        if self.canvas.borrow().shown.is_at_rest() || self.runs.replace(true) {
+        if self.canvas.borrow().is_at_rest() || self.runs.replace(true) {
             return;
         }
-        let Some(me) = super::overlay(self.index) else {
-            self.runs.set(false);
-            return;
-        };
-        let me = Rc::downgrade(&me);
+        let me = self.weak();
         glass::animate(&self.scene, move |dt| {
             let Some(o) = me.upgrade() else { return true };
-            let rests = {
-                let mut c = o.canvas.borrow_mut();
-                c.shown = c.shown.stepped(dt);
-                c.shown.is_at_rest()
-            };
+            let rests = o.canvas.borrow_mut().step(dt);
             o.runs.set(!rests);
             o.scene.queue_draw();
             rests
         });
     }
 
-    fn changed(&self) {
+    pub(super) fn changed(&self) {
         self.tell_undo();
         self.redraw();
         choosing::changed(self.index);
@@ -427,8 +480,28 @@ impl Overlay {
         self.canvas.borrow_mut().clear_selection();
         self.model.show_colours(false);
         self.bar.hide();
+        self.follow();
         self.tell_undo();
         self.redraw();
+    }
+
+    /// The same area as last time.
+    pub fn snap(&self, area: Rect) {
+        self.canvas.borrow_mut().snap(area);
+        self.redraw();
+    }
+
+    /// Another picture of the same screen, taken just now.
+    pub fn refreeze(&self, fresh: &Frozen) {
+        self.reader.reset();
+        self.canvas.borrow_mut().refreeze(fresh.image.clone(), fresh.scale);
+    }
+
+    /// See through, for a picture of what is behind it. It stays where it is: a menu that is open would close. With this
+    /// name the helper keeps it out of the picture too: a slow screen may not have drawn it without the count yet.
+    pub fn vanish(&self, on: bool) {
+        helper::tag(&self.window, &if on { format!("overlay-flight-{}", self.index) } else { format!("overlay-{}", self.index) });
+        self.root.set_opacity(if on { 0.0 } else { 1.0 });
     }
 
     pub fn set_mode(&self, mode: Mode) {
@@ -437,7 +510,7 @@ impl Overlay {
         self.model.show_colours(false);
         self.model.pick(None);
         self.bar.set_mode(mode);
-        self.redraw();
+        self.words_came();
     }
 
     /// Live: the frozen picture goes, so the dim lies over the real screen (a recording shows what is there now).
@@ -479,7 +552,11 @@ impl Overlay {
 
     pub fn set_countdown(&self, count: Option<Count>) {
         self.count.set(count);
+        let is_new = self.canvas.borrow().counting != count.is_some();
         self.canvas.borrow_mut().counting = count.is_some();
+        if is_new {
+            self.follow();
+        }
         self.redraw();
     }
 
@@ -489,96 +566,12 @@ impl Overlay {
         self.canvas.borrow().export()
     }
 
-    // MARK: text
-
-    fn begin_text(&self, at: Point) {
-        let (_, high) = text_size("Hg", annotation::TEXT_SIZE, pango::Weight::Bold);
-        let entry = gtk::Entry::new();
-        entry.add_css_class("capio-text");
-        entry.set_has_frame(false);
-        entry.set_placeholder_text(Some(PLACEHOLDER));
-        *self.text.borrow_mut() = Some((entry.clone(), Point::new(at.x, at.y - high / 2.0)));
-        self.fit_text();
-        self.root.add_overlay(&entry);
-        let index = self.index;
-        entry.connect_activate(move |_| {
-            if let Some(o) = super::overlay(index) {
-                o.commit_text();
-            }
-        });
-        entry.connect_changed(move |_| {
-            if let Some(o) = super::overlay(index) {
-                o.fit_text();
-            }
-        });
-        let keys = gtk::EventControllerKey::new();
-        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-        keys.connect_key_pressed(move |_, keyval, _, _| {
-            if keyval != gdk::Key::Escape {
-                return glib::Propagation::Proceed;
-            }
-            // Esc while typing drops the text and goes back to the canvas.
-            if let Some(o) = super::overlay(index) {
-                o.drop_text();
-            }
-            glib::Propagation::Stop
-        });
-        entry.add_controller(keys);
-        entry.grab_focus();
-        self.redraw();
-    }
-
-    /// The tag the words that are being typed will have.
-    fn typing_tag(&self) -> Option<Rect> {
-        let (entry, at) = self.text.borrow().clone()?;
-        let words = entry.text();
-        let words = if words.is_empty() { PLACEHOLDER } else { words.as_str() };
-        Some(render::tag_rect(at, text_size(words, annotation::TEXT_SIZE, pango::Weight::Bold)))
-    }
-
-    fn fit_text(&self) {
-        let (Some(tag), Some((entry, _))) = (self.typing_tag(), self.text.borrow().clone()) else { return };
-        dress(&entry, self.canvas.borrow().inks.get(Tool::Text));
-        entry.set_size_request((tag.w - 2.0 * annotation::TAG_PADDING + 8.0).ceil() as i32, 28);
-        self.redraw();
-    }
-
-    fn commit_text(&self) {
-        let Some((entry, anchor)) = self.text.borrow_mut().take() else { return };
-        self.canvas.borrow_mut().commit_text(anchor, &entry.text());
-        self.end_text(&entry);
-    }
-
-    fn drop_text(&self) {
-        let Some((entry, _)) = self.text.borrow_mut().take() else { return };
-        self.end_text(&entry);
-    }
-
-    fn end_text(&self, entry: &gtk::Entry) {
-        self.scene.grab_focus();
-        self.root.remove_overlay(entry);
-        self.tell_undo();
-        self.redraw();
-    }
-
     fn draw(&self, s: &gtk::Snapshot) {
         let c = self.canvas.borrow();
-        canvas_drawing::draw(s, &c, dim_alpha(&crate::prefs::get().dim), self.typing_tag());
+        canvas_drawing::draw(s, &c, dim_alpha(&crate::prefs::get().dim), self.typing_tag(), self.words.borrow().as_ref());
         if let Some((now, area)) = self.count.get().zip(c.selection) {
             countdown::draw(s, &area, c.shown.corner(), &c.bounds, now, moves());
         }
-    }
-}
-
-/// The words in their colour. The hint keeps its own, light on the dark tag of a pale one.
-fn dress(entry: &gtk::Entry, color: Rgba) {
-    let hint = pango::AttrList::new();
-    hint.insert(pango::AttrFontDesc::new(&style::font(annotation::TEXT_SIZE, pango::Weight::Bold)));
-    entry.set_attributes(&if entry.text().is_empty() { hint } else { style::entry_attributes(annotation::TEXT_SIZE, color) });
-    if color.is_pale() {
-        entry.add_css_class("pale");
-    } else {
-        entry.remove_css_class("pale");
     }
 }
 

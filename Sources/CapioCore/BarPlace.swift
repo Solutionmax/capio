@@ -57,4 +57,16 @@ public enum BarPlace {
         let beside = right + size.width <= bounds.maxX - 8 ? right : max(left, bounds.minX + 8)
         return (CGPoint(x: beside, y: min(max(s.minY, bounds.minY + 6), bounds.maxY - size.height - 6)), false)
     }
+
+    /// The pill about private details: at the other corner of the selection, on the line of the tag. Never over the tag.
+    public static func pill(size: CGSize, selection s: CGRect, tag: CGRect, in bounds: CGRect) -> CGPoint {
+        // Outside, next to the tag, or under it when the selection is too narrow for the two.
+        let isInside = tag.minY >= s.minY && tag.minX >= s.minX && tag.maxX <= s.maxX
+        let y = tag.midY - size.height / 2, right = s.maxX - (isInside ? 14 : 0) - size.width
+        let isFree = right >= tag.maxX + 10 || !isInside
+        guard isFree else { return CGPoint(x: max(right, bounds.minX + 10), y: tag.maxY + 8) }
+        let x = max(right, tag.maxX + 10), last = bounds.maxX - size.width - 10
+        // Against the side of the screen the tag has the last word: then the pill is on its left.
+        return CGPoint(x: x <= last ? x : last >= tag.maxX + 10 ? last : max(tag.minX - 10 - size.width, bounds.minX + 10), y: y)
+    }
 }

@@ -5,6 +5,8 @@ use crate::capture::glass::{Glyph as Sign, Look as Pose, Moved, animate};
 use crate::capture::{icons, tools};
 use crate::core::history::{CaptureKind, naming};
 use crate::core::spring::Spring;
+use crate::ui::background_panel::Background;
+use crate::ui::guide::parts;
 use crate::ui::paint::{Glyph, Painted};
 use crate::ui::pane_parts::{round, say, tick};
 use crate::ui::style;
@@ -24,9 +26,12 @@ const CSS: &str = "
 /// The picture has left its card by then.
 const AFTER: Duration = Duration::from_millis(120);
 const TRACK: f64 = 300.0;
+/// Between the panel of the background and the buttons.
+pub const PANEL_GAP: i32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Do {
+    Background,
     Copy,
     Trim,
     Delete,
@@ -46,6 +51,8 @@ pub struct Pods {
     pub dot: Option<gtk::Button>,
     buttons: gtk::Box,
     question: gtk::Box,
+    ask: gtk::Label,
+    background: Option<gtk::Button>,
     copy: gtk::Button,
     go: gtk::Button,
     word: gtk::Label,
@@ -55,17 +62,26 @@ pub struct Pods {
 
 impl Pods {
     /// `model` for a picture, that can be drawn on.
-    pub fn new(kind: CaptureKind, model: Option<&Rc<DrawModel>>, on: OnDo) -> Rc<Pods> {
+    pub fn new(kind: CaptureKind, model: Option<(&Rc<DrawModel>, &Rc<Background>)>, on: OnDo) -> Rc<Pods> {
         thread_local! { static LOADED: Cell<bool> = const { Cell::new(false) }; }
         if !LOADED.with(|l| l.replace(true)) {
             style::add(CSS);
         }
         let (all, buttons) = (gtk::Box::new(gtk::Orientation::Horizontal, 0), gtk::Box::new(gtk::Orientation::Horizontal, 8));
-        let tools = model.map(tools::pod);
+        all.set_halign(gtk::Align::Center);
+        let tools = model.map(|(m, _)| tools::pod(m));
         tools.iter().for_each(|t| buttons.append(&t.widget));
         let player = (kind == CaptureKind::Screencast).then(|| Player::new(&on));
         player.iter().for_each(|p| buttons.append(&p.root));
         let (acts, copy) = (pod(), act(Glyph::Copy, "Copy  Ctrl C", Do::Copy, &on));
+        let background = model.map(|_| {
+            let b = gtk::Button::builder().child(&parts::FRAME.image(20)).focus_on_click(false).build();
+            b.add_css_class("capio-btn");
+            say(&b, "Background  G");
+            wire(&b, Do::Background, &on);
+            acts.append(&b);
+            b
+        });
         acts.append(&copy);
         if kind == CaptureKind::Screencast {
             acts.append(&act(Glyph::Scissors, "Trim", Do::Trim, &on));
@@ -74,12 +90,18 @@ impl Pods {
         buttons.append(&acts);
         let (go, word) = big("Done", Do::Done, &on);
         buttons.append(&go);
-        let question = question(&on);
+        let (question, ask) = question(&on);
         question.set_visible(false);
         all.append(&buttons);
         all.append(&question);
-        let root = Moved::new(&all);
-        let pods = Pods { root, dot: tools.map(|t| t.dot), buttons, question, copy, go, word, player, come: Cell::new(Spring::new(0.0)) };
+        let column = gtk::Box::new(gtk::Orientation::Vertical, PANEL_GAP);
+        if let Some((_, background)) = model {
+            background.panel.set_halign(gtk::Align::Center);
+            column.append(&background.panel);
+        }
+        column.append(&all);
+        let root = Moved::new(&column);
+        let pods = Pods { root, dot: tools.map(|t| t.dot), buttons, question, ask, background, copy, go, word, player, come: Cell::new(Spring::new(0.0)) };
         pods.pose();
         pods.set_marks(false);
         Rc::new(pods)
@@ -130,13 +152,19 @@ impl Pods {
         self.go.update_property(&[gtk::accessible::Property::Label(if on { tip } else { "Close" })]);
     }
 
+    /// The panel of the background is open.
+    pub fn set_background(&self, on: bool) {
+        self.background.iter().for_each(|b| if on { b.add_css_class("soft-on") } else { b.remove_css_class("soft-on") });
+    }
+
     /// "Discard your drawings?" instead of the buttons.
-    pub fn set_asks(&self, on: bool) {
+    pub fn set_asks(&self, on: bool, what: &str) {
         self.buttons.set_visible(!on);
         self.question.set_visible(on);
         if on {
-            let text = "Discard your drawings? Press Return to keep editing, or Control D to discard them.";
-            self.root.announce(text, gtk::AccessibleAnnouncementPriority::High);
+            self.ask.set_text(&format!("Discard {what}?"));
+            let text = format!("Discard {what}? Press Return to keep editing, or Control D to discard.");
+            self.root.announce(&text, gtk::AccessibleAnnouncementPriority::High);
         }
     }
 
@@ -184,9 +212,9 @@ fn big(text: &str, what: Do, on: &OnDo) -> (gtk::Button, gtk::Label) {
     (b, word)
 }
 
-fn question(on: &OnDo) -> gtk::Box {
+fn question(on: &OnDo) -> (gtk::Box, gtk::Label) {
     let (row, ask) = (gtk::Box::new(gtk::Orientation::Horizontal, 8), pod());
-    let words = gtk::Label::new(Some("Discard your drawings?"));
+    let words = gtk::Label::new(None);
     words.add_css_class("look-ask");
     ask.append(&words);
     let discard = gtk::Button::builder().label("Discard").focus_on_click(false).build();
@@ -199,7 +227,7 @@ fn question(on: &OnDo) -> gtk::Box {
     let (keep, _) = big("Keep editing", Do::Keep, on);
     say(&keep, "Keep editing  Esc");
     row.append(&keep);
-    row
+    (row, words)
 }
 
 /// Play, where it is, and the time.

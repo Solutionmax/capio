@@ -19,6 +19,7 @@ pub enum Icon {
     Gif,
     Mic,
     Speaker,
+    Keys,
     Person,
     Timer,
     Pause,
@@ -34,6 +35,12 @@ pub enum Icon {
     More,
     Mirror,
     Return,
+    /// Text on the screen: lines between the corners of a frame.
+    Words,
+    Eye,
+    Lines,
+    OneLine,
+    Globe,
 }
 
 /// What of a glyph is not the usual line.
@@ -69,6 +76,7 @@ fn parts(icon: Icon) -> &'static [(&'static str, Paint)] {
         Icon::Gif => &[(BADGE, Soft), (BADGE, Line), ("M8 8.7a1.7 1.7 0 1 0 0 2.6V10H6.9M10.3 8.2v3.6M12.5 11.8V8.2h2.2M12.5 10.2h1.7", Wide(1.3))],
         Icon::Mic => &[(CAPSULE, Soft), (CAPSULE, Line), ("M4.6 9.6a5.4 5.4 0 0 0 10.8 0M10 15v2.5", Line)],
         Icon::Speaker => &[(HORN, Soft), (HORN, Line), ("M12.7 7.6a3.4 3.4 0 0 1 0 4.8M14.9 5.5a6.4 6.4 0 0 1 0 9", Line)],
+        Icon::Keys => &[(KEYS, Soft), (KEYS, Line), ("M5.7 8.6h.1M8.6 8.6h.1M11.4 8.6h.1M14.2 8.6h.1M7.4 12.2h5.2", Wide(1.7))],
         Icon::Person => &[
             (DISC, Soft),
             ("M7.5 8.4a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M5.2 15.2c.8-2.3 2.5-3.5 4.8-3.5s4 1.2 4.8 3.5", Line),
@@ -87,6 +95,11 @@ fn parts(icon: Icon) -> &'static [(&'static str, Paint)] {
         Icon::Less => &[("M5 10h10", Wide(2.0))],
         Icon::More => &[("M5 10h10M10 5v10", Wide(2.0))],
         Icon::Mirror => &[("M8 5.5v10H3z", Soft), ("M8 5.5v10H3zM12 5.5v10h5zM10 3v14.5", Line)],
+        Icon::Words => &[("M3 6.2V4.6A1.6 1.6 0 0 1 4.6 3h1.6M13.8 3h1.6A1.6 1.6 0 0 1 17 4.6v1.6M17 13.8v1.6a1.6 1.6 0 0 1-1.6 1.6h-1.6M6.2 17H4.6A1.6 1.6 0 0 1 3 15.4v-1.6M6.5 7.4h7M6.5 10h7M6.5 12.6h4", Line)],
+        Icon::Eye => &[(LID, Soft), (LID, Line), ("M7.6 10a2.4 2.4 0 1 0 4.8 0a2.4 2.4 0 1 0-4.8 0", Line)],
+        Icon::Lines => &[("M4 5.5h12M4 10h8.5M4 14.5h11", Wide(1.8))],
+        Icon::OneLine => &[("M4 10h12", Wide(1.8))],
+        Icon::Globe => &[(DISC, Soft), (DISC, Line), ("M2.9 10h14.2M10 2.8c2.3 2 3.3 4.4 3.3 7.2s-1 5.2-3.3 7.2c-2.3-2-3.3-4.4-3.3-7.2s1-5.2 3.3-7.2", Wide(1.3))],
         Icon::Return => &[("M16 4.5v4.5a2.5 2.5 0 0 1-2.5 2.5H4.5M8 8l-3.5 3.5L8 15", Wide(1.8))],
     }
 }
@@ -102,6 +115,8 @@ const FILM: &str = "M5.2 4.8h4.8a3 3 0 0 1 3 3v4.4a3 3 0 0 1-3 3H5.2a3 3 0 0 1-3
 const BADGE: &str = "M5.4 4.3h9.2a3.2 3.2 0 0 1 3.2 3.2v5a3.2 3.2 0 0 1-3.2 3.2H5.4a3.2 3.2 0 0 1-3.2-3.2v-5a3.2 3.2 0 0 1 3.2-3.2z";
 const CAPSULE: &str = "M7.2 5.3a2.8 2.8 0 0 1 5.6 0v3.8a2.8 2.8 0 0 1-5.6 0z";
 const HORN: &str = "M3.2 8v4H6L10 15.2V4.8L6 8z";
+const KEYS: &str = "M4.6 5h10.8a2.4 2.4 0 0 1 2.4 2.4v5.2a2.4 2.4 0 0 1-2.4 2.4H4.6a2.4 2.4 0 0 1-2.4-2.4V7.4A2.4 2.4 0 0 1 4.6 5z";
+const LID: &str = "M2.2 10C4 6.7 6.7 5 10 5s6 1.7 7.8 5c-1.8 3.3-4.5 5-7.8 5s-6-1.7-7.8-5z";
 const CLOCK: &str = "M3.7 11a6.3 6.3 0 1 0 12.6 0a6.3 6.3 0 1 0-12.6 0z";
 const ROUND: &str = "M4 10a6 6 0 1 0 12 0a6 6 0 1 0-12 0z";
 const WIDE: &str = "M6.2 5h7.6a3.2 3.2 0 0 1 3.2 3.2v3.6a3.2 3.2 0 0 1-3.2 3.2H6.2a3.2 3.2 0 0 1-3.2-3.2V8.2a3.2 3.2 0 0 1 3.2-3.2z";
@@ -351,9 +366,9 @@ mod tests {
         let cr = cairo::Context::new(&surface).expect("context");
         let icons = [
             Icon::Arrow, Icon::Rectangle, Icon::Pen, Icon::Text, Icon::Highlight, Icon::Number, Icon::Obfuscate, Icon::Undo,
-            Icon::Camera, Icon::Page, Icon::Video, Icon::Gif, Icon::Mic, Icon::Speaker, Icon::Person, Icon::Timer, Icon::Pause,
+            Icon::Camera, Icon::Page, Icon::Video, Icon::Gif, Icon::Mic, Icon::Speaker, Icon::Keys, Icon::Person, Icon::Timer, Icon::Pause,
             Icon::Play, Icon::Trash, Icon::Chevron, Icon::Close, Icon::Check, Icon::Circle, Icon::Soft, Icon::Tall,
-            Icon::Less, Icon::More, Icon::Mirror, Icon::Return,
+            Icon::Less, Icon::More, Icon::Mirror, Icon::Return, Icon::Words, Icon::Eye, Icon::Lines, Icon::OneLine, Icon::Globe,
         ];
         for icon in icons {
             draw(&cr, icon, 0.0, 0.0, 24.0, Rgba::gray(0.0, 1.0));

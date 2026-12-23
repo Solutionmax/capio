@@ -2,8 +2,11 @@
 //! frames, the grips and the numbers; play, strip and length | delete | Save. In the strip after a recording and in the
 //! Trim Video window.
 use super::trimmer;
+use super::zoom::{self, VideoZoom};
+use crate::core::geometry::Rect;
 use crate::core::history::naming;
 use crate::core::trim::{self, Grab, TrimRange};
+use crate::core::zoom_path::WHOLE;
 use crate::ui::player::Player;
 use crate::ui::{card, style};
 use gtk::cairo::{Context, FillRule, Format, ImageSurface, LinearGradient};
@@ -63,6 +66,11 @@ pub struct Film {
     sign: gtk::DrawingArea,
     length: gtk::Label,
     save: gtk::Label,
+    /// The way to the clicks; None when there is none to choose.
+    zoom: Option<Rc<VideoZoom>>,
+    zoom_switch: RefCell<Option<(gtk::Button, gtk::Switch)>>,
+    /// Bumped with every new row of frames, so an older one stops.
+    frames_run: Cell<u32>,
     /// Goes back to the start grip at the end grip, instead of stopping there.
     pub loops: Cell<bool>,
     wish: Box<dyn Fn(Wish)>,
@@ -71,7 +79,7 @@ pub struct Film {
 
 impl Film {
     /// `width`: of the strip.
-    pub fn new(path: &Path, duration: f64, width: f64, wish: impl Fn(Wish) + 'static) -> Rc<Film> {
+    pub fn new(path: &Path, duration: f64, width: f64, zoom: Option<Rc<VideoZoom>>, wish: impl Fn(Wish) + 'static) -> Rc<Film> {
         super::windows::load_css(CSS);
         let strip = gtk::DrawingArea::new();
         strip.set_size_request((width + 2.0 * OUT.0) as i32, (HEIGHT + 2.0 * OUT.1) as i32);
@@ -106,6 +114,9 @@ impl Film {
             sign,
             length,
             save: gtk::Label::new(Some("Save")),
+            zoom,
+            zoom_switch: RefCell::new(None),
+            frames_run: Cell::new(0),
             loops: Cell::new(false),
             wish: Box::new(wish),
             changed: RefCell::new(None),
@@ -135,6 +146,16 @@ impl Film {
         let save = gtk::Button::builder().child(&words).css_classes(["capio-go", "tall"]).focus_on_click(false).build();
         save.set_tooltip_text(Some("Keep what is between the grips (Return)"));
         self.pods.append(&pod(&[self.play.upcast_ref(), self.strip.upcast_ref(), self.length.upcast_ref()]));
+        if let Some(zoom) = &self.zoom {
+            let me = Rc::downgrade(self);
+            let made = zoom::switch(zoom.is_on(), move || {
+                if let Some(f) = me.upgrade() {
+                    f.toggle_zoom();
+                }
+            });
+            self.pods.append(&pod(&[made.0.upcast_ref()]));
+            self.zoom_switch.replace(Some(made));
+        }
         self.pods.append(&pod(&[trash.upcast_ref()]));
         self.pods.append(&save);
         for (b, wish) in [(&trash, Wish::Delete), (&save, Wish::Save)] {
@@ -180,6 +201,7 @@ impl Film {
             let Some(f) = me.upgrade() else { return glib::ControlFlow::Break };
             if f.state.borrow().playing {
                 strip.queue_draw();
+                f.show_view();
             }
             glib::ControlFlow::Continue
         });
@@ -229,7 +251,7 @@ impl Film {
             let p = path.clone();
             let probe = gio::spawn_blocking(move || trimmer::probe(&p)).await.ok().flatten();
             let Some(film) = me.upgrade() else { return };
-            let (duration, aspect) = {
+            {
                 let mut s = film.state.borrow_mut();
                 if let Some(p) = probe {
                     s.duration = p.duration;
@@ -238,10 +260,9 @@ impl Film {
                         s.aspect = f64::from(p.width) / f64::from(p.height);
                     }
                 }
-                (s.duration, s.aspect)
-            };
+            }
             film.refresh();
-            glib::spawn_future_local(load_frames(me.clone(), path.clone(), duration, film.width(), aspect));
+            film.show_frames();
             then(&film);
             drop(film);
             let wave = gio::spawn_blocking(move || trimmer::wave(&path, BARS)).await.unwrap_or_default();
@@ -250,6 +271,33 @@ impl Film {
                 film.strip.queue_draw();
             }
         });
+    }
+
+    fn show_frames(self: &Rc<Self>) {
+        self.frames_run.set(self.frames_run.get() + 1);
+        glib::spawn_future_local(load_frames(Rc::downgrade(self), self.frames_run.get()));
+    }
+
+    // ---- the zoom ----
+
+    fn view(&self, t: f64) -> Rect {
+        self.zoom.as_ref().map_or(WHOLE, |z| z.view(t))
+    }
+
+    fn show_view(&self) {
+        let now = self.state.borrow().now();
+        self.media.look_at(self.view(now));
+    }
+
+    /// At once in the picture and in the strip.
+    fn toggle_zoom(self: &Rc<Self>) {
+        let Some(zoom) = self.zoom.as_ref().filter(|_| !self.is_saving()) else { return };
+        zoom.set_on(!zoom.is_on());
+        if let Some((button, knob)) = &*self.zoom_switch.borrow() {
+            zoom::show_switch(button, knob, zoom.is_on());
+        }
+        self.show_view();
+        self.show_frames();
     }
 
     // ---- what it knows ----
@@ -303,6 +351,7 @@ impl Film {
             gdk::Key::Right => self.step(0.1),
             gdk::Key::i | gdk::Key::I if !ctrl => self.cut_here(true),
             gdk::Key::o | gdk::Key::O if !ctrl => self.cut_here(false),
+            gdk::Key::z | gdk::Key::Z if !ctrl && self.zoom.is_some() => self.toggle_zoom(),
             _ => return false,
         }
         true
@@ -391,6 +440,7 @@ impl Film {
             s.playhead
         };
         self.media.seek((time * 1e6) as i64);
+        self.show_view();
         self.refresh();
     }
 
@@ -603,18 +653,20 @@ fn draw_wave(cr: &Context, wave: &[f32], w: f64) {
 }
 
 /// One frame at a time, each in its place as soon as it is there.
-async fn load_frames(film: std::rc::Weak<Film>, path: PathBuf, duration: f64, width: f64, aspect: f64) {
-    let count = trim::frame_count(width, HEIGHT, aspect);
-    if let Some(f) = film.upgrade() {
-        f.state.borrow_mut().frames = vec![None; count];
-    }
+async fn load_frames(film: std::rc::Weak<Film>, run: u32) {
+    let Some(f) = film.upgrade() else { return };
+    let (path, duration, aspect) = (f.path(), f.duration(), f.aspect());
+    let count = trim::frame_count(f.width(), HEIGHT, aspect);
+    // The old ones stay until the new ones are there.
+    f.state.borrow_mut().frames.resize(count, None);
+    let moments: Vec<(f64, Rect)> = (0..count).map(|i| (i as f64 + 0.5) / count as f64 * duration).map(|t| (t, f.view(t))).collect();
+    drop(f);
     let h = (HEIGHT * 2.0) as u32;
     let w = ((f64::from(h) * aspect).round() as u32).max(2) & !1;
     let (send, recv) = async_channel::unbounded::<(usize, Vec<u8>)>();
     std::thread::spawn(move || {
-        for i in 0..count {
-            let t = (i as f64 + 0.5) / count as f64 * duration;
-            if let Some(bytes) = trimmer::frame_at(&path, t, w, h)
+        for (i, (t, view)) in moments.into_iter().enumerate() {
+            if let Some(bytes) = trimmer::frame_at(&path, t, w, h, &view)
                 && send.send_blocking((i, bytes)).is_err()
             {
                 return;
@@ -622,7 +674,7 @@ async fn load_frames(film: std::rc::Weak<Film>, path: PathBuf, duration: f64, wi
         }
     });
     while let Ok((i, bytes)) = recv.recv().await {
-        let Some(f) = film.upgrade() else { return };
+        let Some(f) = film.upgrade().filter(|f| f.frames_run.get() == run) else { return };
         let surface = ImageSurface::create_for_data(bytes, Format::Rgb24, w as i32, h as i32, (w * 4) as i32).ok();
         if let Some(slot) = f.state.borrow_mut().frames.get_mut(i) {
             *slot = surface;

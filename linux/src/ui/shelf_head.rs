@@ -41,7 +41,7 @@ pub enum Ask {
     Undo,
     Folder,
     Update,
-    /// An action of the app: "area", "full-page", "screencast", "gif", "settings".
+    /// An action of the app: "area", "again", "text" and so on.
     Run(&'static str),
 }
 
@@ -244,9 +244,12 @@ fn starts(ask: &Rc<dyn Fn(Ask)>) -> Vec<(gtk::Button, &'static str, &'static str
     go.set_valign(gtk::Align::Center);
     let all = vec![
         (go, "Select an area", "area"),
+        (round(Glyph::Again, 20, "Same area again", ""), "Same area again", "again"),
+        (round(Glyph::Words, 20, "Text or QR code", ""), "Text or QR code", "text"),
         (round(Glyph::Page, 20, "Full page", ""), "Full page", "full-page"),
         (round(Glyph::Video, 20, "Record video", ""), "Record video", "screencast"),
         (round(Glyph::Gif, 20, "Record GIF", ""), "Record GIF", "gif"),
+        (round(Glyph::Steps, 20, "Step guide", ""), "Step guide", "guide"),
         (round(Glyph::Settings, 20, "Settings", ""), "Settings", "settings"),
     ];
     for (b, _, action) in &all {

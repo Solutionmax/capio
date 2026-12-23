@@ -4,5 +4,5 @@
   "description": "Top bar button and window placement for Capio: shortcuts, the overview under the button, panels kept on top, rings around clicks while recording.",
   "shell-version": ["46", "47", "48", "49", "50"],
   "url": "https://github.com/Solutionmax/capio",
-  "version-name": "1.0.0"
+  "version-name": "1.1.0"
 }

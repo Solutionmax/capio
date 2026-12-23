@@ -21,9 +21,13 @@ final class ReadyModel: ObservableObject {
     /// The small live picture in the camera button.
     @Published var camera: CameraFeed?
     @Published var countdown: Int
+    /// Which keys the video shows.
+    @Published var keys: KeysChoice
+    @Published var keysNote: String?
     var actions = ReadyActions()
 
-    init(kind: CaptureKind, mic: MicChoice, computer: SystemAudio, countdown: Int) {
+    init(kind: CaptureKind, mic: MicChoice, computer: SystemAudio, countdown: Int, keys: KeysChoice = .off) {
+        self.keys = keys
         self.kind = kind
         self.mic = mic
         self.computer = computer
@@ -38,14 +42,16 @@ struct ReadyActions {
     var toggleMic: () -> Void = {}
     var toggleComputer: () -> Void = {}
     var toggleCamera: () -> Void = {}
+    var toggleKeys: () -> Void = {}
     // The menus open above the button; the point is its top left corner on the screen.
     var chooseMic: (NSPoint) -> Void = { _ in }
     var chooseComputer: (NSPoint) -> Void = { _ in }
     var chooseCamera: (NSPoint) -> Void = { _ in }
+    var chooseKeys: (NSPoint) -> Void = { _ in }
     var chooseCountdown: (NSPoint) -> Void = { _ in }
 }
 
-/// Microphone, computer sound, camera and countdown. A GIF only has the countdown.
+/// Microphone, computer sound, camera, keys and countdown. A GIF only has the last two.
 struct SourcesRow: View {
     @ObservedObject var model: ReadyModel
 
@@ -57,7 +63,8 @@ struct SourcesRow: View {
                            choose: model.actions.chooseComputer) { SourceIcon(on: "speaker.wave.2", off: "speaker.slash", isOn: model.computerOn) }.melts(1)
                 CameraChip(isOn: model.camOn, feed: model.camera, note: model.camNote, toggle: model.actions.toggleCamera, choose: model.actions.chooseCamera).melts(2)
             }
-            WaitChip(seconds: model.countdown, choose: model.actions.chooseCountdown).melts(3)
+            KeysChip(keys: model.keys, note: model.keysNote, toggle: model.actions.toggleKeys, choose: model.actions.chooseKeys).melts(3)
+            WaitChip(seconds: model.countdown, choose: model.actions.chooseCountdown).melts(4)
         }
     }
 }
@@ -98,6 +105,27 @@ struct CameraChip: View {
     }
 }
 
+struct KeysChip: View {
+    let keys: KeysChoice
+    var note: String?
+    let toggle: () -> Void
+    var choose: ((NSPoint) -> Void)?
+
+    var body: some View {
+        SourceChip(isOn: keys != .off, name: "Keys", tip: tip, note: note, toggle: toggle, choose: choose) {
+            Image(systemName: "keyboard").font(.system(size: 15, weight: .medium)).opacity(keys == .off ? 0.55 : 1).frame(width: 22)
+        }
+    }
+
+    private var tip: String {
+        switch keys {
+        case .off: return "Your keys are not in the video"
+        case .shortcuts: return "The shortcuts you press are in the video"
+        case .all: return "All keys you press are in the video"
+        }
+    }
+}
+
 private struct SourceIcon: View {
     let on: String, off: String, isOn: Bool
 
@@ -111,6 +139,8 @@ private struct SourceIcon: View {
 struct SourceChip<Label: View>: View {
     let isOn: Bool
     let name: String
+    /// Instead of the name with on or off.
+    var tip: String?
     /// What is wrong with it, shown as the tip and as a small mark.
     var note: String?
     var inset: CGFloat = 11
@@ -127,7 +157,7 @@ struct SourceChip<Label: View>: View {
                     }
             }
             .buttonStyle(GlassStyle())
-            .tip(note ?? "\(name) is \(isOn ? "on" : "off")").accessibilityLabel(name).accessibilityValue(isOn ? "On" : "Off")
+            .tip(note ?? tip ?? "\(name) is \(isOn ? "on" : "off")").accessibilityLabel(name).accessibilityValue(isOn ? "On" : "Off")
             if let choose { MenuArrow(tip: "Choose \(name.lowercased())", action: choose) }
         }
         .background(Capsule().fill(isOn ? HUD.fill : .clear))

@@ -1,7 +1,9 @@
 //! Mirrors Capio/VideoTrim.swift: cuts a screencast without encoding it again (ffmpeg, stream copy), so an hour of
 //! video is done in seconds and loses nothing. Plus the facts and thumbnails the Trim Video window needs.
 //! Everything here blocks: call it off the main thread.
+use crate::core::geometry::Rect;
 use crate::core::trim::TrimRange;
+use crate::core::zoom_path::WHOLE;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -53,15 +55,32 @@ pub fn probe(path: &Path) -> Option<Probe> {
     out.status.success().then(|| parse_probe(&String::from_utf8_lossy(&out.stdout))).flatten()
 }
 
-/// Cuts `path` to `range` and puts the result in its place. The cut goes next to the file first and is checked
-/// (opens, has a picture and a length); only then does it replace the file. On any error the original stays.
+/// Cuts `path` to `range` and puts the result in its place.
 pub fn trim(path: &Path, range: TrimRange) -> Result<Trimmed, String> {
+    replace(path, range.length(), |scratch| run(&cut_args(path, scratch, range)))
+}
+
+/// `make` writes a new version of `path`, next to it. That is checked (it opens, has a picture and is `length` seconds long);
+/// only then does it replace the file. On any error the original stays.
+pub fn replace(path: &Path, length: f64, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<Trimmed, String> {
     let scratch = scratch_for(path);
-    let result = cut(path, &scratch, range);
+    let result = make(&scratch).and_then(|()| check(path, &scratch, length));
     if result.is_err() {
         let _ = std::fs::remove_file(&scratch);
     }
     result
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let out = Command::new("ffmpeg").args(args).output().map_err(|e| {
+        eprintln!("capio: ffmpeg: {e}");
+        "This video cannot be changed (ffmpeg is missing).".to_string()
+    })?;
+    if out.status.success() {
+        return Ok(());
+    }
+    eprintln!("capio: ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Err("This video cannot be changed.".into())
 }
 
 fn scratch_for(path: &Path) -> PathBuf {
@@ -69,25 +88,16 @@ fn scratch_for(path: &Path) -> PathBuf {
     dir.join(format!(".capio-trim-{}.mp4", uuid::Uuid::new_v4()))
 }
 
-fn cut(path: &Path, scratch: &Path, range: TrimRange) -> Result<Trimmed, String> {
-    let out = Command::new("ffmpeg").args(cut_args(path, scratch, range)).output().map_err(|e| {
-        eprintln!("capio: ffmpeg: {e}");
-        "This video cannot be trimmed (ffmpeg is missing).".to_string()
-    })?;
-    if !out.status.success() {
-        eprintln!("capio: ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
-        return Err("This video cannot be trimmed.".into());
-    }
+fn check(path: &Path, scratch: &Path, length: f64) -> Result<Trimmed, String> {
     let bytes = std::fs::metadata(scratch).map(|m| m.len() as i64).unwrap_or(0);
-    let checked = probe(scratch).filter(|_| bytes > 0).ok_or("The trimmed video did not come out right.")?;
+    let checked = probe(scratch).filter(|_| bytes > 0).ok_or("The new video did not come out right.")?;
     // A copy without re-encoding starts at a keyframe, so it can come out a little longer than asked; shorter means
     // part of what was kept is missing, and then the original stays.
-    if checked.duration < range.length() - 0.5 {
-        eprintln!("capio: trim asked {} s, got {} s", range.length(), checked.duration);
-        let _ = std::fs::remove_file(scratch);
-        return Err("The trimmed video came out too short, so the original is kept.".into());
+    if checked.duration < length - 0.5 {
+        eprintln!("capio: trim asked {length} s, got {} s", checked.duration);
+        return Err("The new video came out too short, so the original is kept.".into());
     }
-    std::fs::rename(scratch, path).map_err(|e| format!("The trimmed video could not replace the old one: {e}."))?;
+    std::fs::rename(scratch, path).map_err(|e| format!("The new video could not replace the old one: {e}."))?;
     Ok(Trimmed { bytes, duration: checked.duration })
 }
 
@@ -163,7 +173,7 @@ pub fn still(path: &Path) -> Option<image::RgbaImage> {
     let p = probe(path)?;
     let k = (1600.0 / f64::from(p.width.max(p.height).max(1))).min(1.0);
     let (w, h) = ((f64::from(p.width) * k).round().max(1.0) as u32, (f64::from(p.height) * k).round().max(1.0) as u32);
-    let mut bytes = frame_at(path, 0.0, w, h)?;
+    let mut bytes = frame_at(path, 0.0, w, h, &WHOLE)?;
     for px in bytes.chunks_exact_mut(4) {
         px.swap(0, 2);
         px[3] = 255;
@@ -194,12 +204,13 @@ fn peaks(sound: &[u8], count: usize) -> Vec<f32> {
     if all.iter().any(|v| *v > 0.002) { all.iter().map(|v| (v.sqrt() * 1.15).min(1.0)).collect() } else { Vec::new() }
 }
 
-/// One frame at `t` seconds, `w` x `h` pixels, as BGRA bytes (Cairo's RGB24 in memory).
-pub fn frame_at(path: &Path, t: f64, w: u32, h: u32) -> Option<Vec<u8>> {
+/// One frame at `t` seconds, `w` x `h` pixels, as BGRA bytes (Cairo's RGB24 in memory). `view`: the part of it to show, 0 to 1.
+pub fn frame_at(path: &Path, t: f64, w: u32, h: u32, view: &Rect) -> Option<Vec<u8>> {
+    let part = if *view == WHOLE { String::new() } else { format!("crop=iw*{:.5}:ih*{:.5}:iw*{:.5}:ih*{:.5},", view.w, view.h, view.x, view.y) };
     let out = Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error", "-ss", &format!("{t:.3}"), "-i"])
         .arg(path)
-        .args(["-frames:v", "1", "-vf", &format!("scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "bgra", "-"])
+        .args(["-frames:v", "1", "-vf", &format!("{part}scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "bgra", "-"])
         .output()
         .ok()?;
     let want = (w * h * 4) as usize;

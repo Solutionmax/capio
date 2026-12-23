@@ -72,7 +72,7 @@ enum Snapshot {
         try await shoot(choosing, dir, "3-drawn")
         tools.pick(nil)
 
-        guard let exported = canvas.export() else { throw SnapshotError("export gave nothing") }
+        guard let exported = canvas.export(covers: canvas.hide.covered) else { throw SnapshotError("export gave nothing") }
         try save(exported, dir, "4-export")
         let text = OCR.text(in: exported)
         try text.write(to: dir.appendingPathComponent("4-export-ocr.txt"), atomically: true, encoding: .utf8)

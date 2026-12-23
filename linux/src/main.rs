@@ -19,9 +19,9 @@ pub const APP_ID: &str = "net.solutionmax.capio";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Every action Capio answers to. Shortcut actions first, in the order of Settings.
-const ACTIONS: [&str; 13] = [
-    "area", "quick", "window", "full-page", "screencast", "gif", "history", "settings", "check-updates", "open-folder", "stop",
-    "quit", "clipboard",
+const ACTIONS: [&str; 17] = [
+    "area", "quick", "window", "again", "full-page", "text", "guide", "screencast", "gif", "history", "settings", "check-updates", "open-folder", "stop",
+    "quit", "clipboard", "guide-escape",
 ];
 
 /// Test entry points, only with CAPIO_DEBUG set: record a fixed area without the overlay, or take the full page in
@@ -161,11 +161,20 @@ fn run(app: &gtk::Application, action: &str) {
     if QUITTING.get() {
         return;
     }
+    // While it counts your clicks nothing else starts; the same keys end it.
+    if ui::guide::is_running() && !matches!(action, "quit" | "stop") {
+        match action {
+            "guide" => ui::guide::finish(),
+            "guide-escape" => ui::guide::escape(),
+            _ => {}
+        }
+        return;
+    }
     // What Capio has on the screen would be in the picture; what is asked for goes on once that is gone.
-    let captures = matches!(action, "area" | "quick" | "window" | "full-page" | "screencast" | "gif") && !record::is_recording();
+    let captures = matches!(action, "area" | "quick" | "window" | "again" | "full-page" | "text" | "guide" | "screencast" | "gif") && !record::is_recording();
     if captures {
         let (app, again) = (app.clone(), action.to_string());
-        if ui::shelf::clear(move || run(&app, &again)) {
+        if ui::shelf::clear(move || run(&app, &again)) || !ui::guide::leave() {
             return;
         }
     }
@@ -177,6 +186,10 @@ fn run(app: &gtk::Application, action: &str) {
         "quick" => capture::start(capture::Mode::Capture, true),
         "window" => capture::capture_window(),
         "full-page" => capture::start(capture::Mode::FullPage, false),
+        "text" => capture::more::grab_text(),
+        "again" => capture::more::same_area(),
+        "guide" if !capture::is_busy() => ui::guide::start(),
+        "guide" | "guide-escape" => {}
         // Same shortcut again stops, like on the Mac.
         "screencast" | "gif" if record::is_recording() => record::stop(),
         "screencast" => capture::start(capture::Mode::Screencast, false),
@@ -201,8 +214,9 @@ pub(crate) fn quit(is_told: bool) {
     const DELETE_SECS: u64 = 10;
     if is_told {
         ui::look::keep();
+        ui::guide::keep();
     }
-    if !ui::look::leave() || QUITTING.replace(true) {
+    if !ui::look::leave() || !ui::guide::leave() || QUITTING.replace(true) {
         return;
     }
     let Some(app) = gio::Application::default() else { return };
@@ -265,6 +279,8 @@ pub(crate) fn shortcut_pairs() -> Vec<(String, String)> {
         .iter()
         // Without the clipboard history its keys stay free for other apps.
         .map(|(a, _)| (a.to_string(), if *a == "clipboard" && !clips { String::new() } else { prefs::shortcut(a) }))
+        // Esc, also when another app has the keyboard, for as long as a guide watches the clicks there.
+        .chain(ui::guide::wants_escape().then(|| ("guide-escape".into(), "Escape".into())))
         .collect()
 }
 
@@ -281,7 +297,7 @@ fn push_shortcuts() {
     PUSHED_SHORTCUTS.with(|p| *p.borrow_mut() = pairs);
 }
 
-fn push_changed_shortcuts() {
+pub(crate) fn push_changed_shortcuts() {
     if PUSHED_SHORTCUTS.with(|p| *p.borrow() != shortcut_pairs()) {
         push_shortcuts();
     }

@@ -1,6 +1,6 @@
 //! The clipboard history at work: told by the helper that something was copied, Capio asks for it, keeps it in
 //! a folder only this user can open, and puts a chosen clip back (and pastes it). The rules are in `core::clips`.
-use crate::core::clips::{Clip, ClipKind, Clips};
+use crate::core::clips::{Clip, ClipKind, Clips, CopyTurn};
 use crate::{helper, prefs};
 use gtk::glib;
 use sha2::{Digest, Sha256};
@@ -8,6 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// A copied picture with more pixels than this is not kept: a small file can unpack into gigabytes.
 const MAX_PIXELS: u64 = 60_000_000;
@@ -15,8 +16,73 @@ const MAX_PIXELS: u64 = 60_000_000;
 thread_local! {
     static CLIPS: RefCell<Option<Clips>> = const { RefCell::new(None) };
     static WATCHERS: RefCell<Vec<Box<dyn Fn()>>> = const { RefCell::new(Vec::new()) };
+    static COPIES: RefCell<Copies> = RefCell::default();
     /// What the helper was last told, so other settings changes do not call it again.
     static WATCHING: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Who copied what since Capio started, for `Turn`.
+#[derive(Clone, Copy, Default)]
+struct Copies {
+    others: u64,
+    /// When what Capio copied last was taken.
+    own: Option<Instant>,
+    /// Copies of Capio the helper still has to report, and since when.
+    expected: (u32, Option<Instant>),
+    /// Pictures on their way to the clipboard.
+    turns: u32,
+}
+
+/// So soon after Capio copied something the helper says so.
+const ECHO: Duration = Duration::from_secs(1);
+
+/// The place in the row of a picture that is taken now and copied a moment later. As long as there is one the helper reports
+/// copies, also when Settings does not keep them: only that something was copied, not what.
+/// ponytail: without the helper Capio only knows its own copies.
+pub struct Turn(CopyTurn);
+
+pub fn turn() -> Turn {
+    let others = COPIES.with_borrow_mut(|c| {
+        c.turns += 1;
+        c.others
+    });
+    watch();
+    Turn(CopyTurn { others, time: Instant::now() })
+}
+
+impl Turn {
+    pub fn may_copy(&self) -> bool {
+        COPIES.with_borrow(|c| self.0.may_copy(c.others, c.own))
+    }
+
+    /// It is copied.
+    pub fn copied(&self) {
+        COPIES.with_borrow_mut(|c| c.own = Some(self.0.time));
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        COPIES.with_borrow_mut(|c| c.turns -= 1);
+        watch();
+    }
+}
+
+/// Capio copies something itself.
+pub fn note_own() {
+    let now = Some(Instant::now());
+    COPIES.with_borrow_mut(|c| (c.own, c.expected) = (now, (c.expected.0 + 1, now)));
+}
+
+fn note_change() {
+    COPIES.with_borrow_mut(|c| {
+        if c.expected.0 > 0 && c.expected.1.is_some_and(|t| t.elapsed() < ECHO) {
+            c.expected.0 -= 1;
+        } else {
+            c.expected.0 = 0;
+            c.others += 1;
+        }
+    });
 }
 
 fn index() -> PathBuf {
@@ -121,6 +187,13 @@ pub fn remove(id: uuid::Uuid) {
     change(|c| c.remove(id).into_iter().collect());
 }
 
+/// Text that Capio copied and that is not wanted any more. One that was pinned stays.
+pub fn forget(text: &str) {
+    if with(|c| c.clone().forget(text).is_some()) {
+        change(|c| c.forget(text).into_iter().collect());
+    }
+}
+
 /// Everything, or everything except what is pinned.
 pub fn clear(pinned: bool) {
     change(|c| {
@@ -133,6 +206,7 @@ pub fn clear(pinned: bool) {
 /// Called once at startup.
 pub fn start() {
     helper::on_clipboard_changed(|| {
+        note_change();
         glib::spawn_future_local(remember());
     });
     helper::on_appear(|| {
@@ -145,8 +219,9 @@ pub fn start() {
 /// Tells the helper to report copies, or to stop; and drops at once what Settings no longer keeps.
 fn watch() {
     let p = prefs::get();
-    if WATCHING.get() != Some(p.clip_on) && (helper::watch_clipboard(p.clip_on) || !p.clip_on) {
-        WATCHING.set(Some(p.clip_on));
+    let on = p.clip_on || COPIES.with_borrow(|c| c.turns > 0);
+    if WATCHING.get() != Some(on) && (helper::watch_clipboard(on) || !on) {
+        WATCHING.set(Some(on));
     }
     let (keep, now) = (p.clip_keep as usize, chrono::Utc::now());
     if p.clip_on && with(|c| !c.clone().trim(keep, p.clip_days, now).is_empty()) {
@@ -198,6 +273,7 @@ pub fn paste(clip: &Clip) {
     match clip.kind {
         ClipKind::Text => crate::ui::clipboard::copy_text(&clip.text),
         ClipKind::Image => {
+            note_own();
             if !helper::copy_file("image/png", &image_path(clip)) {
                 return;
             }

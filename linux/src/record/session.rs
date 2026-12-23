@@ -8,14 +8,17 @@ use super::portal::{self, Cast};
 use super::stage::Stage;
 use super::trim_strip::{self, Kept};
 use super::webcam::Camera;
+use super::zoom::{Clicks, VideoZoom};
 use super::{gif, trimmer, Request};
 use crate::capture::Mode;
 use crate::capture::bar::{Press, Stage as BarStage};
 use crate::core::geometry::Rect;
 use crate::core::history::CaptureKind;
 use crate::core::quality::{self, VideoSize};
-use crate::core::recording_choices::{RecordingOptions, SystemAudio};
+use crate::core::recording_choices::{KeysChoice, RecordingOptions, SystemAudio};
 use crate::core::history::naming::duration as duration_text;
+use crate::core::trim::TrimRange;
+use crate::helper::watch;
 use crate::{helper, library, prefs, ui};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -136,6 +139,9 @@ pub struct Session {
     rows: RecordingRows,
     parts: RefCell<Parts>,
     pixel_size: Cell<(u32, u32)>,
+    fps: Cell<i64>,
+    /// Where you click, for the zoom.
+    clicks: RefCell<Option<Clicks>>,
     started_at: Cell<Instant>,
     paused_total: Cell<f64>,
     paused_since: Cell<Option<Instant>>,
@@ -183,6 +189,8 @@ impl Session {
                 state: RefCell::new(state),
                 parts: RefCell::new(Parts::default()),
                 pixel_size: Cell::new((0, 0)),
+                fps: Cell::new(30),
+                clicks: RefCell::new(None),
                 started_at: Cell::new(Instant::now()),
                 paused_total: Cell::new(0.0),
                 paused_since: Cell::new(None),
@@ -277,6 +285,7 @@ impl Session {
             return Err("The area is too small to record.".into());
         }
         self.pixel_size.set((out.0 as u32, out.1 as u32));
+        self.fps.set(fps);
         let state = self.state.borrow().clone();
         let cfg = pipeline::Config {
             fd: cast.fd(),
@@ -310,6 +319,8 @@ impl Session {
         self.inhibits.set(inhibit_logout());
         helper::set_recording(true);
         helper::click_rings(prefs::get().click_rings);
+        self.clicks.replace(Clicks::follow(self.area()));
+        self.show_keys(true);
         self.started_at.set(Instant::now());
         let weak = Rc::downgrade(self);
         let timer = glib::timeout_add_local(TICK, move || match weak.upgrade() {
@@ -421,12 +432,31 @@ impl Session {
         if let Some(r) = &self.parts.borrow().recorder {
             r.set_paused(paused);
         }
+        self.show_keys(!paused);
         if paused {
             self.paused_since.set(Some(Instant::now()));
         } else if let Some(since) = self.paused_since.take() {
             self.paused_total.set(self.paused_total.get() + since.elapsed().as_secs_f64());
         }
         self.tick();
+    }
+
+    /// What is recorded, in global logical pixels.
+    fn area(&self) -> Rect {
+        let g = ui::desk::frame(&self.monitor);
+        self.rect.offset(g.x().into(), g.y().into())
+    }
+
+    /// GNOME draws them on the screen, so they are in the video.
+    fn show_keys(&self, on: bool) {
+        if self.options.keys == KeysChoice::Off {
+            return;
+        }
+        if !on {
+            watch::hide_keys();
+        } else if watch::show_keys(&self.area()) == watch::KeysReach::Nothing {
+            ui::toast::error("Your keys are not in this video", watch::keys_problem().unwrap_or("The Capio helper did not answer."));
+        }
     }
 
     fn toggle_camera(self: &Rc<Self>) {
@@ -543,6 +573,8 @@ impl Session {
     fn complete(self: &Rc<Self>) {
         let Some(recorder) = self.parts.borrow_mut().recorder.take() else { return };
         let length = recorder.length();
+        let clicks = self.clicks.take().map(|c| c.on(recorder.clock())).unwrap_or_default();
+        let zoom = length.and_then(|length| VideoZoom::new(&clicks, length, self.fps.get(), self.kind == CaptureKind::Gif));
         recorder.shut_down();
         drop(recorder);
         self.end_sources();
@@ -561,16 +593,19 @@ impl Session {
         let me = self.clone();
         glib::spawn_future_local(async move {
             let temp = me.temp.clone();
-            // Without it the video plays all the same, a link of it only starts later.
-            if let Ok(Err(e)) = gio::spawn_blocking(move || trimmer::tidy(&temp)).await {
-                eprintln!("capio: the index stays at the end: {e}");
-            }
-            me.trim(length, early);
+            let tidied = gio::spawn_blocking(move || {
+                // Without it the video plays all the same, a link of it only starts later.
+                trimmer::tidy(&temp).unwrap_or_else(|e| eprintln!("capio: the index stays at the end: {e}"));
+                trimmer::probe(&temp)
+            });
+            // By the clock it can be longer: GNOME sends no picture while nothing moves.
+            let length = tidied.await.ok().flatten().map_or(length, |p| p.duration);
+            me.trim(length, zoom, early);
         });
     }
 
     /// The film strip where the bar was: what to keep, or nothing at all.
-    fn trim(self: &Rc<Self>, length: f64, early: Option<String>) {
+    fn trim(self: &Rc<Self>, length: f64, zoom: Option<Rc<VideoZoom>>, early: Option<String>) {
         let what = if self.kind == CaptureKind::Gif { "The GIF stopped early" } else { "The recording stopped early" };
         let early = early.map(|why| (what.to_string(), format!("{why} What was recorded until then is saved.")));
         self.tear_down(false);
@@ -579,25 +614,44 @@ impl Session {
             self.save(length, early);
             return;
         }
-        let me = self.clone();
-        trim_strip::show(&self.temp, length, &self.monitor, self.rect, move |kept| match kept {
-            Kept::All => me.save(length, early),
-            Kept::Nothing => {
-                library::throw_away(&me.temp);
-                me.close();
-            }
-            Kept::Part(range) => {
-                glib::spawn_future_local(async move {
-                    match trimmer::trim_later(me.temp.clone(), range).await {
-                        Ok(cut) => me.save(cut.duration, early),
-                        Err(e) => {
-                            eprintln!("capio: trim failed: {e}");
-                            me.save(length, Some(("The video could not be cut".into(), format!("{e} All of it is saved."))));
-                        }
-                    }
-                });
-            }
+        let (me, way) = (self.clone(), zoom.clone());
+        trim_strip::show(&self.temp, length, &self.monitor, self.rect, zoom, move |kept| {
+            let part = match kept {
+                Kept::All => None,
+                Kept::Part(range) => Some(range),
+                Kept::Nothing => {
+                    library::throw_away(&me.temp);
+                    me.close();
+                    return;
+                }
+            };
+            glib::spawn_future_local(async move { me.keep(length, part, way, early).await });
         });
+    }
+
+    /// Zooms and cuts what stays, then saves it. What fails is left out, and told.
+    async fn keep(self: Rc<Self>, mut length: f64, mut part: Option<TrimRange>, zoom: Option<Rc<VideoZoom>>, mut more: Option<(String, String)>) {
+        let range = part.unwrap_or(TrimRange::whole(length));
+        if let Some(zoom) = zoom.filter(|z| z.moves_in(range)) {
+            ui::toast::working("Zooming to your clicks…");
+            match zoom.write(self.temp.clone(), range).await {
+                Ok(done) => (length, part) = (done.duration, None),
+                Err(e) => {
+                    eprintln!("capio: zoom failed: {e}");
+                    more = Some(("The video has no zoom".into(), format!("{e} It is saved without it.")));
+                }
+            }
+        }
+        if let Some(range) = part {
+            match trimmer::trim_later(self.temp.clone(), range).await {
+                Ok(cut) => length = cut.duration,
+                Err(e) => {
+                    eprintln!("capio: trim failed: {e}");
+                    more = Some(("The video could not be cut".into(), format!("{e} All of it is saved.")));
+                }
+            }
+        }
+        self.save(length, more);
     }
 
     /// `more`: title and text of a notice about what is saved. Not when nothing is: the reason stays on the screen then.
@@ -736,6 +790,7 @@ impl Session {
 
     fn tear_down(&self, keep_bar: bool) {
         helper::click_rings(false);
+        self.show_keys(false);
         self.rows.show_camera(None);
         self.stage.end_picture();
         if !keep_bar {

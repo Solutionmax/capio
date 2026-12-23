@@ -20,21 +20,36 @@ final class CanvasView: NSView {
         case drawing
     }
 
-    /// Return; Esc; Tab with or without Shift.
-    enum Key { case go, back, nextMode, previousMode }
+    /// Return; Esc; Tab with or without Shift; W.
+    enum Key { case go, back, nextMode, previousMode, timer }
 
     /// What the pointer is on while nothing is selected.
-    struct Hover: Equatable { let rect: CGRect; let name: String; let isWindow: Bool }
+    struct Hover: Equatable {
+        let rect: CGRect
+        let name: String
+        let isWindow: Bool
+        /// Words or a code: `Text` goes to those.
+        var isText = false
+        var radius: CGFloat { isText ? 14 : isWindow ? CanvasView.windowRadius : 0 }
+    }
 
-    let frozen: FrozenScreen
+    private(set) var frozen: FrozenScreen
     let tools: DrawModel
+    /// What stands on the frozen picture; the controller has it read when somebody needs it.
+    let reader = PictureReader()
+    /// The private details in the selection.
+    let hide = HideModel()
+    /// For Text: the blocks and codes that a click takes.
+    var blocks: [Hover] = []
+    /// Where the pointer was last.
+    private var pointed: CGPoint?
     weak var delegate: CanvasDelegate?
     /// What will be made of the selection. Marks only show on a screenshot, they are not part of anything else.
     var mode: CaptureMode = .capture {
         didSet {
             guard mode != oldValue else { return }
             commitText()
-            needsDisplay = true
+            wordsCame()
         }
     }
     /// Hands off: counting down, or another screen has the selection of a recording.
@@ -47,7 +62,7 @@ final class CanvasView: NSView {
     /// The edge as it is on screen now: on its way to the selection, or to what the pointer is on.
     private(set) var shown: SpringRect
     private(set) var hover: Hover?
-    private(set) var annotations: [Annotation] = [] { didSet { tools.canUndo = !annotations.isEmpty } }
+    private(set) var annotations: [Annotation] = [] { didSet { undoChanged() } }
     private(set) var current: Annotation?
     private(set) var drag: Drag = .none
     /// The selection came from a click (a window or the whole screen), not from a drag. Dragging in it draws a new
@@ -67,6 +82,9 @@ final class CanvasView: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Drag to select an area, click to take a window")
+        hide.view = self
+        hide.onDraw = { [weak self] in self.map { $0.setNeedsDisplay($0.shown.rect.union($0.selection ?? .null)) } }
+        hide.onChange = { [weak self] in self?.undoChanged() }
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -94,6 +112,7 @@ final class CanvasView: NSView {
         hover = nil
         picked = false
         annotations = []
+        hide.reset()
         needsDisplay = true
         delegate?.canvasDidChange(self)
     }
@@ -105,6 +124,17 @@ final class CanvasView: NSView {
         glide(to: r, radius: radius, response: 0.42, damping: 0.74)
         delegate?.canvasDidChange(self)
     }
+
+    /// The same area as last time: the edge comes in from a little outside. Nobody can move it any more.
+    func snap(to r: CGRect) {
+        isLocked = true
+        isAgain = true
+        selection = r
+        jump(to: r.insetBy(dx: -34, dy: -34), radius: 10)
+        glide(to: r, radius: 10, response: 0.26, damping: 0.62)
+        needsDisplay = true
+    }
+    private(set) var isAgain = false
 
     /// The window the selection came from when it was picked with a click and still matches that window exactly.
     var pickedWindow: CGRect? {
@@ -146,12 +176,15 @@ final class CanvasView: NSView {
 
     override func mouseExited(with e: NSEvent) {
         guard selection == nil, hover != nil, case .none = drag else { return }
+        // One can come late, from before the pointer was put here.
+        if let window, bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) { return }
         hover = nil
         needsDisplay = true
     }
 
     /// The pointer is here: the edge goes to the window under it, else round the whole screen.
     func pointer(at p: CGPoint) {
+        pointed = p
         guard !isLocked else { NSCursor.arrow.set(); return }
         guard selection == nil else { updateCursor(at: p); return }
         NSCursor.crosshair.set()
@@ -160,10 +193,17 @@ final class CanvasView: NSView {
         // Coming from another screen everything is dark: the edge starts at the sides of this one.
         if hover == nil { shown = SpringRect(bounds); needsDisplay = true }
         hover = next
-        glide(to: next.rect, radius: next.isWindow ? Self.windowRadius : 0, response: 0.32, damping: 0.78)
+        glide(to: next.rect, radius: next.radius, response: 0.32, damping: 0.78)
+    }
+
+    /// The words are there, or something else is made of what is under the pointer.
+    func pointAgain() {
+        needsDisplay = true
+        if let pointed, selection == nil, !isSelecting { pointer(at: pointed) }
     }
 
     private func under(_ p: CGPoint) -> Hover {
+        if mode == .text, let block = block(at: p) { return block }
         guard let i = frozen.windows.firstIndex(where: { $0.contains(p) }) else { return Hover(rect: bounds, name: "Whole screen", isWindow: false) }
         return Hover(rect: frozen.windows[i].intersection(bounds), name: frozen.names.indices.contains(i) ? frozen.names[i] : "", isWindow: true)
     }
@@ -173,11 +213,14 @@ final class CanvasView: NSView {
         let tool = showsMarks ? tools.tool : nil
         if let h = SelectionMath.handle(at: p, on: s, edges: tool == nil) { cursor(for: h).set(); return }
         if let tool, s.contains(p) { (tool == .text ? NSCursor.iBeam : NSCursor.crosshair).set(); return }
+        if showsMarks, s.contains(p), hide.isOver(p) { NSCursor.pointingHand.set(); return }
         (s.contains(p) && canMove ? NSCursor.openHand : NSCursor.crosshair).set()
     }
 
     /// A picked window or screen does not move, a drag in it draws a new selection.
-    private var canMove: Bool { !picked || (showsMarks && !annotations.isEmpty) }
+    private var canMove: Bool { !picked || isWorkedOn }
+    /// Something was done in it that a stray click must not throw away.
+    private var isWorkedOn: Bool { showsMarks && (!annotations.isEmpty || (hide.isOn && !hide.isAuto)) }
 
     private func cursor(for h: Handle) -> NSCursor {
         let position: NSCursor.FrameResizePosition
@@ -204,12 +247,14 @@ final class CanvasView: NSView {
             let tool = showsMarks ? tools.tool : nil
             if let h = SelectionMath.handle(at: p, on: s, edges: tool == nil) { picked = false; drag = .resizing(h); return }
             if let tool, s.contains(p) { startMark(tool, at: p); return }
+            if showsMarks, s.contains(p), hide.toggle(at: p) { return }
             if s.contains(p), canMove { drag = .moving(p, s); NSCursor.closedHand.set(); return }
-            if showsMarks, !annotations.isEmpty { return } // keep the drawings: a stray click must not throw them away
+            if isWorkedOn { return }
             before = (s, picked)
         }
         selection = nil
         hover = nil
+        hide.reset()
         drag = .selecting(p)
         jump(to: CGRect(origin: p, size: .zero), radius: 0)
         delegate?.canvasDidBegin(self)
@@ -280,9 +325,10 @@ final class CanvasView: NSView {
             picked = before.picked
             glide(to: before.selection, radius: radius)
         } else {
-            selection = SelectionMath.pick(windows: frozen.windows, at: p, in: bounds)
-            picked = true
-            glide(to: selection ?? bounds, radius: radius, damping: 0.6)
+            let block = mode == .text ? block(at: p) : nil
+            selection = block?.rect ?? SelectionMath.pick(windows: frozen.windows, at: p, in: bounds)
+            picked = block == nil
+            glide(to: selection ?? bounds, radius: block?.radius ?? radius, damping: 0.6)
         }
         needsDisplay = true
     }
@@ -314,16 +360,29 @@ final class CanvasView: NSView {
     }
 
     func undo() {
+        if showsMarks, hide.undo(marks: annotations.count) { return }
         guard !annotations.isEmpty else { return }
         annotations.removeLast()
         needsDisplay = true
     }
 
-    /// The selection with its drawings, at full pixel size.
-    func export() -> CGImage? {
+    private func undoChanged() { tools.canUndo = !annotations.isEmpty || hide.isOn }
+
+    /// Hide, and X.
+    func hidePrivate() { hide.hide(marks: annotations.count) }
+
+    /// The selection with its drawings and covers, at full pixel size.
+    func export(covers: [PrivateDetail]) -> CGImage? {
         commitText()
         guard let s = selection else { return nil }
-        return Exporter.render(frozen.image, selection: s, scale: frozen.scale, annotations: annotations)
+        return Exporter.render(frozen.image, selection: s, scale: frozen.scale, annotations: annotations, covers: covers, style: hide.style)
+    }
+
+    /// Another picture of the same screen, for one that is taken later. Blur marks are made from it again.
+    func refreeze(_ next: FrozenScreen) {
+        frozen = next
+        reader.reset()
+        annotations = annotations.map { $0.tool == .obfuscate ? pixelated($0) : $0 }
     }
 
     // MARK: keys
@@ -331,7 +390,9 @@ final class CanvasView: NSView {
     override func keyDown(with e: NSEvent) {
         let chars = e.charactersIgnoringModifiers ?? ""
         switch e.keyCode {
-        case 53: if tools.showsColours { tools.showsColours = false } else { delegate?.canvas(self, pressed: .back) }; return
+        case 53:
+            if tools.showsColours { tools.showsColours = false } else if hide.showsMenu { hide.showsMenu = false } else { delegate?.canvas(self, pressed: .back) }
+            return
         case 36, 76: delegate?.canvas(self, pressed: .go); return
         case 48: if !isLocked { delegate?.canvas(self, pressed: e.modifierFlags.contains(.shift) ? .previousMode : .nextMode) }; return
         case 123, 124, 125, 126: if !isLocked { arrow(e) }; return
@@ -342,6 +403,8 @@ final class CanvasView: NSView {
             if chars == "z" { tools.undo() } else if chars == "c" { delegate?.canvas(self, pressed: .go) } else { super.keyDown(with: e) }
             return
         }
+        if hide.pressed(chars, marks: annotations.count) { return }
+        if chars.lowercased() == "w" { delegate?.canvas(self, pressed: .timer); return }
         if chars.lowercased() == "c" { tools.showsColours.toggle(); return }
         if let t = Tool.forKey(chars) { tools.toggle(t); return }
         if let n = Int(chars), (1...Palette.all.count).contains(n) { tools.set(Palette.all[n - 1].color); return }
@@ -372,7 +435,7 @@ final class CanvasView: NSView {
         picked = false
         annotations = list.map { $0.tool == .obfuscate ? pixelated($0) : $0 }
         hover = s != nil ? nil : Hover(rect: h ?? bounds, name: h == nil ? "Whole screen" : name, isWindow: h != nil)
-        jump(to: s ?? h ?? bounds, radius: s != nil ? 10 : h != nil ? Self.windowRadius : 0)
+        jump(to: s ?? h ?? bounds, radius: s != nil ? 10 : hover?.radius ?? 0)
         needsDisplay = true
         delegate?.canvasDidChange(self)
     }

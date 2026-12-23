@@ -9,6 +9,8 @@ use gtk::glib;
 use gtk::prelude::*;
 use std::cell::Cell;
 
+pub mod watch;
+
 const NAME: &str = "net.solutionmax.CapioHelper";
 const PATH: &str = "/net/solutionmax/CapioHelper";
 const IFACE: &str = "net.solutionmax.CapioHelper";
@@ -101,35 +103,22 @@ pub fn tag(window: &impl IsA<gtk::Window>, tag: &str) {
     window.set_title(Some(&format!("capio:{tag}")));
 }
 
-/// Puts a window at (x, y) in global logical pixels and keeps it on top, as soon as it is on screen.
-/// The window needs a tag (see `tag`). Retries a few times while mutter has not mapped it yet.
-pub fn place(window: &impl IsA<gtk::Window>, x: i32, y: i32) {
-    let window = window.upcast_ref::<gtk::Window>().clone();
-    let name = window.title().unwrap_or_default();
-    let attempt = move |tries: u32| -> glib::ControlFlow {
-        let Some(title) = window.title() else { return glib::ControlFlow::Break };
-        let done = call("Place", Some(&(title.as_str(), x, y, true).to_variant()))
-            .and_then(|v| v.get::<(bool,)>())
-            .map(|(b,)| b)
-            .unwrap_or(true);
-        if !done && tries >= 20 {
-            eprintln!("capio: helper found no window {title} to place");
-        }
-        if done || tries >= 20 { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
-    };
-    if !available() {
-        eprintln!("capio: no top bar helper, {name} stays where Ubuntu puts it");
-        return;
-    }
-    let tries = Cell::new(0u32);
-    glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
-        tries.set(tries.get() + 1);
-        attempt(tries.get())
-    });
+/// Where a window is, in global logical pixels, without its shadow.
+pub fn frame(window: &impl IsA<gtk::Window>) -> Option<Rect> {
+    let title = window.upcast_ref::<gtk::Window>().title()?;
+    let (found, x, y, w, h) = call("Frame", Some(&(title.as_str(),).to_variant()))?.get::<(bool, i32, i32, i32, i32)>()?;
+    found.then(|| Rect::new(x.into(), y.into(), w.into(), h.into()))
 }
 
-/// The same for a window that must be seen nowhere else: `placed` runs once GNOME shows it there (or where Ubuntu puts
-/// it, without the helper), and can make it visible.
+/// Whether GNOME shows this window: it gives one a place of its own at that moment, and it has no width before it.
+/// Yes without a helper that can tell.
+fn is_shown(title: &str) -> bool {
+    let frame = call("Frame", Some(&(title,).to_variant())).and_then(|v| v.get::<(bool, i32, i32, i32, i32)>());
+    frame.is_none_or(|(found, _, _, w, _)| found && w > 0)
+}
+
+/// Puts a tagged window at (x, y) in global logical pixels and keeps it on top. `placed` runs once GNOME shows it there (or
+/// where Ubuntu puts it, without the helper), and can make it visible.
 pub fn place_then(window: &gtk::Window, x: i32, y: i32, placed: impl FnOnce() + 'static) {
     const EVERY: std::time::Duration = std::time::Duration::from_millis(16);
     const TRIES: u32 = 200;
@@ -142,10 +131,7 @@ pub fn place_then(window: &gtk::Window, x: i32, y: i32, placed: impl FnOnce() + 
     glib::timeout_add_local_full(EVERY, glib::Priority::DEFAULT_IDLE, move || {
         let Some(title) = window.upgrade().and_then(|w| w.title()) else { return glib::ControlFlow::Break };
         tries.set(tries.get() + 1);
-        // GNOME gives a window a place of its own when it first shows it, so not before that: it has no width until then.
-        let frame = call("Frame", Some(&(title.as_str(),).to_variant())).and_then(|v| v.get::<(bool, i32, i32, i32, i32)>());
-        let is_shown = frame.is_none_or(|(found, _, _, w, _)| found && w > 0);
-        if !is_shown && tries.get() < TRIES {
+        if !is_shown(&title) && tries.get() < TRIES {
             return glib::ControlFlow::Continue;
         }
         call("Place", Some(&(title.as_str(), x, y, true).to_variant()));
@@ -156,18 +142,14 @@ pub fn place_then(window: &gtk::Window, x: i32, y: i32, placed: impl FnOnce() + 
     });
 }
 
-/// Shows a tagged window at (x, y) and keeps it on top. Only `reach` of it takes clicks, the rest lets them through.
-/// `then` runs once it is there, or at once without the helper.
-pub fn present_at(window: &gtk::Window, x: i32, y: i32, reach: gtk::cairo::RectangleInt, then: impl FnOnce() + 'static) {
+/// Only `reach` of a window takes clicks, the rest lets them through. Now and a few times after: GTK takes it back.
+pub fn set_reach(window: &gtk::Window, reach: gtk::cairo::RectangleInt) {
     let tell = move |w: &gtk::Window| {
         if let Some(s) = w.surface() {
             s.set_input_region(Some(&gtk::cairo::Region::create_rectangle(&reach)));
         }
     };
-    // Before it is on the screen: GNOME remembers what was under the mouse. And a few times after: GTK takes it back.
-    WidgetExt::realize(window);
     tell(window);
-    window.present();
     let frames = Cell::new(0);
     window.add_tick_callback(move |w, _| {
         tell(w);
@@ -175,19 +157,53 @@ pub fn present_at(window: &gtk::Window, x: i32, y: i32, reach: gtk::cairo::Recta
         frames.set(frames.get() + 1);
         if frames.get() < 4 { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
     });
+}
+
+/// GNOME remembers which window is under the mouse, also when that window (`changed`) starts or stops to let clicks through.
+/// Another one that comes and goes makes it look again, once GNOME heard of the change: that goes along with a frame.
+pub fn look_again_under_the_mouse(changed: &gtk::Window) {
+    if !available() {
+        return;
+    }
+    let frames = Cell::new(0);
+    changed.add_tick_callback(move |_, _| {
+        frames.set(frames.get() + 1);
+        if frames.get() < 3 {
+            return glib::ControlFlow::Continue;
+        }
+        let speck = crate::record::windows::overlay_window("overlay-flight-speck");
+        speck.set_default_size(1, 1);
+        let gone = speck.clone();
+        present_at(&speck, 0, 0, gtk::cairo::RectangleInt::new(0, 0, 0, 0), move || gone.destroy());
+        glib::ControlFlow::Break
+    });
+}
+
+/// Shows a tagged window at (x, y) and keeps it on top. Only `reach` of it takes clicks, the rest lets them through.
+/// `then` runs once it is there, or at once without the helper.
+pub fn present_at(window: &gtk::Window, x: i32, y: i32, reach: gtk::cairo::RectangleInt, then: impl FnOnce() + 'static) {
+    // Before it is on the screen: GNOME remembers what was under the mouse.
+    WidgetExt::realize(window);
+    set_reach(window, reach);
+    window.present();
     let (window, tries, then) = (window.downgrade(), Cell::new(0), Cell::new(Some(then)));
     let done = Cell::new(!available());
     glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+        let Some(title) = window.upgrade().and_then(|w| w.title()) else { return glib::ControlFlow::Break };
+        let place = || call("Place", Some(&(title.as_str(), x, y, true).to_variant())).and_then(|v| v.get::<(bool,)>());
+        tries.set(tries.get() + 1);
         if done.get() {
-            // One frame later, so it is really there.
+            // At least one frame later, so it is really there. And once more, for when GNOME gave it a place of its own.
+            if available() && !is_shown(&title) && tries.get() <= 60 {
+                return glib::ControlFlow::Continue;
+            }
+            place();
             if let Some(f) = then.take() {
                 f();
             }
             return glib::ControlFlow::Break;
         }
-        let Some(title) = window.upgrade().and_then(|w| w.title()) else { return glib::ControlFlow::Break };
-        let placed = call("Place", Some(&(title.as_str(), x, y, true).to_variant())).and_then(|v| v.get::<(bool,)>());
-        tries.set(tries.get() + 1);
+        let placed = place();
         done.set(placed.is_none_or(|(b,)| b) || tries.get() > 60);
         glib::ControlFlow::Continue
     });
@@ -207,13 +223,15 @@ pub fn focus(window: &impl IsA<gtk::Window>) {
     if !available() {
         return;
     }
-    // Until it has had it for a moment: another window of ours that leaves just then hands the keyboard on.
+    // Until it has had it for a moment: another window of ours that leaves just then hands the keyboard on. And once more at
+    // the end: GNOME forgets to put a window on top when another one goes at that very moment, so it had the keyboard but
+    // stood under the app.
     let (tries, has) = (Cell::new(0u32), Cell::new(0u32));
     glib::timeout_add_local(std::time::Duration::from_millis(40), move || {
         tries.set(tries.get() + 1);
         has.set(if window.is_active() { has.get() + 1 } else { 0 });
         let Some(title) = window.title().filter(|_| has.get() < 4 && tries.get() < 25) else { return glib::ControlFlow::Break };
-        if has.get() == 0 && call("Focus", Some(&(title.as_str(),).to_variant())).is_none() {
+        if matches!(has.get(), 0 | 3) && call("Focus", Some(&(title.as_str(),).to_variant())).is_none() {
             return glib::ControlFlow::Break;
         }
         glib::ControlFlow::Continue
@@ -327,6 +345,9 @@ const LIVE_SINCE: &str = "0.9.5";
 /// The first helper that scrolls a page, takes a picture of an area, and moves the top bar icon.
 const PAGE_SINCE: &str = "1.0.0";
 
+/// The first helper that knows the shortcuts of 1.1, takes a picture at every click, and tells which shortcuts are pressed.
+const GUIDE_SINCE: &str = "1.1.0";
+
 /// Whether the helper that runs now is this version or newer. GNOME loads a new one only at the next login.
 fn has(since: &str) -> bool {
     // Asked once: the pointer over a window needs it for every step.
@@ -338,16 +359,25 @@ fn has(since: &str) -> bool {
 
 /// Whether full page works now; says what to do when it does not.
 pub fn can_scroll() -> bool {
-    if has(PAGE_SINCE) {
+    has_or_tells(PAGE_SINCE, "Full page", "Only Ubuntu with GNOME lets Capio scroll a page.")
+}
+
+/// Whether a step guide can be made now; says what to do when it cannot.
+pub fn can_guide() -> bool {
+    has_or_tells(GUIDE_SINCE, "The step guide", "Only Ubuntu with GNOME lets Capio see where you click.")
+}
+
+fn has_or_tells(since: &str, what: &str, why: &str) -> bool {
+    if has(since) {
         return true;
     }
     if std::path::Path::new("/usr/share/gnome-shell/extensions").join(crate::HELPER_UUID).exists() {
         crate::ui::toast::show_info(
             "Log out and back in once",
-            "Full page needs the new Capio helper in the top bar. Ubuntu starts it at your next login.",
+            &format!("{what} needs the new Capio helper in the top bar. Ubuntu starts it at your next login."),
         );
     } else {
-        crate::ui::toast::show_error("Full page needs the Capio helper", "Only Ubuntu with GNOME lets Capio scroll a page.");
+        crate::ui::toast::show_error(&format!("{what} needs the Capio helper"), why);
     }
     false
 }
@@ -476,8 +506,17 @@ thread_local! {
 pub fn set_shortcuts(pairs: &[(String, String)]) {
     let list: Vec<(String, String)> = pairs.to_vec();
     let answer = call("SetShortcuts", Some(&(list,).to_variant())).and_then(|v| v.get::<(Vec<(String, bool)>,)>());
-    let refused = answer.map(|(r,)| r.into_iter().filter(|(name, ok)| !ok && (name != "full-page" || has(PAGE_SINCE))).map(|(name, _)| name).collect()).unwrap_or_default();
+    let refused = answer.map(|(r,)| r.into_iter().filter(|(name, ok)| !ok && is_known(name)).map(|(name, _)| name).collect()).unwrap_or_default();
     REFUSED.with(|r| *r.borrow_mut() = refused);
+}
+
+/// Whether the helper that runs now has this action at all: an older one refuses what it does not know, and that is no clash.
+fn is_known(action: &str) -> bool {
+    match action {
+        "full-page" => has(PAGE_SINCE),
+        "text" | "again" | "guide" => has(GUIDE_SINCE),
+        _ => true,
+    }
 }
 
 /// True when the last hand over could not grab this action's shortcut.

@@ -6,7 +6,7 @@
 <img src="docs/readme/choose.webp" alt="Capio on a Mac: an area of a shop page is selected, with an arrow, a box and a note drawn on it, and the bar with tools, Screenshot, Full page, Video and GIF under it" width="100%">
 
 <p align="center">
-  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 1.0.0</b></a> for Mac and Ubuntu
+  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 1.1.0</b></a> for Mac and Ubuntu
   &nbsp;·&nbsp; <a href="#install">Install</a>
   &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a>
   &nbsp;·&nbsp; <a href="#connect-it-to-amfora">Connect to Amfora</a>
@@ -14,6 +14,18 @@
 </p>
 
 <br>
+
+### Click once, explain it for good
+
+Start a step guide and do what you want to explain. Every click becomes a step: a picture with a number and an arrow, and the name of the button you clicked. Change the words, leave a step out, and save it as one long picture or as a PDF. Good for a customer who asks how it works.
+
+<img src="docs/readme/guide.webp" alt="A step guide of six steps: a title, step 1, Click Bikes, with a picture of the page, a number and an arrow to the button, and Copy, PDF and Save as picture at the top" width="100%">
+
+### Private details covered with one click
+
+Capio finds email addresses, phone numbers, bank accounts, cards, IP addresses and keys in your picture and offers to hide them. The covers are solid and part of the saved picture, so nothing can be made visible again. It all happens on your computer. Capio can miss one, so look before you share.
+
+<img src="docs/readme/private.webp" alt="An order with the email address, phone number, IBAN, IP address and key covered by labels, and a small bar that says 6 hidden" width="100%">
 
 ### One bar for everything
 
@@ -39,11 +51,41 @@ Microphone, computer sound from all apps or one, and your webcam as a circle, a 
 
 <img src="docs/readme/record.webp" alt="Ready to record: the webcam in a circle with its own buttons, chips for microphone, computer sound, camera and countdown, and a red Record button" width="100%">
 
+### The video goes where you click
+
+Switch on Zoom to clicks after a recording and the picture glides closer to every place you clicked, and back again. You see it before you save, and it works for a GIF too.
+
+<img src="docs/readme/zoom.webp" alt="The preview of a recording that zoomed in on the button Add to cart, with the film strip and the switch Zoom to clicks under it" width="100%">
+
+### Show the keys you press
+
+Shortcuts appear as key caps at the bottom of your recording. On the Mac you can also show everything you type. Password fields are left out.
+
+<img src="docs/readme/keys.webp" alt="A recording with key caps at the bottom: Command K, and Shift Command S three times" width="100%">
+
 ### Cut it right after
 
-Stop, and the film strip is where the bar was. Drag the ends, play it, save. Nothing is encoded again, so a long recording is cut at once.
+Stop, and the film strip is where the bar was. Drag the ends, play it, save. Without the zoom nothing is encoded again, so a long recording is cut at once.
 
 <img src="docs/readme/trim.webp" alt="The film strip after a recording: frames with the sound under them, two grips, the time that is left, and Save" width="100%">
+
+### Text out of anything
+
+Point at a block of text or drag over it, and the words are on your clipboard: from a photo, a video or a window that does not let you select. A QR code gives you its link.
+
+<img src="docs/readme/text.webp" alt="A white card in the corner with the copied text of an order, 28 words, with Lines and One line" width="100%">
+
+### The same area again, before and after
+
+One shortcut takes the last area once more. The two pictures go together in one, marked Before and After.
+
+<img src="docs/readme/before-after.webp" alt="One picture with an orange bike marked Before and the same bike in blue marked After" width="100%">
+
+### A background for your site or README
+
+Put a soft colour behind a screenshot, with space, round corners and a shadow. The original stays as it is.
+
+<img src="docs/readme/background.webp" alt="A screenshot on an indigo background with round corners and a shadow, and a panel with eight backgrounds, Space, Corners and Shadow" width="100%">
 
 ### Everything you took, one click away
 
@@ -73,10 +115,14 @@ The same bar, card, overview and settings on Ubuntu with GNOME, and every versio
 
 - **Screenshots** as PNG or JPEG, at Retina or Normal size. Window screenshots with their shadow if you like.
 - **Full pages**, scrolled by Capio, as one long picture.
+- **A timer** of 3, 5 or 10 seconds, for a menu that closes when you click somewhere else.
+- **Step guides** with a number and an arrow for every click, as a picture or a PDF.
+- **Private details** covered with one click, or always at once.
 - **Screencasts** as MP4 at Original, 1080p or 720p and 30 or 60 frames a second, with the microphone and the camera you choose, pause and a ring around mouse clicks.
 - **Computer sound** from all apps or one app. Microphone and computer sound end up in one sound track, so a call has both sides.
 - **GIFs** at the width and the frames a second you choose.
-- **Text in pictures** is found by search, and copied with one click.
+- **Text in pictures** is found by search, and copied from any place on your screen. QR codes and barcodes too.
+- **Backgrounds** with space, round corners and a shadow, and **before and after** in one picture.
 - **Pin** a capture on top of everything while you work.
 - **Links from your own server**, made only when you ask, gone again after 7 days.
 - **Updates in the app.** Capio looks for a new version when it starts and once a day, shows what is new and asks before it installs. A download is only installed when it carries Capio's own signature.
@@ -92,9 +138,12 @@ The same bar, card, overview and settings on Ubuntu with GNOME, and every versio
 | `⌃⌘4` | `Alt Super 4` | Video, again to stop |
 | `⌃⌘5` | `Alt Super 5` | GIF, again to stop |
 | `⌃⌘6` | `Alt Super 6` | Full page |
+| `⌃⌘7` | `Alt Super 7` | Copy text or a QR code |
+| `⌃⌘8` | `Alt Super 0` | The same area again |
+| `⌃⌘9` | `Alt Super 9` | Step guide, again when you are done |
 | `⇧⌘V` | `Alt Super V` | Clipboard, when it is on in Settings, Clipboard |
 
-With the bar open: `A` arrow, `R` box, `P` pen, `T` text, `H` highlight, `N` number, `B` blur, `C` colours, `1` to `5` a colour, `Tab` the next kind, arrows move the area, `Esc` goes back.
+With the bar open: `A` arrow, `R` box, `P` pen, `T` text, `H` highlight, `N` number, `B` blur, `C` colours, `1` to `5` a colour, `X` hides private details, `W` sets the timer, `Tab` the next kind, arrows move the area, `Esc` goes back. In the large view `G` is for the background.
 
 Super is the key with the Windows logo on most PC keyboards. The shortcuts in the table can be changed in Settings, Shortcuts.
 
@@ -108,7 +157,7 @@ Super is the key with the Windows logo on most PC keyboards. The shortcuts in th
    System Settings, Privacy & Security, scroll down and choose **Open Anyway**.
 3. Allow **Screen Recording** when macOS asks (System Settings, Privacy & Security, Screen & System Audio
    Recording). The microphone and the camera are only asked for when you turn them on, and **Accessibility** only when
-   Capio may scroll a full page for you.
+   Capio may scroll a full page for you or show the keys you press.
 
 Needs macOS 15 or later, on Apple silicon or Intel.
 

@@ -60,11 +60,13 @@ public enum ShortcutAction: String, CaseIterable, Sendable {
     case area, quick, window, screencast, gif
     /// 0.9.5: opens the clipboard history. Only registered while "Remember the clipboard" is on.
     case clipboard
-    /// 1.0: a page longer than the screen, scrolled and put together. Last, so the numbers of the others stay.
+    /// 1.0: a page longer than the screen, scrolled and put together.
     case fullPage
+    /// 1.1: only the text of an area; the last area once more; a picture at every click. New ones come last, so the numbers of the others stay.
+    case text, again, guide
 
     /// The actions that start a capture: the menu bar menu lists these, the clipboard list has no entry there.
-    public static let captures: [ShortcutAction] = [.area, .quick, .window, .fullPage, .screencast, .gif]
+    public static let captures: [ShortcutAction] = [.area, .quick, .window, .again, .fullPage, .text, .guide, .screencast, .gif]
 
     public var title: String {
         switch self {
@@ -75,6 +77,9 @@ public enum ShortcutAction: String, CaseIterable, Sendable {
         case .gif: return "Record GIF"
         case .clipboard: return "Clipboard"
         case .fullPage: return "Full page"
+        case .text: return "Text"
+        case .again: return "Same area again"
+        case .guide: return "Step guide"
         }
     }
 
@@ -87,6 +92,9 @@ public enum ShortcutAction: String, CaseIterable, Sendable {
         case .gif: return "Record GIF"
         case .clipboard: return "Clipboard History"
         case .fullPage: return "Capture a Full Page"
+        case .text: return "Copy Text"
+        case .again: return "Same Area Again"
+        case .guide: return "Make a Step Guide"
         }
     }
 
@@ -98,6 +106,9 @@ public enum ShortcutAction: String, CaseIterable, Sendable {
         case .screencast, .gif: return "Again to stop"
         case .clipboard: return "While Remember what you copy is on"
         case .fullPage: return "The page scrolls by itself"
+        case .text: return "Only the words, or the link in a QR code"
+        case .again: return "The last area, at once"
+        case .guide: return "A picture at every click. Again when you are done"
         }
     }
 
@@ -111,6 +122,9 @@ public enum ShortcutAction: String, CaseIterable, Sendable {
         case .gif: return Shortcut(keyCode: 23, modifiers: mods, label: "5")
         case .clipboard: return Shortcut(keyCode: 9, modifiers: Shortcut.shift | Shortcut.command, label: "V")
         case .fullPage: return Shortcut(keyCode: 22, modifiers: mods, label: "6")
+        case .text: return Shortcut(keyCode: 26, modifiers: mods, label: "7")
+        case .again: return Shortcut(keyCode: 28, modifiers: mods, label: "8")
+        case .guide: return Shortcut(keyCode: 25, modifiers: mods, label: "9")
         }
     }
 

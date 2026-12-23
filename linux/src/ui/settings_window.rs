@@ -119,12 +119,6 @@ button.set-item:focus-visible { outline: 2px solid @accent_text; outline-offset:
 .set-title { font-size: 26px; font-weight: 700; letter-spacing: -0.6px; }
 .set-sheet scrolledwindow, .set-sheet viewport { background: none; border: none; }
 .set-sheet undershoot, .set-sheet overshoot { background: none; box-shadow: none; }
-.capio-settings windowcontrols { margin: 0; padding: 0; }
-.capio-settings windowcontrols button { all: unset; min-width: 28px; min-height: 28px; margin-left: 6px; border-radius: 14px; -gtk-icon-size: 16px;
-  color: @pane_ink; background-color: alpha(@pane_ink, 0.08); transition: background-color 120ms ease-out; }
-.capio-settings windowcontrols button > image { background: none; box-shadow: none; }
-.capio-settings windowcontrols button:hover { background-color: alpha(@pane_ink, 0.16); }
-.capio-settings windowcontrols button:focus-visible { outline: 2px solid @accent_text; outline-offset: 2px; }
 "#;
 
 /// Opens Settings, on `tab` when the caller needs that page: "general", "look", "screenshots", "recording", "clipboard",
@@ -201,7 +195,6 @@ fn build() -> std::rc::Rc<Settings> {
     whole.append(&side(&items, &patch));
     whole.append(&sheet(&title, &scroller));
     let clear = ClearWindow::new("Capio Settings", WIDTH, HIGH as i32, &whole);
-    clear.window.add_css_class("capio-settings");
     clear.window.add_controller(page_keys());
     clear.window.connect_close_request(|_| {
         settings_shortcuts::stop_listening();

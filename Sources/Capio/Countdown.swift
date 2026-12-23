@@ -2,13 +2,15 @@ import AppKit
 import Carbon.HIToolbox
 import CapioCore
 
-/// The countdown over the area: a large number in a dark circle, and a red line that runs round the area once while it
+/// The countdown over the area: a large number in a dark circle, and a line that runs round the area once while it
 /// counts, so you see the time without looking at the number. Part of the overlay, which is gone before the first frame.
 final class CountdownView: NSView {
     /// The area in the overlay's points, and the radius of its corners.
     var selection: CGRect = .zero { didSet { needsDisplay = true } }
     var radius: CGFloat = 10
     var number = 3
+    /// Red only records.
+    var line = Theme.record
     /// How far this second is, and the whole countdown, 0 to 1.
     private var second = 0.3
     private var all = 0.0
@@ -63,7 +65,7 @@ final class CountdownView: NSView {
         ctx.setLineDash(phase: 0, lengths: [length * min(all, 1), length * 2])
         ctx.setLineWidth(5)
         ctx.setLineCap(.round)
-        ctx.setStrokeColor(Theme.record.cgColor)
+        ctx.setStrokeColor(line.cgColor)
         ctx.addPath(path)
         ctx.strokePath()
         ctx.setLineDash(phase: 0, lengths: [])
@@ -86,10 +88,21 @@ final class CountdownKeys {
     init(onReturn: @escaping () -> Void, onEscape: @escaping () -> Void) {
         self.onReturn = onReturn
         self.onEscape = onEscape
+        // Return, keypad Enter, Esc. A key another app holds is skipped; the overlay still hears it while it has the keyboard.
+        register([(kVK_Return, 1), (kVK_ANSI_KeypadEnter, 2), (kVK_Escape, 3)])
+    }
+
+    /// Only Esc: Return stays with the app in front.
+    init(escape: @escaping () -> Void) {
+        onReturn = {}
+        onEscape = escape
+        register([(kVK_Escape, 3)])
+    }
+
+    private func register(_ keys: [(code: Int, id: Int)]) {
         Self.installHandlerOnce()
         Self.current = self
-        // Return, keypad Enter, Esc. A key another app holds is skipped; the overlay still hears it while it has the keyboard.
-        for (code, id) in [(kVK_Return, 1), (kVK_ANSI_KeypadEnter, 2), (kVK_Escape, 3)] {
+        for (code, id) in keys {
             var ref: EventHotKeyRef?
             let status = RegisterEventHotKey(UInt32(code), 0, EventHotKeyID(signature: countdownKeySignature, id: UInt32(id)),
                                              GetApplicationEventTarget(), 0, &ref)

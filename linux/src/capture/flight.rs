@@ -214,21 +214,25 @@ impl Sheet {
         let r = Rect::new(x - (width - w) / 2.0, y - (height - h) / 2.0, width, height);
         let radius = radius.max(0.0);
         sheet(s, picture, &r, radius, EDGE, 0.36);
-        if !self.lit {
-            return;
+        if self.lit {
+            draw_moment(s, &self.from, &r, radius, self.age.get());
         }
-        let (light, ring) = ((1.0 - self.age.get() / LIGHT) as f32, (self.age.get() / RING.0).min(1.0));
-        if light > 0.0 {
-            s.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds(&r), radius as f32));
-            s.append_color(&gdk::RGBA::new(1.0, 1.0, 1.0, 0.9 * light), &bounds(&r));
-            s.pop();
-        }
-        if ring < 1.0 {
-            let out = RING.1 * (1.0 - (1.0 - ring).powi(3));
-            let c = style::accent().shades().base;
-            let color = gdk::RGBA::new(c.r as f32, c.g as f32, c.b as f32, (0.85 * (1.0 - ring)) as f32);
-            let line = gsk::RoundedRect::from_rect(bounds(&self.from.inset(-out, -out)), (10.0 + out) as f32);
-            s.append_border(&line, &[(5.0 - 4.0 * ring) as f32; 4], &[color; 4]);
-        }
+    }
+}
+
+/// The moment itself, `age` seconds ago: a short light over the picture, now at `r`, and a ring that runs off where it was taken.
+pub(super) fn draw_moment(s: &gtk::Snapshot, from: &Rect, r: &Rect, radius: f64, age: f64) {
+    let (light, ring) = ((1.0 - age / LIGHT) as f32, (age / RING.0).min(1.0));
+    if light > 0.0 {
+        s.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds(r), radius as f32));
+        s.append_color(&gdk::RGBA::new(1.0, 1.0, 1.0, 0.9 * light), &bounds(r));
+        s.pop();
+    }
+    if ring < 1.0 {
+        let out = RING.1 * (1.0 - (1.0 - ring).powi(3));
+        let c = style::accent().shades().base;
+        let color = gdk::RGBA::new(c.r as f32, c.g as f32, c.b as f32, (0.85 * (1.0 - ring)) as f32);
+        let line = gsk::RoundedRect::from_rect(bounds(&from.inset(-out, -out)), (10.0 + out) as f32);
+        s.append_border(&line, &[(5.0 - 4.0 * ring) as f32; 4], &[color; 4]);
     }
 }

@@ -23,8 +23,9 @@ const RED: gdk::RGBA = gdk::RGBA::new(240.0 / 255.0, 55.0 / 255.0, 47.0 / 255.0,
 const LINE: f64 = 4.0;
 /// How far the red light round the edge reaches.
 const GLOW: f64 = 8.0;
-/// The helper puts a new window in its place within this time; until then nothing of it shows.
+/// The helper puts a new window in its place within this time; until then nothing of it shows. On a busy computer it takes a few.
 const SETTLE: Duration = Duration::from_millis(170);
+const PLACE_TRIES: u32 = 20;
 /// So long after the pointer left the bar only the time stays, and this near it all comes back.
 const MINI_AFTER: Duration = Duration::from_millis(2600);
 const NEAR: f64 = 70.0;
@@ -155,8 +156,15 @@ impl Stage {
             glib::ControlFlow::Continue
         });
         let g = desk::frame(&self.monitor);
-        helper::place(&self.window, g.x(), g.y());
-        glib::timeout_future(SETTLE).await;
+        let is_there = Rc::new(Cell::new(false));
+        let there = is_there.clone();
+        helper::place_then(&self.window, g.x(), g.y(), move || there.set(true));
+        for _ in 0..PLACE_TRIES {
+            glib::timeout_future(SETTLE).await;
+            if is_there.get() {
+                break;
+            }
+        }
         self.root.set_opacity(1.0);
         self.near_at.set(Instant::now());
         self.fade_edge();

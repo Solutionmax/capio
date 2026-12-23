@@ -1,26 +1,34 @@
 //! The picture in the large view, with new marks on top (Capio/LookPicture.swift). Marks are kept in picture points (top
 //! left origin), the space the export uses, so what is saved looks like what is on the screen at any size. Marks that
 //! were saved before are part of the picture: they can be drawn over, not moved.
-use crate::capture::canvas::{Canvas, Down, Drag};
+use crate::capture::canvas::{Canvas, Down, Drag, Key as DrawKey};
 use crate::capture::draw_model::{DrawEvent, DrawModel};
-use crate::capture::{render, style};
+use crate::capture::hide_pill::{Ask, HidePill};
+use crate::capture::reading::Reader;
+use crate::capture::{glass, render, style, taking};
 use crate::core::annotation::{self, Palette, Rgba, Tool};
 use crate::core::geometry::{Point, Rect, SelectionMath, Size};
+use crate::core::private_details::{CoverChoice, PrivateChoice};
+use crate::ui::background_paint;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib, graphene, gsk, pango};
 use image::RgbaImage;
 use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
+/// How wide the small one for its background is.
+const SMALL: u32 = 200;
 /// So many rows of the picture in one texture: a very long picture is more than a graphics card takes at once.
 const PIECE: u32 = 4096;
 const PLACEHOLDER: &str = "Type, then Return";
 /// The bar at the side of a long picture, and how far from the edge it is.
 const THUMB: f64 = 6.0;
 const THUMB_ROOM: f64 = 11.0;
+/// Over the picture is as much room as a tag with its size would take, for the pill about private details.
+const TAG_ROOM: f64 = 40.0;
 
 /// A part of the picture, from `top` to `bottom` in shares of its height.
 struct Tile {
@@ -37,8 +45,9 @@ pub struct Picture {
     /// What draws it, and what the text field lies in.
     view: gtk::Widget,
     root: gtk::Overlay,
-    /// Where it is on the screen once it has landed.
-    frame: Rect,
+    /// Where it is on the screen once it has landed, and that with its background.
+    frame: Cell<Rect>,
+    all: Cell<Rect>,
     tiles: RefCell<Vec<Tile>>,
     /// None until the file is read; until then a small version stands in for it.
     canvas: RefCell<Option<Canvas>>,
@@ -49,6 +58,12 @@ pub struct Picture {
     /// The words of a text mark that is being typed, and where they start.
     typing: RefCell<Option<(gtk::Text, Point)>>,
     changed: Box<dyn Fn()>,
+    /// Offers to cover what is private in it, once it is read. Covers that were saved before are part of the picture, like marks.
+    reader: Rc<Reader>,
+    pill: Rc<HidePill>,
+    /// The covers move.
+    moves: Cell<bool>,
+    me: Weak<Picture>,
 }
 
 /// How large a picture is in pixels and how dense, from the start of its file.
@@ -69,7 +84,7 @@ impl Picture {
     ) -> Rc<Picture> {
         style::load();
         Rc::new_cyclic(|weak: &std::rc::Weak<Picture>| {
-            let me = weak.clone();
+            let (me, for_pill) = (weak.clone(), weak.clone());
             Picture {
                 size: Size::new(f64::from(pixels.0) / scale, f64::from(pixels.1) / scale),
                 scale,
@@ -80,31 +95,44 @@ impl Picture {
                 }),
                 view: view.clone().upcast(),
                 root: root.clone(),
-                frame,
+                frame: Cell::new(frame),
+                all: Cell::new(frame),
                 tiles: RefCell::new(small.map(|texture| Tile { texture, top: 0.0, bottom: 1.0 }).into_iter().collect()),
                 canvas: RefCell::new(None),
                 scrolled: Cell::new(0.0),
                 live: Cell::new(false),
                 typing: RefCell::new(None),
                 changed: Box::new(changed),
+                reader: Rc::default(),
+                pill: HidePill::new(root, move |ask| for_pill.upgrade().into_iter().for_each(|p| p.asked(ask))),
+                moves: Cell::new(false),
+                me: weak.clone(),
             }
         })
     }
 
     /// Reading a 5K picture takes a moment: next to GTK's thread, the small one flies meanwhile.
-    pub fn read(self: &Rc<Self>, path: std::path::PathBuf) {
+    /// `then` gets it small, and whether it has see through edges.
+    pub fn read(self: &Rc<Self>, path: std::path::PathBuf, then: impl FnOnce(RgbaImage, bool) + 'static) {
         let me = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            let read = gtk::gio::spawn_blocking(move || image::load_from_memory(&std::fs::read(path).ok()?).ok().map(|i| i.to_rgba8()));
-            let full = read.await.ok().flatten();
-            let (Some(p), Some(full)) = (me.upgrade(), full) else { return };
+            let read = gtk::gio::spawn_blocking(move || {
+                let full = image::load_from_memory(&std::fs::read(path).ok()?).ok()?.to_rgba8();
+                let k = f64::from(SMALL) / f64::from(full.width().max(1));
+                let small = image::imageops::thumbnail(&full, SMALL, ((f64::from(full.height()) * k) as u32).clamp(1, SMALL * 4));
+                let is_cut = background_paint::is_cut(&full);
+                Some((full, small, is_cut))
+            });
+            let (Some(p), Some((full, small, is_cut))) = (me.upgrade(), read.await.ok().flatten()) else { return };
             p.show(Arc::new(full));
+            then(small, is_cut);
         });
     }
 
     fn show(&self, full: Arc<RgbaImage>) {
         self.tiles.replace(pieces(&full));
         let whole = self.bounds();
+        self.find_private(full.clone());
         let mut canvas = Canvas::new(whole, full, self.scale, self.model.inks());
         canvas.selection = Some(whole);
         canvas.tool = self.model.tool();
@@ -112,7 +140,82 @@ impl Picture {
         self.view.queue_draw();
     }
 
+    // ---- private details ----
+
+    /// Only an offer, also with Hide at once: opening a picture does not change it.
+    fn find_private(&self, full: Arc<RgbaImage>) {
+        if taking::choice() == PrivateChoice::Off {
+            return;
+        }
+        let me = self.me.clone();
+        self.reader.start(full, self.scale, move |read| {
+            let Some(p) = me.upgrade() else { return };
+            if let Some(c) = p.canvas.borrow_mut().as_mut() {
+                c.hide.style = CoverChoice::from_stored(&crate::prefs::get().covers);
+                c.hide.look(read.details.clone());
+                c.reading = Some(read);
+            }
+            p.follow_hide();
+        });
+    }
+
+    /// The pill once the picture has landed, and the covers on their way.
+    fn follow_hide(&self) {
+        let hide = self.canvas.borrow().as_ref().map(|c| c.hide.clone());
+        let Some(hide) = hide.filter(|h| self.live.get() && h.found() > 0) else { return self.pill.hide() };
+        let f = self.all.get();
+        let tag = Rect::new(f.x, f.y - TAG_ROOM, 0.0, TAG_ROOM - 12.0);
+        self.pill.show(&hide, f, tag, Rect::new(0.0, 0.0, self.root.width().into(), self.root.height().into()));
+        if hide.is_at_rest() || self.moves.replace(true) {
+            return;
+        }
+        let me = self.me.clone();
+        glass::animate(&self.view, move |dt| {
+            let Some(p) = me.upgrade() else { return true };
+            let rests = p.canvas.borrow_mut().as_mut().is_none_or(|c| c.step(dt));
+            p.moves.set(!rests);
+            p.view.queue_draw();
+            rests
+        });
+    }
+
+    fn asked(&self, ask: Ask) {
+        if let Some(c) = self.canvas.borrow_mut().as_mut() {
+            c.asked(ask);
+        }
+        if matches!(ask, Ask::Hide | Ask::Kind(..)) { self.refresh() } else { self.follow_hide() }
+    }
+
+    /// X, the digits of the list of what is hidden, and Esc that puts it away.
+    pub fn hide_key(&self, key: DrawKey) -> bool {
+        let is_done = self.live.get() && self.canvas.borrow_mut().as_mut().is_some_and(|c| {
+            let shuts = key == DrawKey::Escape && c.hide.shows_menu();
+            if shuts {
+                c.hide.show_menu(false);
+            }
+            shuts || c.hide_key(key)
+        });
+        if is_done {
+            self.refresh();
+        }
+        is_done
+    }
+
+    /// Nobody waits for the words any more.
+    pub fn stop_reading(&self) {
+        self.pill.hide();
+        self.reader.reset();
+    }
+
     // ---- where things are ----
+
+    /// Another place: there is a background behind it, or no more. `all`: that with its edge.
+    pub fn set_frame(self: &Rc<Self>, frame: Rect, all: Rect) {
+        self.commit_text();
+        self.frame.set(frame);
+        self.all.set(all);
+        self.follow_hide();
+    }
 
     fn bounds(&self) -> Rect {
         Rect::new(0.0, 0.0, self.size.w, self.size.h)
@@ -125,7 +228,7 @@ impl Picture {
 
     /// How much taller the picture is than what shows of it, in picture points.
     fn below(&self) -> f64 {
-        (self.size.h - self.frame.h / self.zoom(&self.frame)).max(0.0)
+        (self.size.h - self.frame.get().h / self.zoom(&self.frame.get())).max(0.0)
     }
 
     fn is_long(&self) -> bool {
@@ -139,13 +242,13 @@ impl Picture {
     }
 
     fn to_picture(&self, v: Point) -> Point {
-        let (o, k) = (self.origin(&self.frame), self.zoom(&self.frame));
+        let (o, k) = (self.origin(&self.frame.get()), self.zoom(&self.frame.get()));
         Point::new((v.x - o.x) / k, (v.y - o.y) / k)
     }
 
     /// The part that shows, in picture points: a mark ends where the screen does.
     fn visible_part(&self) -> Rect {
-        let high = (self.frame.h / self.zoom(&self.frame)).min(self.size.h);
+        let high = (self.frame.get().h / self.zoom(&self.frame.get())).min(self.size.h);
         Rect::new(0.0, self.scrolled.get(), self.size.w, high)
     }
 
@@ -155,7 +258,7 @@ impl Picture {
             return;
         }
         self.commit_text();
-        self.scrolled.set((self.scrolled.get() + d / self.zoom(&self.frame)).clamp(0.0, self.below()));
+        self.scrolled.set((self.scrolled.get() + d / self.zoom(&self.frame.get())).clamp(0.0, self.below()));
         self.view.queue_draw();
     }
 
@@ -165,12 +268,15 @@ impl Picture {
         self.scrolled.set(0.0);
         if let Some(c) = self.canvas.borrow_mut().as_mut().filter(|_| !keeps_marks) {
             c.annotations.clear();
+            c.hide.reset();
         }
+        self.stop_reading();
         self.view.queue_draw();
     }
 
     pub fn land(&self) {
         self.live.set(true);
+        self.follow_hide();
         self.view.queue_draw();
     }
 
@@ -178,14 +284,28 @@ impl Picture {
 
     pub fn cursor(&self, v: Point) -> &'static str {
         match self.model.tool() {
-            Some(t) if self.live.get() && self.frame.contains(v) => if t == Tool::Text { "text" } else { "crosshair" },
+            Some(t) if self.live.get() && self.frame.get().contains(v) => if t == Tool::Text { "text" } else { "crosshair" },
+            None if self.live.get() && self.frame.get().contains(v) && self.is_over_cover(v) => "pointer",
             _ => "default",
         }
     }
 
+    fn is_over_cover(&self, v: Point) -> bool {
+        let p = self.to_picture(v);
+        self.canvas.borrow().as_ref().is_some_and(|c| c.hide.is_over(p))
+    }
+
     pub fn down(self: &Rc<Self>, v: Point) {
         self.commit_text();
-        if !self.live.get() || !self.frame.contains(v) {
+        if !self.live.get() || !self.frame.get().contains(v) {
+            return;
+        }
+        if self.model.tool().is_none() {
+            // A click on a cover opens it.
+            let p = self.to_picture(v);
+            if self.canvas.borrow_mut().as_mut().is_some_and(|c| c.hide.toggle(p)) {
+                self.refresh();
+            }
             return;
         }
         let p = SelectionMath::clamp(self.to_picture(v), &self.visible_part());
@@ -236,16 +356,17 @@ impl Picture {
     fn refresh(&self) {
         self.model.set_can_undo(self.canvas.borrow().as_ref().is_some_and(Canvas::can_undo));
         self.view.queue_draw();
+        self.follow_hide();
         (self.changed)();
     }
 
-    /// Something to save: a mark, or text still being typed.
+    /// Something to save: a mark, a cover, or text still being typed.
     pub fn has_marks(&self) -> bool {
         let types = self.typing.borrow().as_ref().is_some_and(|(t, _)| !t.text().trim().is_empty());
-        types || self.canvas.borrow().as_ref().is_some_and(Canvas::can_undo)
+        types || self.canvas.borrow().as_ref().is_some_and(Canvas::is_marked)
     }
 
-    /// The picture with the new marks burnt in, at full pixel size.
+    /// The picture with the new marks and covers burnt in, at full pixel size.
     pub fn export(self: &Rc<Self>) -> Option<RgbaImage> {
         self.commit_text();
         self.canvas.borrow().as_ref()?.export()
@@ -290,7 +411,7 @@ impl Picture {
     fn dress_text(&self) {
         let typing = self.typing.borrow();
         let Some((field, _)) = typing.as_ref() else { return };
-        let k = self.zoom(&self.frame);
+        let k = self.zoom(&self.frame.get());
         field.set_attributes(Some(&style::entry_attributes(annotation::TEXT_SIZE * k, self.model.inks().get(Tool::Text))));
         let words = field.create_pango_layout(Some(&words(field)));
         words.set_font_description(Some(&style::font(annotation::TEXT_SIZE * k, pango::Weight::Bold)));
@@ -299,9 +420,12 @@ impl Picture {
 
     /// Where the field goes when `child` is it: over the words of the tag.
     pub fn place_of(&self, child: &gtk::Widget) -> Option<gdk::Rectangle> {
+        if child == self.pill.widget.upcast_ref::<gtk::Widget>() {
+            return self.pill.place();
+        }
         let typing = self.typing.borrow();
         let (field, at) = typing.as_ref().filter(|(f, _)| f.upcast_ref::<gtk::Widget>() == child)?;
-        let (o, k) = (self.origin(&self.frame), self.zoom(&self.frame));
+        let (o, k) = (self.origin(&self.frame.get()), self.zoom(&self.frame.get()));
         let (_, wants) = field.preferred_size();
         Some(gdk::Rectangle::new((o.x + at.x * k).round() as i32, (o.y + at.y * k).round() as i32, wants.width(), wants.height()))
     }
@@ -335,12 +459,15 @@ impl Picture {
             let at = graphene::Rect::new(o.x as f32, top as f32, (self.size.w * k) as f32, (bottom - top) as f32);
             snapshot.append_scaled_texture(&t.texture, gsk::ScalingFilter::Trilinear, &at);
         }
-        let marks = self.canvas.borrow().as_ref().map(Canvas::marks).unwrap_or_default();
-        if !marks.is_empty() || self.typing.borrow().is_some() {
+        let canvas = self.canvas.borrow();
+        let marks = canvas.as_ref().map(Canvas::marks).unwrap_or_default();
+        let hide = canvas.as_ref().map(|c| &c.hide).filter(|h| h.is_seen());
+        if !marks.is_empty() || hide.is_some() || self.typing.borrow().is_some() {
             let cr = snapshot.append_cairo(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
             cr.translate(o.x, o.y);
             cr.scale(k, k);
-            render::draw_all(&cr, &marks);
+            render::draw_over(&cr, &marks, |cr| hide.iter().for_each(|h| h.draw_covers(cr)));
+            hide.iter().for_each(|h| h.draw_light(&cr, &self.bounds(), 1.0 / k, style::accent()));
             self.draw_typing(&cr);
         }
         if self.live.get() && self.is_long() {

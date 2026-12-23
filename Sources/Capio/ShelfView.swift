@@ -54,9 +54,12 @@ private struct ShelfHeader: View {
             GoButton(title: "Screenshot", symbol: "camera") { model.actions.start(.area) }
                 .tip(Self.tip("Select an area", .area))
             HStack(spacing: 6) {
+                GlassButton(symbol: "arrow.clockwise", tip: Self.tip("Same area again", .again)) { model.actions.start(.again) }
+                GlassButton(symbol: "text.viewfinder", tip: Self.tip("Text or QR code", .text)) { model.actions.start(.text) }
                 GlassButton(symbol: "doc.text", tip: Self.tip("Full page", .fullPage)) { model.actions.start(.fullPage) }
                 GlassButton(symbol: "video", tip: Self.tip("Record video", .screencast)) { model.actions.start(.screencast) }
                 GlassButton(symbol: "photo.stack", tip: Self.tip("Record GIF", .gif)) { model.actions.start(.gif) }
+                GlassButton(symbol: "list.number", tip: Self.tip("Step guide", .guide)) { model.actions.start(.guide) }
                 GlassButton(symbol: "slider.horizontal.3", tip: "Settings") { model.actions.settings() }
             }
         }

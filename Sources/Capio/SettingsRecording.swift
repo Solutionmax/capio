@@ -15,6 +15,10 @@ struct RecordingPage: View {
     @AppStorage(Prefs.Key.camBlur) private var blur = false
     @AppStorage(Prefs.Key.camMirror) private var mirror = true
     @AppStorage(Prefs.Key.clickRings) private var rings = true
+    @AppStorage(Prefs.Key.autoZoom) private var zooms = false
+    @AppStorage(Prefs.Key.showKeys) private var keys = KeysChoice.off
+    /// Picked without the permission for it.
+    @State private var needsAccess = false
     @AppStorage(Prefs.Key.videoSize) private var videoSize = VideoSize.original
     @AppStorage(Prefs.Key.videoRate) private var videoRate = Quality.defaultVideoRate
     @AppStorage(Prefs.Key.gifWidth) private var gifWidth = Quality.defaultGIFWidth
@@ -36,6 +40,10 @@ struct RecordingPage: View {
                     SettingChoices("Countdown", Countdown.choices, selection: $countdown) { $0 == 0 ? "Off" : "\($0)" }
                 }
                 SettingSwitch(title: "Ring around clicks", note: "So people see where you press", isOn: $rings)
+                SettingSwitch(title: "Zoom to clicks", note: "The video goes closer to where you clicked. Your webcam and your keys can fall outside it then", isOn: $zooms)
+                SettingRow(title: "Show the keys you press", note: keysNote, isWarning: needsAccess) {
+                    SettingChoices("Show the keys you press", KeysChoice.allCases, selection: Binding(get: { keys }, set: pick)) { $0.title }
+                }
                 qualityRows
             }
         }
@@ -44,6 +52,18 @@ struct RecordingPage: View {
         .onChange(of: settings.isSeen) { _, on in preview.set(seen: on, demo: settings.demoCamera) }
         .onChange(of: [micDevice, camDevice, systemAudio.rawValue]) { _, _ in preview.refresh() }
         .onChange(of: [blur, mirror]) { _, _ in preview.feed?.look(blurred: blur, mirrored: mirror) }
+    }
+
+    private var keysNote: String {
+        if needsAccess { return "Allow Capio in System Settings, Accessibility, and choose again" }
+        return keys == .all ? "All you type is in the video. Password fields are left out, but a password in a terminal can show"
+            : "At the bottom of a video or GIF, for a moment. Never in a password field"
+    }
+
+    /// Stays off as long as macOS does not let Capio see the keys.
+    private func pick(_ choice: KeysChoice) {
+        needsAccess = choice != .off && !KeysOverlay.isAllowed
+        if needsAccess { PageScroll.ask() } else { keys = choice }
     }
 
     @ViewBuilder private var cameraRows: some View {

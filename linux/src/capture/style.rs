@@ -1,4 +1,5 @@
 //! The look of the capture windows: CSS for the GTK parts, fonts and text layout for what cairo draws.
+use crate::core::annotation::Rgba;
 use gtk::{cairo, pango};
 use std::cell::{Cell, RefCell};
 
@@ -47,9 +48,19 @@ pub fn system_family() -> String {
         .filter(|f| !f.is_empty())
         .unwrap_or_else(|| "Sans".to_string());
     if gtk::is_initialized_main_thread() {
-        FAMILY.with(|f| *f.borrow_mut() = Some(family.clone()));
+        set_family(&family);
     }
     family
+}
+
+/// Another thread cannot ask GTK: it is told the family (`system_family` on the GTK thread) before it draws text.
+pub fn set_family(family: &str) {
+    FAMILY.with(|f| *f.borrow_mut() = Some(family.to_string()));
+}
+
+/// The accent, for what cairo draws.
+pub fn accent() -> Rgba {
+    crate::ui::style::accent().shades().base
 }
 
 /// The system font at `size` user units (points in the overlay, pixels times scale in an export).
@@ -67,6 +78,8 @@ pub fn layout(cr: &cairo::Context, text: &str, font: &pango::FontDescription) ->
     if let Ok(mut options) = cairo::FontOptions::new() {
         options.set_hint_metrics(cairo::HintMetrics::Off);
         options.set_hint_style(cairo::HintStyle::None);
+        // GTK would take the colours of the screen's own dots, which is not how it is saved.
+        options.set_antialias(cairo::Antialias::Gray);
         pangocairo::functions::context_set_font_options(&layout.context(), Some(&options));
         layout.context_changed();
     }
@@ -89,7 +102,7 @@ pub fn size(layout: &pango::Layout) -> (f64, f64) {
 }
 
 /// Pango attributes for a text entry: the drawing font at `size` in `color`, so typing looks like the result.
-pub fn entry_attributes(size: f64, color: crate::core::annotation::Rgba) -> pango::AttrList {
+pub fn entry_attributes(size: f64, color: Rgba) -> pango::AttrList {
     let attrs = pango::AttrList::new();
     attrs.insert(pango::AttrFontDesc::new(&font(size, pango::Weight::Bold)));
     let c = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;

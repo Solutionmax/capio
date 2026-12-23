@@ -5,8 +5,8 @@ import UniformTypeIdentifiers
 import Vision
 
 enum Exporter {
-    /// Crops the frozen picture to the selection and burns the drawings in, at full pixel size.
-    static func render(_ image: CGImage, selection s: CGRect, scale: CGFloat, annotations: [Annotation]) -> CGImage? {
+    /// Crops the frozen picture to the selection and burns the drawings and the covers in, at full pixel size.
+    static func render(_ image: CGImage, selection s: CGRect, scale: CGFloat, annotations: [Annotation], covers: [PrivateDetail] = [], style: CoverChoice = Prefs.covers) -> CGImage? {
         let px = SelectionMath.pixelRect(s, scale: scale)
         guard px.width >= 1, px.height >= 1, let base = image.cropping(to: px) else { return nil }
         guard let ctx = CGContext(data: nil, width: base.width, height: base.height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -14,14 +14,21 @@ enum Exporter {
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         let size = CGSize(width: base.width, height: base.height)
         ctx.draw(base, in: CGRect(origin: .zero, size: size))
-        guard !annotations.isEmpty else { return ctx.makeImage() }
+        guard !annotations.isEmpty || !covers.isEmpty else { return ctx.makeImage() }
         ctx.translateBy(x: 0, y: size.height)
         ctx.scaleBy(x: 1, y: -1)
         ctx.scaleBy(x: size.width / s.width, y: size.height / s.height)
         ctx.translateBy(x: -s.minX, y: -s.minY)
         ctx.clip(to: s)
-        AnnotationRenderer.draw(annotations, in: ctx)
+        AnnotationRenderer.draw(annotations, over: { Covers.draw(covers, style: style, in: $0) }, in: ctx)
         return ctx.makeImage()
+    }
+
+    /// The picture with everything private covered, for one that is saved at once, and whether it could be read. Slow: not on the main thread.
+    static func covered(_ image: CGImage, scale: CGFloat) -> (image: CGImage, isRead: Bool)? {
+        let read = Reading.read(image, scale: scale)
+        guard !read.details.isEmpty else { return (image, !read.failed) }
+        return render(image, selection: CGRect(x: 0, y: 0, width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale), scale: scale, annotations: [], covers: read.details).map { ($0, !read.failed) }
     }
 
     /// PNG with the Retina density set, so previews show it at its real size.
@@ -78,6 +85,31 @@ extension Exporter {
 }
 
 enum OCR {
+    /// Scenes: as if macOS can not read any picture.
+    nonisolated(unsafe) static var isDemoFailing = false
+
+    /// The lines of text with a box for every word: 0 to 1, top left origin. Slow (about a second for a whole screen): not on the main thread.
+    /// `others` look at the same picture along the way; `job` can call it off.
+    static func lines(in image: CGImage, with others: [VNRequest] = [], job: ReadJob = ReadJob(), failed: () -> Void = {}) -> [TextLine] {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.automaticallyDetectsLanguage = true
+        request.usesLanguageCorrection = false // an address or a key is not a word to put right
+        guard !isDemoFailing, job.begin([request] + others) else { failed(); return [] }
+        do { try VNImageRequestHandler(cgImage: image).perform([request] + others) } catch {
+            if !job.isCancelled { log.error("reading the words failed: \(error.localizedDescription)") }
+            failed()
+            return []
+        }
+        return (request.results ?? []).compactMap { $0.topCandidates(1).first }.compactMap { line in
+            let words = line.string.split(whereSeparator: \.isWhitespace).compactMap { part -> TextWord? in
+                guard let b = try? line.boundingBox(for: part.startIndex..<part.endIndex)?.boundingBox else { return nil }
+                return TextWord(String(part), CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height))
+            }
+            return words.isEmpty ? nil : TextLine(words)
+        }
+    }
+
     static func text(in image: CGImage) -> String {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
@@ -122,8 +154,10 @@ final class Library: ObservableObject {
     func url(for r: CaptureRecord) -> URL { Prefs.folder.appendingPathComponent(r.fileName) }
     func exists(_ r: CaptureRecord) -> Bool { FileManager.default.fileExists(atPath: url(for: r).path) }
 
-    /// `app`: what it is a picture of; without one that is what was under the place it was taken.
-    func saveScreenshot(_ image: CGImage, scale: CGFloat, app: SourceApp? = nil) {
+    /// `app`: what it is a picture of; without one that is what was under the place it was taken. `card`: show it at the top
+    /// right. `then` gets the record with a small picture, before the card comes. `isRead` false: what is private in it had to be
+    /// covered and could not be found, so it goes into the folder and nowhere else. `turn`: from when it was taken.
+    func saveScreenshot(_ image: CGImage, scale: CGFloat, app: SourceApp? = nil, card: Bool = true, isRead: Bool = true, turn: CopyTurn? = nil, then: ((CaptureRecord, NSImage) -> Void)? = nil) {
         let app = app ?? Flight.source ?? ScreenGrabber.app(under: nil)
         let folder = Prefs.folder
         let format = Prefs.imageFormat
@@ -149,11 +183,11 @@ final class Library: ObservableObject {
             }.value
             switch result {
             case .success(let (data, name, out, outScale, small)):
-                saved(data: data, format: format, name: name, image: out, scale: outScale, full: image, small: small, app: app, date: now)
+                saved(data: data, format: format, name: name, image: out, scale: outScale, full: image, small: Exporter.nsImage(small, scale: 1), app: app, date: now, card: card, isRead: isRead, turn: turn, then: then)
             case .failure(let error):
                 log.error("could not save the screenshot: \(error.localizedDescription)")
                 // Not lost: it can be pasted, also from the clipboard history.
-                let data = Exporter.data(image, scale: scale, format: .png)
+                let data = isRead ? Exporter.data(image, scale: scale, format: .png) : nil
                 if let data { Clipboard.copyImage(data: data, format: .png, image: Exporter.nsImage(image, scale: scale)) }
                 Toast.shared.showError("Could not save the screenshot", detail: "\(error.localizedDescription) \(data == nil ? "" : "It is on the clipboard, so you can paste it. ")Check the folder in Settings.")
             }
@@ -161,13 +195,16 @@ final class Library: ObservableObject {
     }
 
     /// `full` is the capture before any scaling down: text is read from that, more pixels read better.
-    private func saved(data: Data, format: ImageFormat, name: String, image: CGImage, scale: CGFloat, full: CGImage, small: CGImage, app: SourceApp?, date now: Date) {
+    private func saved(data: Data, format: ImageFormat, name: String, image: CGImage, scale: CGFloat, full: CGImage, small: NSImage, app: SourceApp?, date now: Date, card: Bool, isRead: Bool, turn: CopyTurn?, then: ((CaptureRecord, NSImage) -> Void)?) {
         let record = CaptureRecord(fileName: name, kind: .screenshot, createdAt: now, bytes: Int64(data.count),
                                    pixelWidth: image.width, pixelHeight: image.height, app: app?.name, appID: app?.id)
         commit { try store.add(record) }
-        Clipboard.copyImage(data: data, format: format, image: Exporter.nsImage(image, scale: scale))
+        if isRead { Clipboard.copyImage(data: data, format: format, image: Exporter.nsImage(image, scale: scale), turn: turn) }
         if Prefs.screenshotSound { Sounds.shutter() }
-        afterSave(record, thumbnail: Exporter.nsImage(small, scale: 1))
+        then?(record, small)
+        if !isRead {
+            Toast.shared.showError("Private details are not covered", detail: "Capio could not read this picture. It is in your folder, not on the clipboard and without a link. Look before you share it.")
+        } else if card { afterSave(record, thumbnail: small) } else { Flight.cancel() }
         recognizeText(record, image: full)
     }
 
@@ -397,6 +434,7 @@ final class Library: ObservableObject {
         do {
             if exists(record) { try FileManager.default.trashItem(at: url(for: record), resultingItemURL: nil) }
             commit { try store.remove(id: record.id) }
+            Again.forget(record.id)
         } catch {
             Toast.shared.showError("Could not move it to the Trash", detail: error.localizedDescription)
         }

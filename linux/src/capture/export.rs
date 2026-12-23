@@ -1,9 +1,10 @@
 //! Mirrors `Exporter.render` in Capio/Library.swift, `WindowShadow` and `Flatten` in CapioCore/Flatten.swift, and
 //! the pixelated patch of Overlay.swift. Pictures are `image::RgbaImage` (straight alpha); cairo surfaces are
 //! premultiplied BGRA, so every crossing goes through `to_surface` and `from_surface`.
-use super::render;
+use super::{covers, render};
 use crate::core::annotation::{Annotation, Tool};
 use crate::core::geometry::{Point, Rect, SelectionMath};
+use crate::core::private_details::{CoverChoice, PrivateDetail};
 use gtk::cairo;
 use image::RgbaImage;
 use std::sync::Arc;
@@ -60,22 +61,45 @@ pub fn crop(img: &RgbaImage, px: &Rect) -> Option<RgbaImage> {
     Some(image::imageops::crop_imm(img, r.x as u32, r.y as u32, r.w as u32, r.h as u32).to_image())
 }
 
-/// Crops the frozen picture to the selection and burns the drawings in, at full pixel size.
-pub fn render(image: &RgbaImage, s: &Rect, scale: f64, annotations: &[Annotation]) -> Option<RgbaImage> {
-    let base = crop(image, &SelectionMath::pixel_rect(s, scale))?;
-    if annotations.is_empty() {
+/// So many rows of a picture are drawn on at once.
+const BAND: u32 = 8_000;
+
+/// Crops the frozen picture to the selection and burns the drawings and covers in, at full pixel size.
+pub fn render(image: &RgbaImage, s: &Rect, scale: f64, annotations: &[Annotation], covers: &[PrivateDetail], style: CoverChoice) -> Option<RgbaImage> {
+    let mut base = crop(image, &SelectionMath::pixel_rect(s, scale))?;
+    if annotations.is_empty() && covers.is_empty() {
         return Some(base);
     }
-    let mut surface = to_surface(&base).ok()?;
-    {
-        let cr = cairo::Context::new(&surface).ok()?;
-        cr.scale(f64::from(base.width()) / s.w, f64::from(base.height()) / s.h);
-        cr.translate(-s.x, -s.y);
-        cr.rectangle(s.x, s.y, s.w, s.h);
-        cr.clip();
-        render::draw_all(&cr, annotations);
+    let (w, h) = base.dimensions();
+    let (kx, ky) = (f64::from(w) / s.w, f64::from(h) / s.h);
+    // In bands: a full page can be taller than cairo takes.
+    for top in (0..h).step_by(BAND as usize) {
+        let part = image::imageops::crop_imm(&base, 0, top, w, BAND.min(h - top));
+        let mut surface = if h <= BAND { to_surface(&base) } else { to_surface(&part.to_image()) }.ok()?;
+        {
+            let cr = cairo::Context::new(&surface).ok()?;
+            cr.scale(kx, ky);
+            cr.translate(-s.x, -s.y - f64::from(top) / ky);
+            cr.rectangle(s.x, s.y, s.w, s.h);
+            cr.clip();
+            render::draw_over(&cr, annotations, |cr| covers::draw_all(cr, covers, style, 1.0));
+        }
+        let done = from_surface(&mut surface)?;
+        if h <= BAND {
+            return Some(done);
+        }
+        image::imageops::replace(&mut base, &done, 0, i64::from(top));
     }
-    from_surface(&mut surface)
+    Some(base)
+}
+
+/// The whole picture with everything private in it covered. None when that did not work.
+pub fn covered(image: RgbaImage, scale: f64, details: &[PrivateDetail], style: CoverChoice) -> Option<RgbaImage> {
+    if details.is_empty() {
+        return Some(image);
+    }
+    let whole = Rect::new(0.0, 0.0, f64::from(image.width()) / scale, f64::from(image.height()) / scale);
+    render(&image, &whole, scale, &[], details, style)
 }
 
 /// The patch under an obfuscate mark, pixelated from `picture` so the saved file cannot be undone.
@@ -361,14 +385,27 @@ mod tests {
     #[test]
     fn render_crops_at_full_pixels_and_draws() {
         let img = RgbaImage::from_fn(400, 200, |x, _| image::Rgba([if x < 200 { 255 } else { 0 }, 0, 0, 255]));
-        let out = render(&img, &Rect::new(50.0, 10.0, 100.0, 50.0), 2.0, &[]).expect("crop");
+        let out = render(&img, &Rect::new(50.0, 10.0, 100.0, 50.0), 2.0, &[], &[], CoverChoice::Label).expect("crop");
         assert_eq!((out.width(), out.height()), (200, 100));
         assert_eq!(out.get_pixel(0, 0).0, [255, 0, 0, 255]);
         assert_eq!(out.get_pixel(199, 0).0, [0, 0, 0, 255]);
         let marks = [Annotation::new(Tool::Highlight, Palette::GREEN, vec![Point::new(50.0, 10.0), Point::new(150.0, 60.0)])];
-        let drawn = render(&img, &Rect::new(50.0, 10.0, 100.0, 50.0), 2.0, &marks).expect("drawn");
+        let drawn = render(&img, &Rect::new(50.0, 10.0, 100.0, 50.0), 2.0, &marks, &[], CoverChoice::Label).expect("drawn");
         assert_ne!(drawn.get_pixel(199, 50).0, [0, 0, 0, 0]);
-        assert!(render(&img, &Rect::new(300.0, 0.0, 10.0, 10.0), 2.0, &[]).is_none(), "outside the picture");
+        assert!(render(&img, &Rect::new(300.0, 0.0, 10.0, 10.0), 2.0, &[], &[], CoverChoice::Label).is_none(), "outside the picture");
+    }
+
+    #[test]
+    fn a_long_picture_is_covered_all_the_way_down() {
+        let img = RgbaImage::from_pixel(200, 17_000, image::Rgba([10, 20, 30, 255]));
+        let at = |y: f64| PrivateDetail { kind: crate::core::private_details::PrivateKind::Email, text: "a@b.test".into(), frame: Rect::new(10.0, y, 60.0, 12.0) };
+        // The second one lies over the seam between two bands.
+        let out = covered(img.clone(), 2.0, &[at(100.0), at(3_994.0), at(8_400.0)], CoverChoice::Plain).expect("covered");
+        assert_eq!(out.dimensions(), img.dimensions());
+        for y in [212, 7_992, 8_008, 16_812] {
+            assert_ne!(out.get_pixel(60, y), img.get_pixel(60, y), "row {y}");
+        }
+        assert_eq!(out.get_pixel(60, 12_000), img.get_pixel(60, 12_000));
     }
 
     #[test]

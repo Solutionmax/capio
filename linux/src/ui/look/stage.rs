@@ -1,5 +1,6 @@
 //! The veil and the picture on its springs (Capio/LookRoot.swift). One widget as large as the screen draws all of it, so
 //! nothing gets another layout while the picture flies. All in points, top left origin.
+use crate::core::background_layout::BackgroundLayout;
 use crate::core::geometry::Rect;
 use crate::core::spring::{Spring, SpringRect};
 use super::picture::Picture;
@@ -14,6 +15,15 @@ use std::rc::Rc;
 /// How dark it gets around the picture.
 pub const DARK: f64 = 0.6;
 
+/// The corners of a picture, and of a background.
+const RADIUS: f64 = 18.0;
+
+/// What lies behind the picture (see `ui/background_panel.rs`), small: it is stretched.
+pub struct Bed {
+    pub layout: BackgroundLayout,
+    pub fill: gdk::Texture,
+}
+
 /// What is shown large.
 pub enum Content {
     Picture(Rc<Picture>),
@@ -27,6 +37,10 @@ pub struct Stage {
     shown: Cell<SpringRect>,
     /// The veil in percent: the springs count in points.
     veil: Cell<Spring>,
+    /// The last background, whether the picture is on it, and how much of it is there in percent.
+    bed: RefCell<Option<Bed>>,
+    has_bed: Cell<bool>,
+    spread: Cell<Spring>,
     then: RefCell<Option<Box<dyn FnOnce()>>>,
     last: Cell<i64>,
     ticks: Cell<bool>,
@@ -56,6 +70,9 @@ impl Stage {
                 content: RefCell::new(None),
                 shown: Cell::new(SpringRect::new(from, radius)),
                 veil: Cell::new(Spring::new(0.0)),
+                bed: RefCell::new(None),
+                has_bed: Cell::new(false),
+                spread: Cell::new(Spring::new(0.0)),
                 then: RefCell::new(None),
                 last: Cell::new(0),
                 ticks: Cell::new(false),
@@ -71,12 +88,47 @@ impl Stage {
     /// Off to `to`; `then` runs when it is there.
     pub fn fly(self: &Rc<Self>, to: Rect, how: Flight, then: impl FnOnce() + 'static) {
         self.then.replace(Some(Box::new(then)));
+        self.veil.set(self.veil.get().going(how.veil * 100.0, 0.36, 0.95, 0.0));
+        self.go(self.inner(&to), self.corner(&to).unwrap_or(how.radius), how.response, how.damping);
+    }
+
+    /// Another place, with or without something behind the picture.
+    pub fn move_to(self: &Rc<Self>, to: Rect, bed: Option<Bed>) {
+        self.has_bed.set(bed.is_some());
+        if bed.is_some() {
+            self.bed.replace(bed);
+        }
+        self.spread.set(self.spread.get().going(if self.has_bed.get() { 100.0 } else { 0.0 }, 0.36, 0.95, 0.0));
+        self.go(self.inner(&to), self.corner(&to).unwrap_or(RADIUS), 0.36, 0.86);
+    }
+
+    /// The picture goes back without its background.
+    pub fn drop_bed(&self) {
+        self.has_bed.set(false);
+        self.spread.set(self.spread.get().going(0.0, 0.2, 0.95, 0.0));
+    }
+
+    /// The picture when `r` is all of it, background and picture.
+    pub fn inner(&self, r: &Rect) -> Rect {
+        match self.bed.borrow().as_ref().filter(|b| self.has_bed.get() && b.layout.size.w > 0.0) {
+            Some(b) => {
+                let (k, p) = (r.w / b.layout.size.w, b.layout.picture);
+                Rect::new(r.x + p.x * k, r.y + p.y * k, p.w * k, p.h * k)
+            }
+            None => *r,
+        }
+    }
+
+    fn corner(&self, r: &Rect) -> Option<f64> {
+        self.bed.borrow().as_ref().filter(|_| self.has_bed.get()).map(|b| b.layout.corner * r.w / b.layout.size.w.max(1.0))
+    }
+
+    fn go(self: &Rc<Self>, to: Rect, radius: f64, response: f64, damping: f64) {
         if !style::moves() {
-            self.arrive(SpringRect::new(to, how.radius), how.veil * 100.0);
+            self.arrive(SpringRect::new(to, radius));
             return;
         }
-        self.shown.set(self.shown.get().going(to, how.radius, how.response, how.damping, 0.0, (0.0, 0.0)));
-        self.veil.set(self.veil.get().going(how.veil * 100.0, 0.36, 0.95, 0.0));
+        self.shown.set(self.shown.get().going(to, radius, response, damping, 0.0, (0.0, 0.0)));
         self.last.set(0);
         if self.ticks.replace(true) {
             return;
@@ -91,22 +143,24 @@ impl Stage {
     fn step(self: &Rc<Self>, now: i64) -> glib::ControlFlow {
         let before = self.last.replace(now);
         let dt = if before == 0 { 0.0 } else { (now - before).clamp(0, 100_000) as f64 / 1e6 };
-        let (shown, veil) = (self.shown.get().stepped(dt), self.veil.get().stepped(dt));
+        let shown = self.shown.get().stepped(dt);
         self.shown.set(shown);
-        self.veil.set(veil);
+        self.veil.set(self.veil.get().stepped(dt));
+        self.spread.set(self.spread.get().stepped(dt));
         self.view.queue_draw();
-        if !is_there(&shown) {
+        if !is_there(&shown) || !self.spread.get().is_at_rest() {
             return glib::ControlFlow::Continue;
         }
         self.ticks.set(false);
-        self.arrive(SpringRect::new(shown.target(), shown.corner()), veil.target);
+        self.arrive(SpringRect::new(shown.target(), shown.corner()));
         // `then` can have sent it off again, with a tick of its own.
         glib::ControlFlow::Break
     }
 
-    fn arrive(&self, shown: SpringRect, veil: f64) {
+    fn arrive(&self, shown: SpringRect) {
         self.shown.set(shown);
-        self.veil.set(Spring::new(veil));
+        self.veil.set(Spring::new(self.veil.get().target));
+        self.spread.set(Spring::new(self.spread.get().target));
         self.view.queue_draw();
         let then = self.then.take();
         if let Some(f) = then {
@@ -124,12 +178,24 @@ impl Stage {
         let at = graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
         let corner = self.shown.get().corner().min(r.w / 2.0).min(r.h / 2.0);
         let shape = gsk::RoundedRect::from_rect(at, corner as f32);
-        // The shadow comes and goes with the veil: on its card the picture has none of its own.
-        snapshot.append_outset_shadow(&shape, &black(0.45 * share / DARK), 0.0, 26.0, 0.0, 80.0);
+        let on = (self.spread.get().value / 100.0).clamp(0.0, 1.0);
+        let bed = self.bed.borrow();
+        let bed = bed.as_ref().filter(|_| on > 0.0);
+        let k = bed.map_or(1.0, |b| r.w / b.layout.picture.w.max(1.0));
+        if let Some(b) = bed {
+            draw_bed(snapshot, b, &r.inset(-b.layout.picture.x * k * on, -b.layout.picture.y * k * on), on);
+        }
+        // Over the veil a wide shadow, on a background its own. It comes and goes with the veil: on its card the picture has none.
+        let (alpha, down, blur) = bed.and_then(|b| b.layout.shadows.first()).map_or((0.0, 0.0, 0.0), |s| (s.alpha, s.down * k, s.blur * k));
+        let mix = |plain: f64, own: f64| plain + (own - plain) * on;
+        snapshot.append_outset_shadow(&shape, &black(mix(0.45, alpha) * share / DARK), 0.0, mix(26.0, down) as f32, 0.0, mix(80.0, blur) as f32);
         snapshot.push_rounded_clip(&shape);
         match self.content.borrow().as_ref() {
             Some(Content::Picture(p)) => {
-                snapshot.append_color(&gdk::RGBA::WHITE, &at);
+                // White under a picture with holes, unless there is something to see through them.
+                if on < 0.02 {
+                    snapshot.append_color(&gdk::RGBA::WHITE, &at);
+                }
                 p.draw(snapshot, &r, unit);
             }
             Some(Content::Playing { still, moving }) => {
@@ -141,6 +207,15 @@ impl Stage {
         }
         snapshot.pop();
     }
+}
+
+fn draw_bed(snapshot: &gtk::Snapshot, b: &Bed, r: &Rect, on: f64) {
+    let at = graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32);
+    snapshot.push_opacity(on);
+    snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(at, RADIUS.min(r.w / 2.0).min(r.h / 2.0) as f32));
+    snapshot.append_texture(&b.fill, &at);
+    snapshot.pop();
+    snapshot.pop();
 }
 
 /// Close enough that the rest of the way does not show: the last bit of a spring takes long.
