@@ -35,8 +35,10 @@ extension RecordCheck {
         watch.press(at: ProcessInfo.processInfo.systemUptime, NSPoint(x: area.midX, y: area.midY)) // not in the video
         try await Task.sleep(for: .milliseconds(600))
         recorder.setPaused(false)
-        try await Task.sleep(for: .milliseconds(900))
+        // The key caps are on screen before the click: drawn for the first time in the same turn, they hold up the colour of the square.
+        try await Task.sleep(for: .milliseconds(600))
         keys.show(.caps(["⌘", "S"]))
+        try await Task.sleep(for: .milliseconds(300))
         click(1)
         try await Task.sleep(for: .milliseconds(3200))
         let result = try await recorder.stop()
@@ -57,15 +59,15 @@ extension RecordCheck {
         return lines
     }
 
-    /// The first moment at which the place is magenta.
+    /// The time of the first frame in which the place is magenta. After a pause the frames are not on whole sixtieths, so the frame says it.
     private static func turned(_ url: URL, at p: CGPoint, seconds: Double) async throws -> Double {
         let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
         gen.requestedTimeToleranceBefore = .zero
         gen.requestedTimeToleranceAfter = .zero
         for i in 0..<Int(seconds * 60) {
-            let t = Double(i) / 60, image = try await gen.image(at: CMTime(value: CMTimeValue(i), timescale: 60)).image
-            let look = hue(of: image, x: p.x, y: p.y)
-            if look.strong, abs(look.degrees - 300) < 40 { return t }
+            let frame = try await gen.image(at: CMTime(value: CMTimeValue(i), timescale: 60))
+            let look = hue(of: frame.image, x: p.x, y: p.y)
+            if look.strong, abs(look.degrees - 300) < 40 { return frame.actualTime.seconds }
         }
         throw Failure(errorDescription: "the click at \(p) is not in the video")
     }

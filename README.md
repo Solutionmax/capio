@@ -6,7 +6,7 @@
 <img src="docs/readme/choose.webp" alt="Capio on a Mac: an area of a shop page is selected, with an arrow, a box and a note drawn on it, and the bar with tools, Screenshot, Full page, Video and GIF under it" width="100%">
 
 <p align="center">
-  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 1.1.0</b></a> for Mac and Ubuntu
+  <a href="https://github.com/Solutionmax/capio/releases/latest"><b>Download Capio 1.1.1</b></a> for Mac and Ubuntu
   &nbsp;·&nbsp; <a href="#install">Install</a>
   &nbsp;·&nbsp; <a href="#shortcuts">Shortcuts</a>
   &nbsp;·&nbsp; <a href="#connect-it-to-amfora">Connect to Amfora</a>

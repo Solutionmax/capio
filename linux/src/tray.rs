@@ -24,13 +24,13 @@ impl ksni::Tray for Tray {
     fn icon_name(&self) -> String {
         "net.solutionmax.capio-symbolic".into()
     }
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _token: Option<String>) {
         self.send("history");
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::StandardItem;
         let item = |label: &str, action: &'static str| {
-            StandardItem { label: label.into(), activate: Box::new(move |t: &mut Self| t.send(action)), ..Default::default() }
+            StandardItem { label: label.into(), activate: Box::new(move |t: &mut Self, _token| t.send(action)), ..Default::default() }
                 .into()
         };
         vec![
